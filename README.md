@@ -12,7 +12,7 @@ A payment coin that anyone can mine on an ordinary computer, built to withstand 
 | Supply | 84 coins per block, halving every 125 million blocks, capped below 21 billion |
 | Premine | None |
 
-- [Design](https://claude.ai/artifact/QLMQ7JbgqzAQYwZ7zAYHY8): what is being built and why
+- [Design](docs/DESIGN.md): what is being built and why
 - [Roadmap](docs/ROADMAP.md): what is done and what comes next
 
 ## Build
