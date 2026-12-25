@@ -1,5 +1,7 @@
-//! How 0101 nodes agree on one order for blocks mined in parallel.
+//! How 0101 nodes agree on one order for blocks mined in parallel, and on who
+//! owns what as a result.
 
 pub mod dag;
 pub mod difficulty;
 pub mod headers;
+pub mod state;

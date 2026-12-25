@@ -23,10 +23,10 @@ The limit is data, not computing power. The table shows payments per second for 
 
 | Signature | Bytes per payment | At 1 MB/s (home connection) | At 4 MB/s (fast fiber) |
 | --- | --- | --- | --- |
-| ML-DSA-87, NIST level 5 (recommended) | 7,388 | 135 | 541 |
-| ML-DSA-65, level 3 | 5,403 | 185 | 740 |
-| ML-DSA-44, level 2 | 3,874 | 258 | 1,033 |
-| Signatures combined into a proof (future) | about 142, plus the proof | up to about 7,000 | up to about 28,000 |
+| ML-DSA-87, NIST level 5 (recommended) | 7,384 | 135 | 541 |
+| ML-DSA-65, level 3 | 5,399 | 185 | 740 |
+| ML-DSA-44, level 2 | 3,870 | 258 | 1,033 |
+| Signatures combined into a proof (future) | about 138, plus the proof | up to about 7,000 | up to about 28,000 |
 
 - **Weaker signatures buy little.** Dropping to ML-DSA-44 does not even double the speed. Combining signatures could raise it about fiftyfold, so that is where the effort belongs.
 - **Bigger blocks push people out.** At 4 MB/s, a node needs at least 32 Mbps of steady download and several times that in upload. That favors data centers.
@@ -73,6 +73,8 @@ Payments should first appear in a block in about one second. Safe settlement tak
 
 - **Why a blockDAG.** On a single chain with one-second blocks and a one-second network delay, about 63% of blocks would collide and be wasted. A blockDAG keeps parallel blocks and orders them. Kaspa has run [10 blocks per second since May 2025](https://2miners.com/blog/?p=5024) with this approach.
 - **Why one block per second, not ten.** More blocks do not carry more data when bandwidth is the limit. They would also multiply the mining proofs every node must check.
+- **What parallel blocks do with payments.** Two blocks mined at the same moment may hold the same payment, or two that spend the same coins. Both blocks stay valid. Every node tries the payments in the agreed order and skips those that no longer work.
+- **Who earns what.** A block doesn’t state its own reward. Every node works it out from the order, so a miner cannot claim too much. Blocks that arrive far too late or were mined in secret earn nothing, and their fees go to the block that includes them.
 - **Checking signatures is not the limit.** Go’s standard library verified about 3,700 ML-DSA-87 signatures per second on one 2.1 GHz core, and 135 are needed.
 - **Storage.** Permanently full blocks would produce about 32 TB a year. Signatures are 98% of that, so ordinary nodes can drop old ones after checking and keep about 0.6 TB. Archive nodes keep everything for anyone who wants to verify the full history.
 

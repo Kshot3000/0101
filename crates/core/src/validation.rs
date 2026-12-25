@@ -9,8 +9,8 @@ use crate::{
     encoding::Encode,
     network::Network,
     transaction::{
-        MAX_INPUTS, MAX_OUTPUTS, MAX_PAYLOAD_BYTES, MAX_WITNESSES, TX_VERSION, Transaction,
-        TxOutput, Witness, distinct_addresses,
+        MAX_INPUTS, MAX_OUTPUTS, MAX_WITNESSES, TX_VERSION, Transaction, TxOutput, Witness,
+        distinct_addresses,
     },
     utxo::UtxoView,
 };
@@ -36,10 +36,6 @@ pub enum TxError {
     ZeroOutput,
     #[error("the outputs add up to more than the supply cap")]
     OutputOverflow,
-    #[error("only a coinbase may carry extra data")]
-    UnexpectedPayload,
-    #[error("a coinbase cannot have inputs or signatures")]
-    MalformedCoinbase,
     #[error("an input is missing or already spent")]
     MissingInput,
     #[error("newly mined coins cannot be spent yet")]
@@ -58,21 +54,21 @@ pub enum TxError {
 #[derive(Clone, Copy, Debug)]
 pub struct SpendContext {
     pub network: Network,
-    /// Position in the block order at which the payment takes effect.
+    /// The blue score of the block whose order makes the payment take effect.
     pub position: u64,
     /// The emergency switch: false once the network has agreed that ML-DSA is
     /// broken. From then on only backup keys can spend.
     pub primary_keys_enabled: bool,
 }
 
-fn check_common(tx: &Transaction) -> Result<(), TxError> {
+/// Checks a payment on its own, without knowing what it spends.
+pub fn check_payment(tx: &Transaction) -> Result<(), TxError> {
     if tx.version != TX_VERSION {
         return Err(TxError::Version);
     }
     if tx.inputs.len() > MAX_INPUTS
         || tx.outputs.len() > MAX_OUTPUTS
         || tx.witnesses.len() > MAX_WITNESSES
-        || tx.payload.len() > MAX_PAYLOAD_BYTES
         || tx.to_bytes().len() > MAX_TX_BYTES
     {
         return Err(TxError::TooLarge);
@@ -82,34 +78,15 @@ fn check_common(tx: &Transaction) -> Result<(), TxError> {
     }
     Amount::checked_sum(tx.outputs.iter().map(|output| output.amount))
         .ok_or(TxError::OutputOverflow)?;
-    Ok(())
-}
-
-/// Checks a payment on its own, without knowing what it spends.
-pub fn check_payment(tx: &Transaction) -> Result<(), TxError> {
-    check_common(tx)?;
     if tx.inputs.is_empty() {
         return Err(TxError::NoInputs);
     }
     if tx.outputs.is_empty() {
         return Err(TxError::NoOutputs);
     }
-    if !tx.payload.is_empty() {
-        return Err(TxError::UnexpectedPayload);
-    }
     let mut seen = HashSet::new();
     if !tx.inputs.iter().all(|input| seen.insert(input)) {
         return Err(TxError::DuplicateInput);
-    }
-    Ok(())
-}
-
-/// Checks a coinbase on its own. Whether it pays the right amount depends on
-/// the block order and is checked there.
-pub fn check_coinbase(tx: &Transaction) -> Result<(), TxError> {
-    check_common(tx)?;
-    if !tx.inputs.is_empty() || !tx.witnesses.is_empty() {
-        return Err(TxError::MalformedCoinbase);
     }
     Ok(())
 }
