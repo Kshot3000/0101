@@ -90,16 +90,17 @@ input[type=range]::-moz-range-thumb{width:22px;height:22px;border:4px solid var(
 #dagSay{text-align:center;font-weight:600}
 
 /* Quantum */
-.locks{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));border-radius:14px;overflow:hidden;background:var(--plum);color:var(--peach)}
+.locks{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));border-radius:14px;overflow:hidden;background:var(--plum);color:var(--peach)}
 .lock{padding:clamp(20px,3vw,40px);transition:background .3s,color .3s}
 .lock>*+*{margin-top:8px}
 .lock svg{display:block;width:min(100%,300px);fill:currentColor;margin-bottom:22px}
 .lock h3{font-size:26px}.alg{font-weight:600}
 .lock .act{margin-top:20px;font-weight:700;font-size:19px}
-.act::before{content:attr(data-n)}.broke .act::before{content:attr(data-b)}
+.lock svg{overflow:visible}
 .crack{fill:none;stroke:var(--plum);stroke-width:9;opacity:0}
-.locks:not(.broke) .a,.locks.broke .b{background:var(--lemon);color:var(--ink)}
-.broke .a svg{opacity:.45}.broke .crack{opacity:1}
+.lock.on{background:var(--lemon);color:var(--ink)}
+.lock.mid{border-inline:2px solid var(--tomato)}
+.lock.off svg{opacity:.45}.lock.off .crack{opacity:1}
 .parts{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:32px}
 .parts div{display:block;border-top:2px solid var(--ink)}
 
@@ -128,7 +129,7 @@ input[type=range]::-moz-range-thumb{width:22px;height:22px;border:4px solid var(
 .road li.y{font-weight:700}.road li.y::before{background:var(--tomato)}
 .vh{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
 .risks{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:28px 32px}
-.risks div{grid-column:span 2;border-top:2px solid;padding-top:14px}.risks div:nth-child(n+4){grid-column:span 3}
+.risks div{grid-column:span 2;border-top:2px solid;padding-top:14px}
 .risks dt{font-weight:700;font-size:20px;margin-bottom:6px}
 .codehead{display:flex;justify-content:space-between;align-items:center;gap:16px}
 pre{margin:0;padding:20px;border-radius:8px;background:var(--plum);color:var(--peach);overflow-x:auto;font:15px/1.7 ui-monospace,Menlo,Consolas,monospace}
@@ -148,7 +149,8 @@ footer{background:var(--plum);color:var(--peach);padding-bottom:0}
   .links{display:none}
   .two,.locks,.parts,.risks,.road{grid-template-columns:minmax(0,1fr)}
   .parts{gap:12px}
-  .risks div,.risks div:nth-child(n+4){grid-column:auto}
+  .risks div{grid-column:auto}
+  .lock.mid{border-inline:0;border-block:2px solid var(--tomato)}
   .map{aspect-ratio:1}.map span{font-size:13px;left:8px;top:8px}
   .big{flex-direction:column;align-items:flex-start;gap:10px}
   .seg{display:flex}.seg button{padding:0 10px}
