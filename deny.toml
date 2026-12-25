@@ -1,0 +1,18 @@
+# Every dependency must be open source under a license that is compatible
+# with 0101's own, come from crates.io, and have no known vulnerability.
+[licenses]
+allow = [
+    "Apache-2.0",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+]
+private = { ignore = false }
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
