@@ -13,7 +13,6 @@ pub mod hash;
 pub mod keys;
 pub mod merkle;
 pub mod network;
-pub mod one_time;
 pub mod pow;
 pub mod transaction;
 pub mod utxo;
