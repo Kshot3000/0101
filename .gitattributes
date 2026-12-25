@@ -1,0 +1,2 @@
+crates/randomx/vendor/** -text linguist-vendored
+crates/core/tests/vectors/** -text

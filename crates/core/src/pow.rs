@@ -4,7 +4,25 @@ use primitive_types::U256;
 
 use crate::hash::Hash256;
 
-/// The mining algorithm. RandomX v2 plugs in here.
+/// The mining key changes once per this many blocks, about every three days.
+pub const KEY_INTERVAL: u64 = 1 << 18;
+
+/// How long before a key takes effect the block that sets it is fixed, about
+/// 68 minutes. Miners use the time to prepare their memory, and the block is
+/// buried deeply enough that all nodes agree on it.
+pub const KEY_DELAY: u64 = 1 << 12;
+
+/// The position of the block whose id is the mining key for a block at
+/// `position`. The first key is the id of the genesis block.
+///
+/// Changing keys stops anyone from building a chip around one fixed key.
+/// Positions come from the node's own block order, never from a header.
+pub fn key_position(position: u64) -> u64 {
+    let settled = position.saturating_sub(KEY_DELAY);
+    settled - settled % KEY_INTERVAL
+}
+
+/// The mining algorithm, set up for one key. See the `zero1-randomx` crate.
 pub trait PowHasher {
     /// Hashes a complete encoded block header.
     fn pow_hash(&self, header: &[u8]) -> Hash256;
@@ -67,6 +85,20 @@ mod tests {
         assert_eq!(CompactTarget(0x0400_00ff).expand(), None);
         assert_eq!(CompactTarget(0x0112_3456).expand(), None);
         assert_eq!(CompactTarget(0x0112_0000).expand(), Some(U256::from(0x12)));
+    }
+
+    #[test]
+    fn keys_change_on_schedule() {
+        let first_change = KEY_INTERVAL + KEY_DELAY;
+        assert_eq!(key_position(0), 0);
+        assert_eq!(key_position(first_change - 1), 0);
+        assert_eq!(key_position(first_change), KEY_INTERVAL);
+        assert_eq!(key_position(first_change + KEY_INTERVAL - 1), KEY_INTERVAL);
+        assert_eq!(key_position(first_change + KEY_INTERVAL), 2 * KEY_INTERVAL);
+        // The block that sets a key is always at least the full delay old.
+        for position in (KEY_DELAY..4 * KEY_INTERVAL).step_by(997) {
+            assert!(position - key_position(position) >= KEY_DELAY);
+        }
     }
 
     #[test]
