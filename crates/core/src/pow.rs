@@ -57,6 +57,16 @@ impl CompactTarget {
         Self(size << 24 | mantissa)
     }
 
+    /// The average number of hashes needed to meet this target. Returns `None`
+    /// for an invalid target.
+    pub fn work(self) -> Option<U256> {
+        // 2^256 / (target + 1), written so that it fits in 256 bits.
+        self.expand().map(|target| match target.checked_add(U256::one()) {
+            Some(above) => (!target / above) + 1,
+            None => U256::one(),
+        })
+    }
+
     /// Whether a mining hash, read as a little-endian number, is low enough.
     pub fn is_met_by(self, hash: &Hash256) -> bool {
         self.expand().is_some_and(|target| U256::from_little_endian(&hash.0) <= target)
@@ -99,6 +109,16 @@ mod tests {
         for position in (KEY_DELAY..4 * KEY_INTERVAL).step_by(997) {
             assert!(position - key_position(position) >= KEY_DELAY);
         }
+    }
+
+    #[test]
+    fn work_is_the_expected_number_of_hashes() {
+        let work = |target| CompactTarget::from_target(target).work();
+        // A target of 2^240 is met by one hash in 2^16, less a sliver.
+        assert_eq!(work(U256::one() << 240), Some(U256::from((1 << 16) - 1)));
+        assert_eq!(work(U256::one()), Some(U256::one() << 255));
+        assert_eq!(CompactTarget(0x20ff_ffff).work(), Some(U256::one()));
+        assert_eq!(CompactTarget(0).work(), None);
     }
 
     #[test]
