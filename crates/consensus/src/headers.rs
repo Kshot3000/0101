@@ -133,16 +133,31 @@ impl HeaderDag {
         Ok(Requirements { placement, target, min_timestamp_ms, pow_key, state_block })
     }
 
-    /// Checks a header and adds it. `now_ms` is this computer's clock. The
-    /// costly mining hash is checked last.
+    /// See [`BlockDag::restore_final`].
+    pub fn restore_final(&mut self, block: &Hash256) -> bool {
+        self.dag.restore_final(block)
+    }
+
+    /// Checks a header and adds it.
     pub fn add(
         &mut self,
         header: &BlockHeader,
         now_ms: u64,
         pow: &impl KeyedPow,
     ) -> Result<Placement, HeaderError> {
-        let id = header.id();
-        if self.dag.contains(&id) {
+        self.check(header, now_ms, pow)?;
+        self.insert_checked(header)
+    }
+
+    /// Checks a new header. `now_ms` is this computer's clock. The costly
+    /// mining hash is checked last.
+    pub fn check(
+        &self,
+        header: &BlockHeader,
+        now_ms: u64,
+        pow: &impl KeyedPow,
+    ) -> Result<(), HeaderError> {
+        if self.dag.contains(&header.id()) {
             return Err(DagError::Duplicate.into());
         }
         let required = self.requirements(&header.parents)?;
@@ -153,7 +168,12 @@ impl HeaderDag {
             return Err(HeaderError::TooNew);
         }
         header.check(required.target, &WithKey(pow, required.pow_key))?;
+        Ok(())
+    }
 
+    /// Adds a header that passed [`HeaderDag::check`], now or in an earlier run.
+    pub fn insert_checked(&mut self, header: &BlockHeader) -> Result<Placement, HeaderError> {
+        let id = header.id();
         let work = header.target.work().unwrap_or(U256::zero());
         let placement = self.dag.insert(id, &header.parents, work)?;
         self.timestamps.insert(id, header.timestamp_ms);

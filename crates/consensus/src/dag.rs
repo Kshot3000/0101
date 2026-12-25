@@ -348,6 +348,18 @@ impl BlockDag {
         self.final_block()
     }
 
+    /// Continues with a block that was final before, after inserting every known
+    /// block again. Returns false if the block is unknown.
+    pub fn restore_final(&mut self, block: &Hash256) -> bool {
+        let Some(&block) = self.index.get(block) else { return false };
+        self.final_block = block;
+        self.best = (block..self.nodes.len())
+            .filter(|&other| self.is_on_chain_of(block, other))
+            .max_by_key(|&other| self.weight(other))
+            .expect("the final block is on its own chain");
+        true
+    }
+
     /// The parents for a new block: the selected tip and as many other tips as
     /// the limits allow, in ascending order of id as headers require.
     pub fn parents_for_new_block(&self) -> Vec<Hash256> {

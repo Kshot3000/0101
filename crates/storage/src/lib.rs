@@ -1,0 +1,268 @@
+//! A node's copy of the chain, on disk.
+//!
+//! Everything a block changes is written in one transaction: the block itself,
+//! who owns what afterwards, and how to undo it. After a crash or a power
+//! failure, the file is as it was after some earlier block, never in between.
+//!
+//! Only headers are also kept in memory, because the block order is worked out
+//! from them. They are read again when a node starts.
+
+mod state;
+mod tables;
+#[cfg(test)]
+mod tests;
+mod tree;
+
+use std::{path::Path, sync::Arc};
+
+use redb::{Builder, Database, ReadableDatabase, ReadableTable, StorageBackend, WriteTransaction};
+use thiserror::Error;
+use zero1_consensus::{
+    genesis::Genesis,
+    headers::{HeaderDag, HeaderError, KeyedPow},
+    state::{ChainState, Change, StateError},
+};
+use zero1_core::{
+    block::{Block, BlockError, BlockHeader},
+    encoding::{Decode, DecodeError, Encode},
+    hash::Hash256,
+    state_root::state_key,
+    transaction::OutPoint,
+    utxo::UtxoEntry,
+};
+
+use crate::{
+    state::{DiskBlocks, DiskState, Failure},
+    tables::{BLOCKS, FORMAT, HEADERS, META, ROOTS, UTXOS, decode_utxo, get_meta, set_meta},
+};
+
+#[derive(Debug, Error)]
+pub enum StorageError {
+    #[error("the database failed: {0}")]
+    Database(Box<redb::Error>),
+    #[error("the stored data is damaged: {0}")]
+    Damaged(&'static str),
+    #[error("the file belongs to another network")]
+    OtherNetwork,
+    #[error("the file was written by another version of the program")]
+    OtherFormat,
+    /// Writing failed earlier. What is on disk is still good.
+    #[error("the chain must be opened again after an error")]
+    Stopped,
+}
+
+macro_rules! from_database_errors {
+    ($($error:ident),*) => {$(
+        impl From<redb::$error> for StorageError {
+            fn from(error: redb::$error) -> Self {
+                Self::Database(Box::new(error.into()))
+            }
+        }
+    )*};
+}
+from_database_errors!(CommitError, DatabaseError, StorageError, TableError, TransactionError);
+
+impl From<DecodeError> for StorageError {
+    fn from(_: DecodeError) -> Self {
+        Self::Damaged("an entry cannot be read")
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum AddError {
+    #[error(transparent)]
+    Header(#[from] HeaderError),
+    /// The header is good, but the contents are not. This is the fault of
+    /// whoever sent the block, and there may be good contents elsewhere.
+    #[error("the contents of the block are wrong: {0}")]
+    Contents(BlockError),
+    #[error(transparent)]
+    Storage(#[from] StorageError),
+}
+
+/// All blocks a node knows, their order, and who owns what as a result.
+///
+/// A block enters the order only once its contents are checked too. So a block
+/// with bad contents can never become the tip.
+pub struct Chain {
+    db: Database,
+    genesis: Genesis,
+    headers: HeaderDag,
+    /// Set while memory may be ahead of the disk.
+    stopped: bool,
+}
+
+impl Chain {
+    /// Opens the file at `path`, or creates it. Only one program can have it
+    /// open at a time.
+    pub fn open(path: impl AsRef<Path>, genesis: Genesis) -> Result<Self, StorageError> {
+        let headers = genesis.header_dag();
+        Self::load(Builder::new().create(path)?, genesis, headers)
+    }
+
+    /// Like [`Chain::open`] for something other than a file.
+    pub fn open_on(backend: impl StorageBackend, genesis: Genesis) -> Result<Self, StorageError> {
+        let headers = genesis.header_dag();
+        Self::load(Builder::new().create_with_backend(backend)?, genesis, headers)
+    }
+
+    /// `headers` has only genesis in it.
+    fn load(db: Database, genesis: Genesis, mut headers: HeaderDag) -> Result<Self, StorageError> {
+        let transaction = begin(&db)?;
+        {
+            let mut meta = transaction.open_table(META)?;
+            if meta.get("format")?.is_none() {
+                for name in ["genesis", "tip", "base", "final"] {
+                    set_meta(&mut meta, name, &genesis.id())?;
+                }
+                set_meta(&mut meta, "root", &Hash256::default())?;
+                meta.insert("format", FORMAT.to_bytes().as_slice())?;
+            }
+            if get_meta::<u32>(&meta, "format")? != FORMAT {
+                return Err(StorageError::OtherFormat);
+            }
+            if get_meta::<Hash256>(&meta, "genesis")? != genesis.id() {
+                return Err(StorageError::OtherNetwork);
+            }
+            for entry in transaction.open_table(HEADERS)?.iter()? {
+                let header = BlockHeader::from_bytes(entry?.1.value())?;
+                headers
+                    .insert_checked(&header)
+                    .map_err(|_| StorageError::Damaged("a header does not fit"))?;
+            }
+            if !headers.restore_final(&get_meta(&meta, "final")?) {
+                return Err(StorageError::Damaged("the final block is missing"));
+            }
+            if get_meta::<Hash256>(&meta, "tip")? != headers.dag().selected_tip() {
+                return Err(StorageError::Damaged("the balances are not those of the tip"));
+            }
+        }
+        // Creates the other tables, so that they can be read from now on.
+        DiskBlocks::open(&transaction, &Failure::default())?;
+        DiskState::open(&transaction, &Failure::default())?;
+        transaction.commit()?;
+        Ok(Self { db, genesis, headers, stopped: false })
+    }
+
+    pub fn genesis(&self) -> &Genesis {
+        &self.genesis
+    }
+
+    pub fn headers(&self) -> &HeaderDag {
+        &self.headers
+    }
+
+    /// Checks a block, stores it and moves to the new tip, if there is one. Once
+    /// this returns, the block is safe on disk. `now_ms` is this computer's
+    /// clock.
+    pub fn add(
+        &mut self,
+        block: &Block,
+        now_ms: u64,
+        pow: &impl KeyedPow,
+    ) -> Result<Change, AddError> {
+        self.check_running()?;
+        self.headers.check(&block.header, now_ms, pow)?;
+        block.check_contents().map_err(AddError::Contents)?;
+
+        self.stopped = true;
+        let number = self.headers.dag().len() as u64;
+        self.headers.insert_checked(&block.header)?;
+        let transaction = begin(&self.db)?;
+        let id = block.header.id();
+        put(&transaction, number, &id, block)?;
+        let tip = self.headers.dag().selected_tip();
+        let change = self.with_state(&transaction, |state, blocks| {
+            state.move_to(&tip, self.headers.dag(), blocks).map_err(|error| error.error)
+        })?;
+        transaction.commit().map_err(StorageError::from)?;
+        self.stopped = false;
+        Ok(change)
+    }
+
+    /// Makes old history final, see [`HeaderDag::finalize`] for when to do so.
+    /// Returns the newest final block.
+    pub fn finalize(&mut self) -> Result<Hash256, StorageError> {
+        self.check_running()?;
+        let before = self.headers.dag().final_block();
+        self.stopped = true;
+        let block = self.headers.finalize();
+        if block != before {
+            let transaction = begin(&self.db)?;
+            self.with_state(&transaction, |state, _| {
+                if state.finalize(&block) { Ok(()) } else { Err(StateError::Damaged) }
+            })?;
+            set_meta(&mut transaction.open_table(META)?, "final", &block)?;
+            transaction.commit()?;
+        }
+        self.stopped = false;
+        Ok(block)
+    }
+
+    /// A block that was added before. `None` for genesis, which is not stored.
+    pub fn block(&self, id: &Hash256) -> Result<Option<Arc<Block>>, StorageError> {
+        let table = self.db.begin_read()?.open_table(BLOCKS)?;
+        let Some(bytes) = table.get(id.0)? else { return Ok(None) };
+        Ok(Some(Arc::new(Block::from_bytes(bytes.value())?)))
+    }
+
+    /// An unspent output, as seen from the tip.
+    pub fn utxo(&self, outpoint: &OutPoint) -> Result<Option<UtxoEntry>, StorageError> {
+        let table = self.db.begin_read()?.open_table(UTXOS)?;
+        let Some(bytes) = table.get(state_key(outpoint).0)? else { return Ok(None) };
+        Ok(Some(decode_utxo(bytes.value())?.1))
+    }
+
+    /// See [`ChainState::root_at`].
+    pub fn root_at(&self, block: &Hash256) -> Result<Option<Hash256>, StorageError> {
+        let table = self.db.begin_read()?.open_table(ROOTS)?;
+        Ok(table.get(block.0)?.map(|root| Hash256(root.value())))
+    }
+
+    fn check_running(&self) -> Result<(), StorageError> {
+        if self.stopped { Err(StorageError::Stopped) } else { Ok(()) }
+    }
+
+    /// Runs `action` on the stored state. If this returns an error, the
+    /// transaction must not be committed.
+    fn with_state<T>(
+        &self,
+        transaction: &WriteTransaction,
+        action: impl FnOnce(&mut ChainState<DiskState>, &DiskBlocks) -> Result<T, StateError>,
+    ) -> Result<T, StorageError> {
+        let failure = Failure::default();
+        let result = {
+            let blocks = DiskBlocks::open(transaction, &failure)?;
+            let store = DiskState::open(transaction, &failure)?;
+            let mut state =
+                ChainState::with_store(self.genesis.network(), self.genesis.id(), store);
+            let result = action(&mut state, &blocks);
+            state.into_store().close();
+            result
+        };
+        // A read that failed looks like missing data to the rules, so the real
+        // reason comes first.
+        failure.check()?;
+        result.map_err(|_| StorageError::Damaged("the balances do not fit the blocks"))
+    }
+}
+
+/// Saves how space in the file is used with every write. Writes take a little
+/// longer, but a node can continue at once after a crash. Otherwise it would
+/// have to read the whole file first, which can hold terabytes.
+fn begin(db: &Database) -> Result<WriteTransaction, StorageError> {
+    let mut transaction = db.begin_write()?;
+    transaction.set_quick_repair(true);
+    Ok(transaction)
+}
+
+fn put(
+    transaction: &WriteTransaction,
+    number: u64,
+    id: &Hash256,
+    block: &Block,
+) -> Result<(), StorageError> {
+    transaction.open_table(HEADERS)?.insert(number, block.header.to_bytes().as_slice())?;
+    transaction.open_table(BLOCKS)?.insert(id.0, block.to_bytes().as_slice())?;
+    Ok(())
+}
