@@ -1,0 +1,16 @@
+# 0101
+
+A payment coin that anyone can mine on an ordinary computer, built to withstand quantum computers from the first block.
+
+**Status: early development.** There is no network and no coin yet.
+
+| | |
+| --- | --- |
+| Mining | RandomX v2 on CPUs, with settings unique to 0101 |
+| Signatures | ML-DSA-87, with an SLH-DSA-SHAKE-256s backup key in every address |
+| Blocks | A blockDAG, one block per second, up to 1 MB each |
+| Supply | 84 coins per block, halving every 125 million blocks, capped below 21 billion |
+| Premine | None |
+
+- [Design](https://claude.ai/artifact/QLMQ7JbgqzAQYwZ7zAYHY8): what is being built and why
+- [Roadmap](docs/ROADMAP.md): what is done and what comes next
