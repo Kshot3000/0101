@@ -9,7 +9,7 @@ use crate::{
     encoding::{Decode, DecodeError, Encode, Reader, encode_byte_list, encode_list},
     hash::{Domain, Hash256, hash256},
     merkle::merkle_root,
-    pow::{CompactTarget, PowHasher},
+    pow::{CompactTarget, PowHasher, proof_number},
     transaction::Transaction,
     validation::{TxError, check_payment},
 };
@@ -22,7 +22,8 @@ pub const MAX_PARENTS: usize = 10;
 pub const MAX_EXTRA_BYTES: usize = 128;
 const MAX_BLOCK_TXS: usize = 20_000;
 
-/// The part of a block that is mined.
+/// The part of a block that is mined. Its format is final: tests compare it
+/// with a fixed example.
 ///
 /// It carries no height or position. Those are always worked out from the
 /// parents, because trusting a height written by the miner is what allowed the
@@ -36,10 +37,16 @@ pub struct BlockHeader {
     pub tx_root: Hash256,
     /// Commits to the signatures separately, so they can be discarded later.
     pub witness_root: Hash256,
+    /// The unspent outputs as they were a while ago, see
+    /// [`crate::state_root::state_position`]. A block that states this wrongly is
+    /// still valid, but its miner is not paid.
+    pub state_root: Hash256,
     /// Milliseconds since the start of 1970, UTC.
     pub timestamp_ms: u64,
     pub target: CompactTarget,
     pub nonce: u64,
+    /// The mining hash of everything above.
+    pub mining_hash: Hash256,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,6 +80,8 @@ pub enum BlockError {
     WrongTarget,
     #[error("the block does not contain enough mining work")]
     InsufficientWork,
+    #[error("the block states a false mining hash")]
+    FalseMiningHash,
     #[error("the block is too large")]
     TooLarge,
     #[error("the coinbase carries too much extra data")]
@@ -92,13 +101,28 @@ impl BlockHeader {
         hash256(Domain::BlockId, &[&self.to_bytes()])
     }
 
-    /// Checks the header alone. `expected_target` must come from the node's own
-    /// difficulty calculation, never from the header.
-    pub fn check(
-        &self,
-        expected_target: CompactTarget,
-        pow: &impl PowHasher,
-    ) -> Result<(), BlockError> {
+    /// The bytes to compute the mining hash of.
+    pub fn mining_input(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.encode_mining_input(&mut out);
+        out
+    }
+
+    fn encode_mining_input(&self, out: &mut Vec<u8>) {
+        self.version.encode(out);
+        encode_list(&self.parents, out);
+        self.tx_root.encode(out);
+        self.witness_root.encode(out);
+        self.state_root.encode(out);
+        self.timestamp_ms.encode(out);
+        self.target.0.encode(out);
+        self.nonce.encode(out);
+    }
+
+    /// Checks everything about the header alone except that its mining hash is
+    /// true. This takes about a microsecond. `expected_target` must come from
+    /// the node's own difficulty calculation, never from the header.
+    pub fn check_quickly(&self, expected_target: CompactTarget) -> Result<(), BlockError> {
         if self.version != BLOCK_VERSION {
             return Err(BlockError::Version);
         }
@@ -111,8 +135,21 @@ impl BlockHeader {
         if self.target != expected_target {
             return Err(BlockError::WrongTarget);
         }
-        if !self.target.is_met_by(&pow.pow_hash(&self.to_bytes())) {
+        if !self.target.is_met_by(&proof_number(&self.mining_input(), &self.mining_hash)) {
             return Err(BlockError::InsufficientWork);
+        }
+        Ok(())
+    }
+
+    /// The full check, with the slow mining hash last.
+    pub fn check(
+        &self,
+        expected_target: CompactTarget,
+        pow: &impl PowHasher,
+    ) -> Result<(), BlockError> {
+        self.check_quickly(expected_target)?;
+        if pow.pow_hash(&self.mining_input()) != self.mining_hash {
+            return Err(BlockError::FalseMiningHash);
         }
         Ok(())
     }
@@ -167,13 +204,8 @@ impl Block {
 
 impl Encode for BlockHeader {
     fn encode(&self, out: &mut Vec<u8>) {
-        self.version.encode(out);
-        encode_list(&self.parents, out);
-        self.tx_root.encode(out);
-        self.witness_root.encode(out);
-        self.timestamp_ms.encode(out);
-        self.target.0.encode(out);
-        self.nonce.encode(out);
+        self.encode_mining_input(out);
+        self.mining_hash.encode(out);
     }
 }
 
@@ -184,9 +216,11 @@ impl Decode for BlockHeader {
             parents: input.list(MAX_PARENTS)?,
             tx_root: Hash256::decode(input)?,
             witness_root: Hash256::decode(input)?,
+            state_root: Hash256::decode(input)?,
             timestamp_ms: u64::decode(input)?,
             target: CompactTarget(u32::decode(input)?),
             nonce: u64::decode(input)?,
+            mining_hash: Hash256::decode(input)?,
         })
     }
 }

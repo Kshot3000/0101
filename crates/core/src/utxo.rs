@@ -4,7 +4,10 @@ use std::collections::HashMap;
 
 use thiserror::Error;
 
-use crate::transaction::{OutPoint, Transaction, TxOutput};
+use crate::{
+    encoding::{Decode, DecodeError, Encode, Reader},
+    transaction::{OutPoint, Transaction, TxOutput},
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UtxoEntry {
@@ -12,6 +15,28 @@ pub struct UtxoEntry {
     /// The blue score of the block whose order created the output.
     pub created_at: u64,
     pub is_coinbase: bool,
+}
+
+impl Encode for UtxoEntry {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.output.encode(out);
+        self.created_at.encode(out);
+        u8::from(self.is_coinbase).encode(out);
+    }
+}
+
+impl Decode for UtxoEntry {
+    fn decode(input: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        Ok(Self {
+            output: TxOutput::decode(input)?,
+            created_at: u64::decode(input)?,
+            is_coinbase: match u8::decode(input)? {
+                0 => false,
+                1 => true,
+                _ => return Err(DecodeError::Invalid("coinbase mark")),
+            },
+        })
+    }
 }
 
 /// Read access to unspent outputs, whatever stores them.

@@ -2,7 +2,7 @@
 
 use primitive_types::U256;
 
-use crate::hash::Hash256;
+use crate::hash::{Domain, Hash256, hash256};
 
 /// The mining key changes once per this many blocks, about every three days.
 pub const KEY_INTERVAL: u64 = 1 << 18;
@@ -24,8 +24,19 @@ pub fn key_position(position: u64) -> u64 {
 
 /// The mining algorithm, set up for one key. See the `zero1-randomx` crate.
 pub trait PowHasher {
-    /// Hashes a complete encoded block header.
+    /// Hashes [`crate::block::BlockHeader::mining_input`].
     fn pow_hash(&self, header: &[u8]) -> Hash256;
+}
+
+/// The number that must meet the target.
+///
+/// It is an ordinary hash of the mining input and the mining hash. The header
+/// states the mining hash, so anyone can check this number at once, and compute
+/// the slow mining hash only if it is good. Faking it takes as many ordinary
+/// hashes as mining takes slow ones. That stops junk from being free, and lets
+/// a new node check all old headers quickly and only a random sample in full.
+pub fn proof_number(mining_input: &[u8], mining_hash: &Hash256) -> Hash256 {
+    hash256(Domain::Pow, &[&mining_hash.0, mining_input])
 }
 
 /// A mining target in compact form: one byte of size, three of precision.
@@ -67,7 +78,7 @@ impl CompactTarget {
         })
     }
 
-    /// Whether a mining hash, read as a little-endian number, is low enough.
+    /// Whether a [`proof_number`], read as a little-endian number, is low enough.
     pub fn is_met_by(self, hash: &Hash256) -> bool {
         self.expand().is_some_and(|target| U256::from_little_endian(&hash.0) <= target)
     }

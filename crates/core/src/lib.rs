@@ -14,6 +14,7 @@ pub mod keys;
 pub mod merkle;
 pub mod network;
 pub mod pow;
+pub mod state_root;
 pub mod transaction;
 pub mod utxo;
 pub mod validation;

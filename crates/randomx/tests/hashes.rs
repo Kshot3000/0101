@@ -2,7 +2,11 @@
 
 use std::{fs, sync::Arc, thread};
 
-use zero1_core::{hash::Hash256, pow::PowHasher};
+use zero1_core::{
+    block::{BLOCK_VERSION, BlockError, BlockHeader},
+    hash::Hash256,
+    pow::{CompactTarget, PowHasher},
+};
 use zero1_randomx::{Cache, Dataset, Engine, Verifier, Vm};
 
 const KEY: Hash256 = Hash256([1; 32]);
@@ -53,6 +57,38 @@ fn verifier_depends_on_key_and_input() {
     assert_eq!(one.pow_hash(b"0101").to_string(), EXPECTED[1].1);
     assert_ne!(one.pow_hash(b"0101"), two.pow_hash(b"0101"));
     assert_ne!(one.pow_hash(b"0101"), one.pow_hash(b"0102"));
+}
+
+#[test]
+fn a_mined_header_passes_the_full_check() {
+    let target = CompactTarget(0x203f_ffff);
+    let verifier = Verifier::new(&KEY).unwrap();
+    let mut header = BlockHeader {
+        version: BLOCK_VERSION,
+        parents: vec![KEY],
+        tx_root: KEY,
+        witness_root: KEY,
+        state_root: KEY,
+        timestamp_ms: 0,
+        target,
+        nonce: 0,
+        mining_hash: KEY,
+    };
+    let good = loop {
+        header.mining_hash = verifier.pow_hash(&header.mining_input());
+        if header.check_quickly(target).is_ok() {
+            break header;
+        }
+        header.nonce += 1;
+    };
+    assert_eq!(good.check(target, &verifier), Ok(()));
+
+    let mut fake = good;
+    fake.mining_hash = Hash256([0; 32]);
+    while fake.check_quickly(target).is_err() {
+        fake.nonce += 1;
+    }
+    assert_eq!(fake.check(target, &verifier), Err(BlockError::FalseMiningHash));
 }
 
 /// Windows builds read the settings from a second file, which must match.

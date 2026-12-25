@@ -35,6 +35,10 @@ pub enum Domain {
     MerkleNode,
     MerkleRoot,
     BlockId,
+    Pow,
+    StateKey,
+    StateLeaf,
+    StateNode,
 }
 
 impl Domain {
@@ -51,6 +55,10 @@ impl Domain {
             Self::MerkleNode => b"0101/merkle-node",
             Self::MerkleRoot => b"0101/merkle-root",
             Self::BlockId => b"0101/block-id",
+            Self::Pow => b"0101/pow",
+            Self::StateKey => b"0101/state-key",
+            Self::StateLeaf => b"0101/state-leaf",
+            Self::StateNode => b"0101/state-node",
         }
     }
 }

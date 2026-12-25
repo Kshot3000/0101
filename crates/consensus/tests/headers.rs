@@ -9,11 +9,13 @@ use zero1_core::{
     block::{BLOCK_VERSION, BlockError, BlockHeader},
     hash::Hash256,
     pow::{CompactTarget, KEY_DELAY, KEY_INTERVAL},
+    state_root::STATE_INTERVAL,
 };
 
 const START: u64 = 1_800_000_000_000;
 
-/// Accepts every header. The simulations decide who finds blocks when.
+/// A mining hash that costs nothing. The simulations decide who finds blocks
+/// when, and use a low difficulty so that [`mine`] is quick.
 struct FreePow;
 
 impl KeyedPow for FreePow {
@@ -22,7 +24,16 @@ impl KeyedPow for FreePow {
     }
 }
 
-/// Accepts only headers checked with one particular key.
+/// Must not be used at all.
+struct NoPow;
+
+impl KeyedPow for NoPow {
+    fn pow_hash(&self, _key: &Hash256, _header: &[u8]) -> Hash256 {
+        panic!("the slow hash was computed for junk")
+    }
+}
+
+/// Like [`FreePow`] with one particular key, and different with any other.
 struct OnlyKey(Hash256);
 
 impl KeyedPow for OnlyKey {
@@ -37,10 +48,20 @@ fn header(parents: Vec<Hash256>, target: CompactTarget, timestamp_ms: u64) -> Bl
         parents,
         tx_root: Hash256::default(),
         witness_root: Hash256::default(),
+        state_root: Hash256::default(),
         timestamp_ms,
         target,
         nonce: 0,
+        mining_hash: Hash256::default(),
     }
+}
+
+/// Finds a nonce with which the header passes with [`FreePow`].
+fn mine(mut header: BlockHeader) -> BlockHeader {
+    while header.check_quickly(header.target).is_err() {
+        header.nonce += 1;
+    }
+    header
 }
 
 /// A target that takes this many hashes on average.
@@ -57,7 +78,7 @@ fn new_dag(hashes: u64) -> HeaderDag {
 fn extend(dag: &mut HeaderDag, timestamp_ms: u64) -> Hash256 {
     let parents = dag.dag().parents_for_new_block();
     let target = dag.requirements(&parents).unwrap().target;
-    let block = header(parents, target, timestamp_ms);
+    let block = mine(header(parents, target, timestamp_ms));
     dag.add(&block, timestamp_ms, &FreePow).unwrap();
     block.id()
 }
@@ -138,8 +159,9 @@ impl Network {
                 block.timestamp_ms = self.now_ms as u64 + MAX_FUTURE_MS;
             }
             self.nonce += 1;
-            block.nonce = self.nonce;
-            self.in_flight.push((self.now_ms + self.delay_ms, block));
+            // Room for the search, so that no two blocks are the same.
+            block.nonce = self.nonce << 32;
+            self.in_flight.push((self.now_ms + self.delay_ms, mine(block)));
             found += 1;
         }
     }
@@ -151,35 +173,35 @@ fn assert_close(actual: f64, expected: f64, tolerance: f64) {
 
 #[test]
 fn steady_mining_gives_one_block_per_second() {
-    let mut network = Network::new(1_000_000, 500.0);
-    assert_close(network.run(3_600.0, 1e6), 1.0, 0.05);
+    let mut network = Network::new(128, 500.0);
+    assert_close(network.run(3_600.0, 128.0), 1.0, 0.05);
 }
 
 #[test]
 fn difficulty_follows_miners_who_join_and_leave() {
-    let mut network = Network::new(1_000_000, 500.0);
-    network.run(600.0, 1e6);
+    let mut network = Network::new(128, 500.0);
+    network.run(600.0, 128.0);
 
     // Ten times the power: a burst at first, back to normal within 90 minutes.
-    assert!(network.run(60.0, 1e7) > 5.0);
-    network.run(5_400.0, 1e7);
-    assert_close(network.run(1_800.0, 1e7), 1.0, 0.1);
+    assert!(network.run(60.0, 1280.0) > 5.0);
+    network.run(5_400.0, 1280.0);
+    assert_close(network.run(1_800.0, 1280.0), 1.0, 0.1);
 
     // Nine in ten miners leave: a block every 10 seconds or so at first, but
     // never stuck, and back to normal in a little over two hours.
-    let slow = network.run(120.0, 1e6);
+    let slow = network.run(120.0, 128.0);
     assert!(slow > 0.02 && slow < 0.3, "{slow}");
-    network.run(8_400.0, 1e6);
-    assert_close(network.run(1_800.0, 1e6), 1.0, 0.1);
+    network.run(8_400.0, 128.0);
+    assert_close(network.run(1_800.0, 128.0), 1.0, 0.1);
 }
 
 /// With 15 seconds of delay many blocks are red. They must still count, or
 /// the difficulty would fall without end.
 #[test]
 fn a_very_slow_network_does_not_run_away() {
-    let mut network = Network::new(1_000_000, 15_000.0);
-    network.run(3_600.0, 1e6);
-    assert_close(network.run(3_600.0, 1e6), 1.0, 0.1);
+    let mut network = Network::new(128, 15_000.0);
+    network.run(3_600.0, 128.0);
+    assert_close(network.run(3_600.0, 128.0), 1.0, 0.1);
     let tip = network.dag.dag().selected_tip();
     let place = network.dag.dag().placement(&tip).unwrap();
     assert!(place.blue_score + 100 < place.pace, "the test needs red blocks");
@@ -189,11 +211,11 @@ fn a_very_slow_network_does_not_run_away() {
 fn lying_about_the_time_gains_little() {
     for seed in 1..=6 {
         for liars in [0.4, 0.6, 1.0] {
-            let mut network = Network::new(1_000_000, 500.0);
+            let mut network = Network::new(128, 500.0);
             network.random = Random(seed);
             network.liars = liars;
-            network.run(1_800.0, 1e6);
-            assert_close(network.run(3_600.0, 1e6), 1.0, 0.06);
+            network.run(1_800.0, 128.0);
+            assert_close(network.run(3_600.0, 128.0), 1.0, 0.06);
         }
     }
 }
@@ -209,7 +231,8 @@ fn honest_miners_are_not_shut_out_by_liars() {
     }
     let parents = dag.dag().parents_for_new_block();
     let required = dag.requirements(&parents).unwrap();
-    let mut add = |time| dag.add(&header(parents.clone(), required.target, time), now, &FreePow);
+    let mut add =
+        |time| dag.add(&mine(header(parents.clone(), required.target, time)), now, &FreePow);
     assert_eq!(add(now), Err(HeaderError::TooOld));
     assert!(add(required.timestamp(now)).is_ok());
 }
@@ -226,7 +249,8 @@ fn timestamps_are_limited_on_both_sides() {
     assert_eq!(required.min_timestamp_ms, START + middle * 1_000 + 1);
 
     let now = START + 100_000;
-    let mut add = |time| dag.add(&header(parents.clone(), required.target, time), now, &FreePow);
+    let mut add =
+        |time| dag.add(&mine(header(parents.clone(), required.target, time)), now, &FreePow);
     assert_eq!(add(required.min_timestamp_ms - 1), Err(HeaderError::TooOld));
     assert_eq!(add(now + MAX_FUTURE_MS + 1), Err(HeaderError::TooNew));
     assert!(add(required.min_timestamp_ms).is_ok());
@@ -237,13 +261,18 @@ fn timestamps_are_limited_on_both_sides() {
 fn a_miner_cannot_pick_the_difficulty_or_skip_the_work() {
     let mut dag = new_dag(1_000);
     let genesis = dag.dag().selected_tip();
-    let easy = header(vec![genesis], target_for(1), START + 1_000);
+    let easy = mine(header(vec![genesis], target_for(1), START + 1_000));
     let wrong = HeaderError::Block(BlockError::WrongTarget);
     assert_eq!(dag.add(&easy, START, &FreePow), Err(wrong));
 
     let good = header(vec![genesis], target_for(1_000), START + 1_000);
     let no_work = HeaderError::Block(BlockError::InsufficientWork);
-    assert_eq!(dag.add(&good, START, &OnlyKey(Hash256([9; 32]))), Err(no_work));
+    assert_eq!(dag.add(&good, START, &NoPow), Err(no_work));
+
+    // Work on an invented mining hash, or with the wrong key, is found out.
+    let good = mine(good);
+    let false_hash = HeaderError::Block(BlockError::FalseMiningHash);
+    assert_eq!(dag.add(&good, START, &OnlyKey(Hash256([9; 32]))), Err(false_hash));
     assert!(dag.add(&good, START, &OnlyKey(genesis)).is_ok());
     assert_eq!(dag.add(&good, START, &FreePow), Err(DagError::Duplicate.into()));
 }
@@ -262,7 +291,7 @@ fn old_easy_blocks_do_not_affect_the_pace() {
     let mut side = genesis;
     for n in 1..=100 {
         let target = dag.requirements(&[side]).unwrap().target;
-        let block = header(vec![side], target, START + n);
+        let block = mine(header(vec![side], target, START + n));
         dag.add(&block, START, &FreePow).unwrap();
         side = block.id();
     }
@@ -285,7 +314,7 @@ fn the_mining_key_comes_from_the_right_block() {
         assert_eq!(required.placement.blue_score, position);
         let expected = if position < first_change { genesis } else { key_block };
         assert_eq!(required.pow_key, expected);
-        let block = header(vec![parent], required.target, START + position * 1_000);
+        let block = mine(header(vec![parent], required.target, START + position * 1_000));
         dag.add(&block, block.timestamp_ms, &FreePow).unwrap();
         parent = block.id();
         if position == KEY_INTERVAL {
@@ -293,4 +322,16 @@ fn the_mining_key_comes_from_the_right_block() {
         }
     }
     assert_ne!(key_block, genesis);
+}
+
+#[test]
+fn headers_state_the_unspent_outputs_of_a_settled_block() {
+    let mut dag = new_dag(1);
+    let mut chain = vec![dag.dag().selected_tip()];
+    for position in 1..=2 * STATE_INTERVAL + 1 {
+        let required = dag.requirements(&chain[chain.len() - 1..]).unwrap();
+        let expected = if position < 2 * STATE_INTERVAL { 0 } else { STATE_INTERVAL };
+        assert_eq!(required.state_block, chain[expected as usize]);
+        chain.push(extend(&mut dag, START + position * 1_000));
+    }
 }

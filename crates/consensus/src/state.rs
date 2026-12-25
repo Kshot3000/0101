@@ -13,8 +13,14 @@
 //!   payments that took effect.
 //! * Red blocks earn nothing. Their fees go to the merging block, so there is
 //!   a reason to include their payments and none to mine in secret.
+//! * Blocks also state a hash of the unspent outputs, for the benefit of new
+//!   nodes. A blue block that states it wrongly is treated like a red one when
+//!   it comes to payment. Its reward is never created.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use thiserror::Error;
 use zero1_core::{
@@ -23,6 +29,7 @@ use zero1_core::{
     emission::block_reward,
     hash::Hash256,
     network::Network,
+    state_root::{STATE_INTERVAL, state_position, state_root},
     transaction::{OutPoint, TxOutput},
     utxo::{Undo, UtxoSet},
     validation::{SpendContext, check_spend},
@@ -83,6 +90,9 @@ pub struct ChainState {
     utxos: UtxoSet,
     /// What each block between `base` and `tip` changed.
     applied: HashMap<Hash256, Applied>,
+    /// The hash of the unspent outputs at each chain block that others state,
+    /// see [`state_position`]. There are about 21 a day.
+    roots: HashMap<Hash256, Hash256>,
 }
 
 impl ChainState {
@@ -95,6 +105,7 @@ impl ChainState {
             tip: genesis,
             utxos: UtxoSet::default(),
             applied: HashMap::new(),
+            roots: HashMap::new(),
         }
     }
 
@@ -105,6 +116,20 @@ impl ChainState {
 
     pub fn utxos(&self) -> &UtxoSet {
         &self.utxos
+    }
+
+    /// The hash of the unspent outputs as seen from a block on the selected
+    /// chain, if it is one that later blocks have to state.
+    pub fn root_at(&self, block: &Hash256) -> Option<Hash256> {
+        self.roots.get(block).copied()
+    }
+
+    /// Whether a block states the right unspent outputs.
+    fn states_correctly(&self, id: &Hash256, block: &Block, dag: &BlockDag) -> bool {
+        let Some(place) = dag.placement(id) else { return false };
+        dag.chain_block_at(&place.selected_parent, state_position(place.blue_score))
+            .and_then(|at| self.root_at(&at))
+            .is_some_and(|root| root == block.header.state_root)
     }
 
     /// Moves to the view of another block, normally the selected tip. Blocks
@@ -164,6 +189,7 @@ impl ChainState {
             self.utxos.revert(undo);
         }
         self.tip = applied.parent;
+        self.roots.remove(&self.tip);
         ChainStep { block, payments: applied.payments }
     }
 
@@ -187,6 +213,14 @@ impl ChainState {
             .collect::<Result<Vec<_>, StateError>>()?;
 
         let position = placement.blue_score;
+        let parent = placement.selected_parent;
+        // Is the parent the last chain block up to a multiple of the interval?
+        let reached = dag.placement(&parent).map_or(0, |place| place.blue_score);
+        let last_multiple = (position - 1) / STATE_INTERVAL * STATE_INTERVAL;
+        if reached <= last_multiple {
+            self.roots.insert(parent, state_root(self.utxos.iter()));
+        }
+
         let context = SpendContext {
             network: self.network,
             position,
@@ -210,6 +244,12 @@ impl ChainState {
         // Rewards are numbered by position among all blue blocks. The first
         // blue block here comes right after those behind the selected parent.
         let first = placement.blue_score - placement.blues.len() as u64;
+        let rewards: HashMap<Hash256, u64> = placement.blues.iter().copied().zip(first..).collect();
+        let paid: HashSet<Hash256> = merged
+            .iter()
+            .filter(|(id, block)| rewards.contains_key(id) && self.states_correctly(id, block, dag))
+            .map(|(id, _)| *id)
+            .collect();
         let mut credit = |block: Hash256, index: u32, contents: &Block, amount: Amount| {
             if amount == Amount::ZERO {
                 return;
@@ -219,10 +259,9 @@ impl ChainState {
             let done = self.utxos.credit(outpoint, output, position);
             undo.push(done.expect("a block is merged once on a chain"));
         };
-        let rewards: HashMap<Hash256, u64> = placement.blues.iter().copied().zip(first..).collect();
         let mut red_fees = Amount::ZERO;
         for (merged, block) in &merged {
-            match rewards.get(merged) {
+            match rewards.get(merged).filter(|_| paid.contains(merged)) {
                 // Genesis has number 0 and is not paid.
                 Some(number) => {
                     let earned = add(block_reward(number - 1), fees[merged]);
@@ -233,7 +272,6 @@ impl ChainState {
         }
         credit(id, RED_FEES_INDEX, &own, red_fees);
 
-        let parent = placement.selected_parent;
         self.applied.insert(id, Applied { parent, payments: payments.clone(), undo });
         self.tip = id;
         Ok(ChainStep { block: id, payments })

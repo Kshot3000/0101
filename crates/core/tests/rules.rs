@@ -14,7 +14,7 @@ use zero1_core::{
     hash::Hash256,
     keys::{KeySet, Seed},
     network::Network,
-    pow::{CompactTarget, PowHasher},
+    pow::{CompactTarget, PowHasher, proof_number},
     transaction::{KeyChoice, OutPoint, Transaction, TxOutput, Witness},
     utxo::{UtxoError, UtxoSet, UtxoView},
     validation::{COINBASE_MATURITY, SpendContext, TxError, check_payment, check_spend},
@@ -199,7 +199,7 @@ impl PowHasher for FixedPow {
 const WORK_DONE: FixedPow = FixedPow(Hash256([0; 32]));
 
 fn target() -> CompactTarget {
-    CompactTarget::from_target(U256::MAX >> 16)
+    CompactTarget::from_target(U256::MAX >> 8)
 }
 
 fn block(payments: Vec<Transaction>) -> Block {
@@ -209,11 +209,24 @@ fn block(payments: Vec<Transaction>) -> Block {
         parents: vec![Hash256([1; 32]), Hash256([2; 32])],
         tx_root: tx_root(&coinbase, &payments),
         witness_root: witness_root(&payments),
+        state_root: Hash256([3; 32]),
         timestamp_ms: 1_800_000_000_000,
         target: target(),
         nonce: 0,
+        mining_hash: WORK_DONE.0,
     };
-    Block { header, coinbase, payments }
+    mine(Block { header, coinbase, payments })
+}
+
+/// Finds a nonce for [`WORK_DONE`].
+fn mine(mut block: Block) -> Block {
+    let is_good = |header: &BlockHeader| {
+        target().is_met_by(&proof_number(&header.mining_input(), &header.mining_hash))
+    };
+    while !is_good(&block.header) {
+        block.header.nonce += 1;
+    }
+    block
 }
 
 fn sample_payment() -> Transaction {
@@ -234,7 +247,7 @@ fn bad_headers_are_refused() {
     let with = |change: fn(&mut BlockHeader)| {
         let mut block = good.clone();
         change(&mut block.header);
-        block.check(target(), &WORK_DONE)
+        mine(block).check(target(), &WORK_DONE)
     };
     assert_eq!(with(|h| h.version = 2), Err(BlockError::Version));
     assert_eq!(with(|h| h.parents.clear()), Err(BlockError::ParentCount));
@@ -252,8 +265,72 @@ fn bad_headers_are_refused() {
     assert_eq!(with(|h| h.tx_root = Hash256::default()), Err(BlockError::TxRoot));
     assert_eq!(with(|h| h.witness_root = Hash256::default()), Err(BlockError::WitnessRoot));
 
-    let no_work = FixedPow(Hash256([0xff; 32]));
-    assert_eq!(good.check(target(), &no_work), Err(BlockError::InsufficientWork));
+    // Work on a false mining hash is found out by the full check only.
+    let other = FixedPow(Hash256([0xff; 32]));
+    assert_eq!(good.header.check_quickly(target()), Ok(()));
+    assert_eq!(good.check(target(), &other), Err(BlockError::FalseMiningHash));
+
+    // The work covers every field.
+    let changes: [fn(&mut BlockHeader); 7] = [
+        |h| h.parents[0].0[0] ^= 1,
+        |h| h.tx_root.0[0] ^= 1,
+        |h| h.witness_root.0[0] ^= 1,
+        |h| h.state_root.0[0] ^= 1,
+        |h| h.timestamp_ms += 1,
+        |h| h.nonce += 1,
+        |h| h.mining_hash.0[0] ^= 1,
+    ];
+    let number = |h: &BlockHeader| proof_number(&h.mining_input(), &h.mining_hash);
+    for change in changes {
+        let mut header = good.header.clone();
+        change(&mut header);
+        assert_ne!(number(&header), number(&good.header));
+        assert_ne!(header.id(), good.header.id());
+    }
+}
+
+/// If this test fails, existing blocks can no longer be read. The format must
+/// not change without a new block version.
+#[test]
+fn the_header_format_is_frozen() {
+    let header = BlockHeader {
+        version: BLOCK_VERSION,
+        parents: vec![Hash256([1; 32]), Hash256([2; 32])],
+        tx_root: Hash256([3; 32]),
+        witness_root: Hash256([4; 32]),
+        state_root: Hash256([5; 32]),
+        timestamp_ms: 0x0102_0304_0506_0708,
+        target: CompactTarget(0x1112_1314),
+        nonce: 0x2122_2324_2526_2728,
+        mining_hash: Hash256([6; 32]),
+    };
+    let same = |byte: &str| byte.repeat(32);
+    let expected = [
+        "0100",     // version
+        "02000000", // number of parents
+        &same("01"),
+        &same("02"),
+        &same("03"),        // payments and reward address
+        &same("04"),        // signatures
+        &same("05"),        // unspent outputs
+        "0807060504030201", // time
+        "14131211",         // target
+        "2827262524232221", // nonce
+        &same("06"),        // mining hash
+    ]
+    .concat();
+    let bytes = header.to_bytes();
+    assert_eq!(hex::encode(&bytes), expected);
+    assert_eq!(BlockHeader::from_bytes(&bytes), Ok(header.clone()));
+    assert_eq!(header.mining_input(), bytes[..bytes.len() - 32]);
+    assert_eq!(
+        proof_number(&header.mining_input(), &header.mining_hash).to_string(),
+        "1a6a05c4061f3aabb87f06278e4ba0072bb9e1aaf183e4fb107986be44eed89c"
+    );
+    assert_eq!(
+        header.id().to_string(),
+        "e46eb7390eef3257fb362f290ba93fe13ec6359ff5624e346b0166c7a8073378"
+    );
 }
 
 #[test]
