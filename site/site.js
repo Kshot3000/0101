@@ -270,29 +270,22 @@ const gap = rnd => -Math.log(1 - rnd());
 
 /* ---------- Quantum: which key is in use ---------- */
 {
-  const cases = [
-    { on: [0], say: ['Signs this payment', 'Waiting', 'Waiting'], note: 'A typical first payment takes 2,393 bytes, about a third of the size of a later one. The two unused keys add only a 32-byte hash each.' },
-    { on: [1], say: ['Used once, never again', 'Signs this payment', 'Waiting'], note: 'If an address is used again, or a wallet cannot be sure whether its one-time key was used, it signs with ML-DSA-87 instead. That payment takes 7,420 bytes.' },
-    { on: [0, 2], off: 1, say: ['Still works if unused', 'Switched off by the network', 'Moves coins from used addresses'], note: 'The limit: coins could be stolen between the break and the switch-off. Public keys stay hidden until an address is first used, which reduces that exposure.' },
-  ];
-  const set = k => {
-    const c = cases[k];
-    [...$('locks').children].forEach((el, i) => {
-      el.classList.toggle('on', c.on.includes(i)); el.classList.toggle('off', c.off === i);
-      el.querySelector('.act').textContent = c.say[i];
-    });
-    cases.forEach((_, i) => $('q' + i).setAttribute('aria-pressed', i === k));
-    $('qNote').textContent = c.note;
+  const set = broke => {
+    $('locks').classList.toggle('broke', broke);
+    $('qNorm').setAttribute('aria-pressed', !broke); $('qBroke').setAttribute('aria-pressed', broke);
+    $('qNote').textContent = broke
+      ? 'The limit: coins could be stolen between the break and the switch-off. Wallets will use a new address each time, which keeps public keys hidden until they are needed.'
+      : 'The address commits to both keys from the start, so the backup is ready without its owner doing anything.';
   };
-  cases.forEach((_, i) => $('q' + i).addEventListener('click', () => set(i))); set(0);
+  $('qNorm').addEventListener('click', () => set(false)); $('qBroke').addEventListener('click', () => set(true)); set(false);
 }
 
 /* ---------- Speed: calculated payments per second ---------- */
 {
-  const rows = [['WOTS, for the first payment from an address', 417, 1671], ['ML-DSA-87, for later payments', 134, 539], ['ML-DSA-65, a weaker level 0101 does not use', 185, 740], ['ML-DSA-44, the weakest level, also not used', 258, 1033]];
-  $('speedBars').innerHTML = rows.map((r, i) => `<div class="${i < 2 ? 'hot' : ''}"><span>${r[0]}</span><i></i><b></b></div>`).join('');
+  const rows = [['ML-DSA-87, the highest level, chosen for 0101', 135, 541], ['ML-DSA-65, middle level', 185, 740], ['ML-DSA-44, lowest level', 258, 1033]];
+  $('speedBars').innerHTML = rows.map((r, i) => `<div class="${i ? '' : 'hot'}"><span>${r[0]}</span><i></i><b></b></div>`).join('');
   const set = k => {
-    [...$('speedBars').children].forEach((el, i) => { el.children[1].style.setProperty('--w', rows[i][k] / 1671 * 100 + '%'); el.children[2].textContent = fmt(rows[i][k]); });
+    [...$('speedBars').children].forEach((el, i) => { el.children[1].style.setProperty('--w', rows[i][k] / 1033 * 100 + '%'); el.children[2].textContent = fmt(rows[i][k]); });
     $('bHome').setAttribute('aria-pressed', k === 1); $('bFast').setAttribute('aria-pressed', k === 2);
   };
   $('bHome').addEventListener('click', () => set(1)); $('bFast').addEventListener('click', () => set(2)); set(1);
@@ -332,7 +325,6 @@ const gap = rnd => -Math.log(1 - rnd());
 - [x] RandomX v2 mining hash with 0101's own settings, including how the key changes over time
 - [x] Block ordering (GHOSTDAG) for a graph of parallel blocks
 - [x] Difficulty adjustment after every block, and timestamp rules
-- [x] Small one-time signatures (WOTS) for an address's first payment, with ML-DSA after that
 - [ ] Chain state: apply and undo blocks in order, coinbase amounts from the reward index, unique coinbase ids
 - [ ] Finality: how old a block can be before it can no longer be merged or reordered
 - [ ] Freeze the header format, after deciding on RandomX commitments for cheap junk rejection and faster first sync
@@ -346,7 +338,6 @@ const gap = rnd => -Math.log(1 - rnd());
 - [ ] Simulated attacks: withheld blocks, network splits, floods of junk, false difficulty
 ## 3. Wallet and miner
 - [ ] Wallet: backup phrase, sending, receiving, balance
-- [ ] Wallet record of used one-time keys that survives crashes, restored backups and copied wallets
 - [ ] Miner program
 - [ ] Windows, macOS and Linux builds
 - [ ] Discarding old signatures to save disk space

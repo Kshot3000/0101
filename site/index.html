@@ -102,33 +102,26 @@
 <section class="tomato" id="quantum">
   <div class="wrap">
     <div class="head">
-      <h2>Three keys in every address</h2>
-      <p>Large quantum computers are expected to break the signatures that most coins use today. No such machine exists yet. 0101 avoids that math everywhere. Each address holds three keys, so no single kind of math has to hold forever.</p>
+      <h2>Two locks on every address</h2>
+      <p>Large quantum computers are expected to break the signatures that most coins use today. No such machine exists yet. 0101 avoids that math everywhere, and every address also holds a backup key based on a different kind of math.</p>
     </div>
     <div class="seg" role="group" aria-label="Scenario">
-      <button type="button" id="q0" aria-pressed="true">First payment</button><button type="button" id="q1" aria-pressed="false">Later payments</button><button type="button" id="q2" aria-pressed="false">If ML-DSA were broken</button>
+      <button type="button" id="qNorm" aria-pressed="true">Normal day</button><button type="button" id="qBroke" aria-pressed="false">If ML-DSA were broken</button>
     </div>
     <div class="locks" id="locks">
-      <article class="lock">
-        <svg viewBox="0 0 220 90" aria-hidden="true"><use href="#key"/></svg>
-        <h3>One-time key</h3>
-        <p class="alg">WOTS</p>
-        <p>Small, and relies only on hash functions. It is safe for one payment, and wallets use a new address each time.</p>
-        <p class="act"></p>
-      </article>
-      <article class="lock mid">
+      <article class="lock a">
         <svg viewBox="0 0 220 90" aria-hidden="true"><use href="#key"/><path class="crack" d="M118 12l-12 22 16 10-14 34"/></svg>
-        <h3>Repeat key</h3>
+        <h3>Everyday key</h3>
         <p class="alg">ML-DSA-87</p>
-        <p>NIST’s lattice-based signature standard at its highest security level, safe to use many times.</p>
-        <p class="act"></p>
+        <p>NIST’s lattice-based signature standard at its highest security level.</p>
+        <p class="act" data-n="Signs every payment" data-b="Switched off by the network"></p>
       </article>
-      <article class="lock">
+      <article class="lock b">
         <svg viewBox="0 0 220 90" aria-hidden="true"><use href="#key"/></svg>
         <h3>Backup key</h3>
         <p class="alg">SLH-DSA-SHAKE-256s</p>
         <p>Relies only on hash functions. Its signature is 29,792 bytes, too large for daily use but fine for an emergency.</p>
-        <p class="act"></p>
+        <p class="act" data-n="Waits, adding nothing to a normal payment" data-b="Moves your coins to safety"></p>
       </article>
     </div>
     <p class="note" id="qNote" aria-live="polite"></p>
@@ -137,7 +130,7 @@
       <div><dt>Connections between nodes</dt><dd>ML-KEM-1024, NIST’s post-quantum key exchange at its highest level</dd></div>
       <div><dt>Room to change</dt><dd>Addresses carry a version number, so new signature schemes can be added</dd></div>
     </dl>
-    <p class="state done">Keys, signatures and addresses are built, and ML-DSA and SLH-DSA pass NIST’s published test vectors. The one-time signature is written for 0101 and checked against another implementation. Encrypted node connections are still to come.</p>
+    <p class="state done">Keys, signatures and addresses are built, and the signatures pass NIST’s published test vectors. Encrypted node connections are still to come.</p>
   </div>
 </section>
 
@@ -151,9 +144,9 @@
       <button type="button" id="bHome" aria-pressed="true">1 MB/s, home connection</button><button type="button" id="bFast" aria-pressed="false">4 MB/s, fast fiber</button>
     </div>
     <div class="bars wide" id="speedBars"></div>
-    <p class="note">Payments per second, calculated for one input and two outputs. The top bar assumes every payment is the first from its address, which is how wallets are meant to work. These are not measurements: the test network has to confirm them.</p>
+    <p class="note">Payments per second, calculated for one input and two outputs. These are not measurements: the test network has to confirm them.</p>
     <div class="two">
-      <div><h3>Why not a weaker ML-DSA?</h3><p>Dropping to its lowest level does not even double the speed of later payments, and the one-time signature is already smaller. Moving to 4 MB/s would need at least 32 Mbps of steady download and several times that in upload, which favors data centers.</p></div>
+      <div><h3>Why not pick the smaller signature?</h3><p>Dropping to the weakest level does not even double the speed. Moving to 4 MB/s would need at least 32 Mbps of steady download and several times that in upload, which favors data centers.</p></div>
       <div><h3>Where more speed could come from</h3><p>Combining many signatures into one compact proof could raise the ceiling to about 7,000 payments a second on the same connection. That is still research, and it is not part of the first version.</p></div>
     </div>
     <p>0101 is not the fastest blockchain. The aim is to be the fastest that ordinary people can run at this level of security.</p>
@@ -206,7 +199,6 @@
       <div><dt>Being overpowered at launch</dt><dd>Any small proof-of-work coin can be attacked by someone with more computers. A long public test and an announced start date help miners arrive early.</dd></div>
       <div><dt>Botnets and rented machines</dt><dd>Mining open to every CPU is open to hijacked and rented ones too.</dd></div>
       <div><dt>A new combination</dt><dd>CPU mining, a blockDAG and large quantum-resistant signatures each work alone. The test network has to prove them together.</dd></div>
-      <div><dt>Reusing a one-time key</dt><dd>Signing two payments with the same one-time key can let a thief forge a third. Wallets must record every used key, and that record needs the most careful review.</dd></div>
       <div><dt>Slow first sync</dt><dd>Checking a year of mining proofs could take about six hours on a 4-core server, so new nodes need a safe shortcut.</dd></div>
       <div><dt>No outside audit yet</dt><dd>An independent security review and legal advice come before any launch.</dd></div>
     </dl>
