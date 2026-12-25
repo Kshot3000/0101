@@ -8,6 +8,7 @@ use zero1_core::{
     block::{BlockError, BlockHeader},
     hash::Hash256,
     pow::{CompactTarget, PowHasher, key_position},
+    state_root::state_position,
 };
 
 use crate::{
@@ -59,6 +60,9 @@ pub struct Requirements {
     pub min_timestamp_ms: u64,
     /// The key for the mining hash.
     pub pow_key: Hash256,
+    /// The block whose view of the unspent outputs the header must state. See
+    /// [`crate::state::ChainState::root_at`].
+    pub state_block: Hash256,
 }
 
 impl Requirements {
@@ -121,11 +125,12 @@ impl HeaderDag {
         times.sort_unstable();
         let min_timestamp_ms = times[times.len() / 2] + 1;
 
-        let pow_key = self
-            .dag
-            .chain_block_at(parent, key_position(placement.blue_score))
-            .expect("the selected parent is known");
-        Ok(Requirements { placement, target, min_timestamp_ms, pow_key })
+        let chain_block = |position| {
+            self.dag.chain_block_at(parent, position).expect("the selected parent is known")
+        };
+        let pow_key = chain_block(key_position(placement.blue_score));
+        let state_block = chain_block(state_position(placement.blue_score));
+        Ok(Requirements { placement, target, min_timestamp_ms, pow_key, state_block })
     }
 
     /// Checks a header and adds it. `now_ms` is this computer's clock. The

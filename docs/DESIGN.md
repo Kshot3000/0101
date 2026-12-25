@@ -40,6 +40,7 @@ Chains that advertise thousands of payments per second generally rely on data-ce
 
 - **What a miner needs.** Any modern 64-bit computer with about 2.1 GB of free memory. In a test on a 4-core cloud server, version 2 managed about 1,800 hashes per second.
 - **Checking is cheap.** The same server verified one version 2 proof in 23 milliseconds on one core, using 256 MB. At one block per second, that is about 2% of a core.
+- **Junk is rejected before that.** Each block states its RandomX result, and an ordinary hash over it must meet the difficulty target. That first check takes about a microsecond, so an attacker cannot keep nodes busy with free junk.
 - **Why version 2.** It does about 1.3 to 1.7 times more work per unit of energy on recent AMD chips, by [its authors’ tests](https://github.com/tevador/RandomX). It is newer, and as of October 2026 it was [on Monero’s test network but not its main one](https://cryptoticker.io/en/monero-fcmp-stressnet-fork-october-2026/).
 - **Own settings.** RandomX’s authors recommend this so that rented Monero hashrate cannot be pointed at a new coin unmodified.
 - **Frequent rewards.** One block per second means about 86,400 rewards a day. If 10,000 equal miners took part, each would find about nine blocks a day without joining a pool.
@@ -78,6 +79,7 @@ Payments should first appear in a block in about one second. Safe settlement tak
 - **When history is final.** A block that forked off more than an hour ago can no longer be added. A node never gives up history more than twelve hours old, even for a chain with more work, so a miner with most of the power can rewrite hours but not weeks. For comparison, Monero’s [deepest reorganization](https://www.theblock.co/news/ecosystems/2025-09-15-monero-shaken-by-block-reorg-reviving-tensions-with-qubic-370628) in 2025 went back [36 minutes](https://decrypt.co/339424/moneros-largest-reorg-erases-36-minutes-transaction-history). The cost is that if the network were cut in two for more than twelve hours, people would have to choose which half continues.
 - **Checking signatures is not the limit.** Go’s standard library verified about 3,700 ML-DSA-87 signatures per second on one 2.1 GHz core, and 135 are needed.
 - **Storage.** Permanently full blocks would produce about 32 TB a year. Signatures are 98% of that, so ordinary nodes can drop old ones after checking and keep about 0.6 TB. Archive nodes keep everything for anyone who wants to verify the full history.
+- **Starting a new node.** Each block states a hash of all unspent coins as they were 68 to 137 minutes earlier. A new node can download the coins from anyone and compare them with that hash instead of replaying years of payments. A miner who states it wrongly is not paid.
 
 Two later steps raise capacity. Payment channels settle small payments off-chain, with only the opening and closing on-chain. Combining signatures into one compact proof is the larger gain, but it is still research, and creating the proofs must not require data-center hardware.
 
@@ -101,7 +103,7 @@ The reward starts at 84 coins per block and halves every 125 million rewarded bl
 
 - **Overpowered at launch.** This is the largest risk for any small proof-of-work coin. A long public testnet and an announced launch date help miners arrive early.
 - **Untested combination.** RandomX, a blockDAG and large post-quantum signatures each work alone. No chain running all three turned up in this research, so the testnet must prove the mix.
-- **Slow first sync.** A year of blocks holds about 31.6 million mining proofs. Checking them all could take roughly six hours on the 4-core test server in its fast mode, so new nodes need a safe shortcut.
+- **Slow first sync.** A year of blocks holds about 31.6 million mining proofs. Checking them all could take roughly six hours on the 4-core test server in its fast mode. The block format allows a shortcut: the quick check of a year of blocks takes about half a minute, and a random sample gets the full check. The shortcut still has to be built and tested, and it relies on most mining power being honest.
 - **Close competition.** [Quantus](https://finbold.com/quantus-launches-mainnet-with-post-quantum-cryptography-from-block-one-as-quantum-threat-grows/) launched in September 2026 with ML-DSA signatures, proof-of-work, 12-second blocks and a 21 million cap. CPU mining, the backup key and faster blocks are what set 0101 apart.
 - **Bugs and law.** An outside security audit should come before real money is involved. Rules on issuing coins vary by country, so legal advice belongs before launch.
 

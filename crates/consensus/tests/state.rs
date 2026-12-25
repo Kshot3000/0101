@@ -18,6 +18,7 @@ use zero1_core::{
     keys::{KeySet, Seed},
     network::Network,
     pow::CompactTarget,
+    state_root::{STATE_INTERVAL, state_root},
     transaction::{KeyChoice, OutPoint, Transaction, TxOutput},
     utxo::{UtxoSet, UtxoView},
     validation::{COINBASE_MATURITY, SpendContext, check_spend},
@@ -47,12 +48,21 @@ struct Chain {
     blocks: Blocks,
     genesis: Hash256,
     nonce: u64,
+    /// Stated by the next blocks. The first 8,192 blocks have to state the
+    /// empty set of genesis, which is all zeros.
+    state_root: Hash256,
 }
 
 impl Chain {
     fn new() -> Self {
         let genesis = Hash256([0; 32]);
-        Self { dag: BlockDag::new(genesis), blocks: Blocks::default(), genesis, nonce: 0 }
+        Self {
+            dag: BlockDag::new(genesis),
+            blocks: Blocks::default(),
+            genesis,
+            nonce: 0,
+            state_root: Hash256::default(),
+        }
     }
 
     /// Adds a block mined by one of the [`KEYS`].
@@ -66,9 +76,11 @@ impl Chain {
             parents,
             tx_root: tx_root(&coinbase, &payments),
             witness_root: witness_root(&payments),
+            state_root: self.state_root,
             timestamp_ms: 0,
             target: CompactTarget(0),
             nonce: self.nonce,
+            mining_hash: Hash256::default(),
         };
         let id = header.id();
         self.dag.insert(id, &header.parents, 1.into()).unwrap();
@@ -221,6 +233,57 @@ fn red_blocks_earn_nothing_and_their_fees_go_to_the_merger() {
 }
 
 #[test]
+fn a_false_statement_of_the_unspent_outputs_is_not_paid() {
+    let (mut chain, tip, coins) = Chain::with_coins(1);
+    let tx = pay(coins[0], 0, 1, 900);
+    let before = total(chain.state_at(&tip).utxos());
+    chain.state_root = Hash256([1; 32]);
+    let liar = chain.add(&[tip], 1, vec![tx.clone()]);
+    chain.state_root = Hash256::default();
+    let next = chain.add(&[liar], 2, vec![]);
+
+    // Its payment counts, the fee goes to the next block and the reward to nobody.
+    let state = chain.state_at(&next);
+    assert!(state.utxos().get(&received(&tx).0).is_some());
+    assert_eq!(earned(&state, liar, REWARD_INDEX), None);
+    assert_eq!(earned(&state, next, RED_FEES_INDEX), Some(900));
+    assert_eq!(total(state.utxos()), before + REWARD);
+}
+
+/// From position 8,192 on, blocks must state the outputs as of position 4,096.
+#[test]
+fn stated_outputs_advance_with_the_chain() {
+    let mut chain = Chain::new();
+    let settled = chain.extend(chain.genesis, STATE_INTERVAL);
+    let tip = chain.extend(settled, STATE_INTERVAL - 1);
+    let root = state_root(chain.state_at(&settled).utxos().iter());
+    let mut state = chain.state_at(&tip);
+    assert_eq!(state.root_at(&settled), Some(root));
+    assert_eq!(state.root_at(&chain.genesis), Some(Hash256::default()));
+    assert_eq!(state.root_at(&tip), None);
+
+    for (stated, reward) in [(Hash256::default(), None), (root, Some(REWARD))] {
+        chain.state_root = stated;
+        let block = chain.add(&[tip], 0, vec![]);
+        let next = chain.add(&[block], 0, vec![]);
+        state.move_to(&next, &chain.dag, &chain.blocks).unwrap();
+        assert_eq!(earned(&state, block, REWARD_INDEX), reward);
+        // The tip is the last block that states the outputs of genesis.
+        assert_eq!(earned(&state, tip, REWARD_INDEX), Some(REWARD));
+    }
+
+    // Going back over the settled block and up another branch replaces it.
+    let fork = chain.dag.placement(&settled).unwrap().selected_parent;
+    chain.state_root = Hash256::default();
+    let rival = chain.add(&[fork], 1, vec![]);
+    let rival_tip = chain.extend(rival, 1);
+    state.move_to(&rival_tip, &chain.dag, &chain.blocks).unwrap();
+    assert_eq!(state.root_at(&settled), None);
+    let expected = state_root(chain.state_at(&rival).utxos().iter());
+    assert_eq!(state.root_at(&rival), Some(expected));
+}
+
+#[test]
 fn invalid_payments_are_skipped_without_harm() {
     let (mut chain, tip, coins) = Chain::with_coins(2);
     let mut forged = pay(coins[0], 0, 1, 0);
@@ -316,7 +379,9 @@ fn reference(chain: &Chain, tip: &Hash256) -> UtxoSet {
     path.pop();
     for merger in path.into_iter().rev() {
         let place = chain.dag.placement(&merger).unwrap();
-        let blues: HashSet<_> = place.blues.iter().collect();
+        let is_honest = |id: &Hash256| chain.blocks.0[id].header.state_root == Hash256::default();
+        let paid: HashSet<_> =
+            place.blues.iter().filter(|id| **id != chain.genesis && is_honest(id)).collect();
         let position = place.blue_score;
         let context =
             SpendContext { network: Network::Local, position, primary_keys_enabled: true };
@@ -325,15 +390,17 @@ fn reference(chain: &Chain, tip: &Hash256) -> UtxoSet {
             for payment in &chain.blocks.0[id].payments {
                 if let Ok(fee) = check_spend(payment, &utxos, &context) {
                     utxos.apply(payment, position).unwrap();
-                    let (source, index) = if blues.contains(id) { (*id, 0) } else { (merger, 1) };
+                    let (source, index) = if paid.contains(id) { (*id, 0) } else { (merger, 1) };
                     earnings.entry(OutPoint { source, index }).or_insert((0, source)).0 +=
                         fee.units();
                 }
             }
         }
-        for source in place.blues.into_iter().filter(|id| *id != chain.genesis) {
-            let reward = block_reward(rewarded).units();
-            earnings.entry(OutPoint { source, index: 0 }).or_insert((0, source)).0 += reward;
+        for source in place.blues.iter().copied().filter(|id| *id != chain.genesis) {
+            if paid.contains(&source) {
+                let reward = block_reward(rewarded).units();
+                earnings.entry(OutPoint { source, index: 0 }).or_insert((0, source)).0 += reward;
+            }
             rewarded += 1;
         }
         for (outpoint, (amount, block)) in earnings.into_iter().filter(|(_, e)| e.0 > 0) {
@@ -378,6 +445,8 @@ proptest! {
                 coins.push((received(&tx), to));
                 payments.push(tx);
             }
+            // Some miners state false unspent outputs.
+            chain.state_root = Hash256([u8::from(pick % 5 == 0); 32]);
             ids.push(chain.add(&parents, pick as usize % 3, payments));
         }
 
@@ -388,8 +457,14 @@ proptest! {
             prop_assert_eq!(state.tip(), target);
             prop_assert_eq!(state.utxos(), &reference(&chain, &target));
             // No coin is ever lost or created outside the schedule. Genesis is
-            // counted in the blue score and is not paid.
-            let mined = chain.dag.placement(&target).unwrap().blue_score - 1;
+            // counted in the blue score and is not paid, and neither are liars.
+            let places = chain.dag.selected_chain(&target).filter_map(|id| chain.dag.placement(&id));
+            let blues = places.flat_map(|place| place.blues);
+            let is_honest = |id: &Hash256| {
+                *id != chain.genesis
+                    && chain.blocks.0[id].header.state_root == Hash256::default()
+            };
+            let mined = blues.filter(is_honest).count() as u64;
             prop_assert_eq!(total(state.utxos()), mined * REWARD);
         }
     }
