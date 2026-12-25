@@ -4,7 +4,7 @@ Items are built in order. Each one is finished when its tests pass in CI and it 
 
 ## 1. Core rules
 
-- [ ] Keys, addresses, payments, supply schedule and single-block checks
+- [x] Keys, addresses, payments, supply schedule and single-block checks
 - [ ] RandomX v2 mining hash with 0101's own settings, including how the key changes over time
 - [ ] Block ordering (GHOSTDAG) for a graph of parallel blocks
 - [ ] Difficulty adjustment after every block, and timestamp rules
