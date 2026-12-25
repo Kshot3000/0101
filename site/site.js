@@ -328,7 +328,7 @@ const gap = rnd => -Math.log(1 - rnd());
 - [x] Chain state: apply and undo blocks in order, coinbase amounts from the reward index, unique coinbase ids
 - [x] Finality: how old a block can be before it can no longer be merged or reordered
 - [x] Freeze the header format: a quick check of the mining work before the slow one, and a hash of the unspent coins for new nodes
-- [ ] Genesis blocks for the local and test networks
+- [x] Genesis blocks for the local and test networks. The test network's own is made when its start is announced
 ## 2. Local network
 - [ ] Block and state storage on disk that survives a crash, updating the hash of the unspent coins without rereading them all
 - [ ] Pool of waiting payments, with fee rules
@@ -343,7 +343,7 @@ const gap = rnd => -Math.log(1 - rnd());
 - [ ] Discarding old signatures to save disk space
 - [ ] Faster first sync: download the unspent coins, quick-check all headers and fully check a random sample
 ## 4. Needs Kshot
-- [ ] Public testnet: hosting and announcement
+- [ ] Public testnet: hosting, start time and announcement
 - [ ] Independent security audit
 - [ ] Legal advice, then launch`;
   const parse = md => {
