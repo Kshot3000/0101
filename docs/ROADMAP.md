@@ -11,7 +11,7 @@ Items are built in order. Each one is finished when its tests pass in CI and it 
 - [x] Chain state: apply and undo blocks in order, coinbase amounts from the reward index, unique coinbase ids
 - [x] Finality: how old a block can be before it can no longer be merged or reordered
 - [x] Freeze the header format: a quick check of the mining work before the slow one, and a hash of the unspent coins for new nodes
-- [ ] Genesis blocks for the local and test networks
+- [x] Genesis blocks for the local and test networks. The test network's own is made when its start is announced
 
 ## 2. Local network
 
@@ -32,6 +32,6 @@ Items are built in order. Each one is finished when its tests pass in CI and it 
 
 ## 4. Needs Kshot
 
-- [ ] Public testnet: hosting and announcement
+- [ ] Public testnet: hosting, start time and announcement
 - [ ] Independent security audit
 - [ ] Legal advice, then launch

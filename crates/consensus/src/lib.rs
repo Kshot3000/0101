@@ -3,5 +3,6 @@
 
 pub mod dag;
 pub mod difficulty;
+pub mod genesis;
 pub mod headers;
 pub mod state;
