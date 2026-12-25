@@ -4,6 +4,8 @@ description = "Consensus rules of the 0101 chain: keys, payments, supply and blo
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
 publish.workspace = true
 
 [lints]

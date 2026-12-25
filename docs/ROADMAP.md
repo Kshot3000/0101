@@ -30,7 +30,6 @@ Items are built in order. Each one is finished when its tests pass in CI and it 
 
 ## 4. Needs Kshot
 
-- [ ] Choose a software license
 - [ ] Public testnet: hosting and announcement
 - [ ] Independent security audit
 - [ ] Legal advice, then launch
