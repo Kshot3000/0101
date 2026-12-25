@@ -6,7 +6,7 @@ use thiserror::Error;
 
 use crate::{
     encoding::{Decode, DecodeError, Encode, Reader, encode_list},
-    transaction::{MAX_INPUTS, MAX_OUTPUTS, OutPoint, Transaction, TxOutput},
+    transaction::{MAX_TX_COINS, OutPoint, Transaction, TxOutput},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,7 +126,7 @@ impl Encode for Undo {
 
 impl Decode for Undo {
     fn decode(input: &mut Reader<'_>) -> Result<Self, DecodeError> {
-        Ok(Self { spent: input.list(MAX_INPUTS)?, created: input.list(MAX_OUTPUTS)? })
+        Ok(Self { spent: input.list(MAX_TX_COINS)?, created: input.list(MAX_TX_COINS)? })
     }
 }
 

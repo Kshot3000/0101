@@ -20,7 +20,15 @@ pub const MAX_BLOCK_BYTES: usize = 1_000_000;
 pub const MAX_PARENTS: usize = 10;
 /// Free space for the miner's own use.
 pub const MAX_EXTRA_BYTES: usize = 128;
-const MAX_BLOCK_TXS: usize = 20_000;
+/// How many inputs and outputs the payments of a block can have together.
+///
+/// Every node must look up and store each of them. Tiny outputs take so little
+/// space that a block could otherwise hold 24,000, more than a home computer can
+/// store in the second until the next block. A block full of ordinary payments
+/// has about 400.
+pub const MAX_BLOCK_COINS: usize = 1_000;
+/// Each payment has at least one input and one output.
+const MAX_BLOCK_TXS: usize = MAX_BLOCK_COINS / 2;
 
 /// The part of a block that is mined. Its format is final: tests compare it
 /// with a fixed example.
@@ -84,6 +92,8 @@ pub enum BlockError {
     FalseMiningHash,
     #[error("the block is too large")]
     TooLarge,
+    #[error("the block spends and creates more than {MAX_BLOCK_COINS} outputs")]
+    TooManyCoins,
     #[error("the coinbase carries too much extra data")]
     ExtraTooLong,
     #[error("the header does not match the transactions")]
@@ -186,8 +196,13 @@ impl Block {
     /// header may still be good: whoever sent the block could have replaced its
     /// contents.
     pub fn check_contents(&self) -> Result<(), BlockError> {
-        if self.payments.len() > MAX_BLOCK_TXS || self.to_bytes().len() > MAX_BLOCK_BYTES {
+        if self.to_bytes().len() > MAX_BLOCK_BYTES {
             return Err(BlockError::TooLarge);
+        }
+        let coins =
+            self.payments.iter().map(|payment| payment.inputs.len() + payment.outputs.len());
+        if coins.sum::<usize>() > MAX_BLOCK_COINS {
+            return Err(BlockError::TooManyCoins);
         }
         if self.coinbase.extra.len() > MAX_EXTRA_BYTES {
             return Err(BlockError::ExtraTooLong);

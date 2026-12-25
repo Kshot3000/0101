@@ -15,8 +15,8 @@ use crate::{
 };
 
 pub const TX_VERSION: u16 = 1;
-pub const MAX_INPUTS: usize = 2_000;
-pub const MAX_OUTPUTS: usize = 2_000;
+/// How many inputs and outputs a payment can have together.
+pub const MAX_TX_COINS: usize = 500;
 pub const MAX_WITNESSES: usize = 16;
 
 /// Points at one output of an earlier payment, or at what a block earned its
@@ -261,8 +261,8 @@ impl Decode for Transaction {
     fn decode(input: &mut Reader<'_>) -> Result<Self, DecodeError> {
         Ok(Self {
             version: u16::decode(input)?,
-            inputs: input.list(MAX_INPUTS)?,
-            outputs: input.list(MAX_OUTPUTS)?,
+            inputs: input.list(MAX_TX_COINS)?,
+            outputs: input.list(MAX_TX_COINS)?,
             witnesses: input.list(MAX_WITNESSES)?,
         })
     }
