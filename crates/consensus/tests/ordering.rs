@@ -153,7 +153,7 @@ fn check_order(dag: &BlockDag, place: &Placement) {
 /// Turns random numbers into a graph. Each block picks parents among the
 /// blocks its miner could have seen, up to `delay` blocks out of date.
 fn graph_from(choices: &[(usize, usize, u64)], delay: usize) -> Graph {
-    let mut graph = vec![Block { parents: vec![], work: 0 }];
+    let mut graph = vec![Block { parents: vec![], work: 1 }];
     let mut past: Vec<Set> = vec![Set::new()];
     for &(lag, extra, work) in choices {
         let seen = (graph.len() - 1).saturating_sub(lag % (delay + 1));

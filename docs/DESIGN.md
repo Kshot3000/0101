@@ -24,9 +24,9 @@ The limit is data, not computing power. The table shows payments per second for 
 | Signature | Bytes per payment | At 1 MB/s (home connection) | At 4 MB/s (fast fiber) |
 | --- | --- | --- | --- |
 | ML-DSA-87, NIST level 5 (recommended) | 7,384 | 135 | 541 |
-| ML-DSA-65, level 3 | 5,399 | 185 | 740 |
-| ML-DSA-44, level 2 | 3,870 | 258 | 1,033 |
-| Signatures combined into a proof (future) | about 138, plus the proof | up to about 7,000 | up to about 28,000 |
+| ML-DSA-65, level 3 | 5,426 | 184 | 737 |
+| ML-DSA-44, level 2 | 3,897 | 256 | 1,026 |
+| Signatures combined into a proof (future) | about 132, plus the proof | up to about 7,000 | up to about 28,000 |
 
 - **Weaker signatures buy little.** Dropping to ML-DSA-44 does not even double the speed. Combining signatures could raise it about fiftyfold, so that is where the effort belongs.
 - **Bigger blocks push people out.** At 4 MB/s, a node needs at least 32 Mbps of steady download and several times that in upload. That favors data centers.

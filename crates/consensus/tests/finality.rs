@@ -178,3 +178,14 @@ fn split_networks_reunite_only_before_finality() {
         assert_eq!(halves[0].0.selected_tip() == halves[1].0.selected_tip(), reunited);
     }
 }
+
+/// The first block must replace genesis as the tip, whatever their ids are.
+#[test]
+fn the_first_block_is_heavier_than_genesis() {
+    let genesis = Hash256([0xff; 32]);
+    let mut dag = BlockDag::new(genesis);
+    let first = Hash256([1; 32]);
+    dag.insert(first, &[genesis], U256::one()).unwrap();
+    assert_eq!(dag.selected_tip(), first);
+    assert_eq!(dag.parents_for_new_block(), [first]);
+}

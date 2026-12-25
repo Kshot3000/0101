@@ -8,7 +8,7 @@ use std::{
 use proptest::prelude::*;
 use zero1_consensus::{
     dag::{BlockDag, K},
-    state::{BlockSource, ChainState, RED_FEES_INDEX, REWARD_INDEX, StateError},
+    state::{BlockSource, ChainState, MoveError, RED_FEES_INDEX, REWARD_INDEX, StateError},
 };
 use zero1_core::{
     amount::{Amount, COIN},
@@ -335,7 +335,7 @@ fn final_blocks_cannot_be_undone() {
     assert!(!state.finalize(&fork));
     for target in [rival, fork] {
         let result = state.move_to(&target, &chain.dag, &chain.blocks);
-        assert_eq!(result, Err(StateError::AgainstFinality(target)));
+        assert_eq!(result, Err(StateError::AgainstFinality(target).into()));
         assert_eq!(state.tip(), tip);
     }
     // Everything after it still works in both directions.
@@ -355,9 +355,15 @@ fn missing_blocks_stop_the_state_at_a_correct_point() {
     let kept = chain.blocks.clone();
     chain.blocks.0.remove(&lost);
 
-    let mut state = ChainState::new(Network::Local, chain.genesis);
-    let result = state.move_to(&tip, &chain.dag, &chain.blocks);
-    assert_eq!(result, Err(StateError::MissingContents(lost)));
+    // The state comes from another branch, whose block is undone first.
+    let side = chain.add(&[chain.genesis], 1, vec![]);
+    let mut state = chain.state_at(&side);
+    let MoveError { error, change } = state.move_to(&tip, &chain.dag, &chain.blocks).unwrap_err();
+    assert_eq!(error, StateError::MissingContents(lost));
+    // What did change is still reported.
+    assert_eq!(change.undone.iter().map(|step| step.block).collect::<Vec<_>>(), [side]);
+    assert_eq!(change.applied.len(), 5);
+    assert_eq!(change.applied[4].block, middle);
     assert_eq!(state.tip(), middle);
     assert_eq!(state.utxos(), chain.state_at(&middle).utxos());
 
@@ -367,7 +373,7 @@ fn missing_blocks_stop_the_state_at_a_correct_point() {
 
     let unknown = Hash256([5; 32]);
     let result = state.move_to(&unknown, &chain.dag, &chain.blocks);
-    assert_eq!(result, Err(StateError::UnknownBlock(unknown)));
+    assert_eq!(result, Err(StateError::UnknownBlock(unknown).into()));
 }
 
 /// The rules in their simplest form: list every block behind `tip` in order and
