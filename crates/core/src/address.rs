@@ -1,4 +1,4 @@
-//! Addresses: a versioned commitment to a one-time, a primary and a backup key.
+//! Addresses: a versioned commitment to a primary and a backup key.
 
 use bech32::{Bech32m, Hrp, primitives::decode::CheckedHrpstring};
 use thiserror::Error;
@@ -9,11 +9,10 @@ use crate::{
     network::Network,
 };
 
-/// Version 1: LM-OTS one-time key, ML-DSA-87 primary key, SLH-DSA-SHAKE-256s
-/// backup key.
+/// Version 1: ML-DSA-87 primary key, SLH-DSA-SHAKE-256s backup key.
 pub const ADDRESS_VERSION: u8 = 1;
 
-/// Where coins are sent. It reveals none of the keys until coins are spent.
+/// Where coins are sent. It reveals neither key until coins are spent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Address {
     commitment: Hash256,
@@ -30,9 +29,8 @@ pub enum AddressError {
 }
 
 impl Address {
-    pub fn from_key_hashes(one_time: &Hash256, primary: &Hash256, backup: &Hash256) -> Self {
-        let parts: [&[u8]; 4] = [&[ADDRESS_VERSION], &one_time.0, &primary.0, &backup.0];
-        Self { commitment: hash256(Domain::Address, &parts) }
+    pub fn from_key_hashes(primary: &Hash256, backup: &Hash256) -> Self {
+        Self { commitment: hash256(Domain::Address, &[&[ADDRESS_VERSION], &primary.0, &backup.0]) }
     }
 
     pub fn to_text(&self, network: Network) -> String {
@@ -79,12 +77,7 @@ mod tests {
     use super::*;
 
     fn sample() -> Address {
-        from_bytes([1, 2, 3])
-    }
-
-    fn from_bytes(keys: [u8; 3]) -> Address {
-        let [one_time, primary, backup] = keys.map(|byte| Hash256([byte; 32]));
-        Address::from_key_hashes(&one_time, &primary, &backup)
+        Address::from_key_hashes(&Hash256([1; 32]), &Hash256([2; 32]))
     }
 
     #[test]
@@ -117,7 +110,6 @@ mod tests {
 
     #[test]
     fn swapping_the_keys_changes_the_address() {
-        assert_ne!(sample(), from_bytes([2, 1, 3]));
-        assert_ne!(sample(), from_bytes([1, 3, 2]));
+        assert_ne!(sample(), Address::from_key_hashes(&Hash256([2; 32]), &Hash256([1; 32])));
     }
 }

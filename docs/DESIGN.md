@@ -4,12 +4,12 @@ December 25, 2026
 
 ## The design in brief
 
-0101 is a payment coin that anyone can mine on an ordinary computer, protected by NIST’s strongest post-quantum signatures from the first block. It would carry up to about 415 payments per second at launch, with a path toward thousands. Testnet results can still change the numbers.
+0101 is a payment coin that anyone can mine on an ordinary computer, protected by NIST’s strongest post-quantum signatures from the first block. It would carry about 135 payments per second at launch, with a path toward thousands. Testnet results can still change the numbers.
 
 | Goal | Recommended design | Main cost |
 | --- | --- | --- |
 | Mining for ordinary people | RandomX v2, a CPU algorithm, with settings unique to 0101 | Botnets and rented cloud CPUs can mine too |
-| Quantum resistance | Hash-based one-time signatures first, then ML-DSA-87, plus a hash-based backup key in every address | A payment takes about 2,400 bytes, 10 times a Bitcoin-style one |
+| Quantum resistance | ML-DSA-87 signatures, plus a hash-based backup key in every address | A payment takes about 7,400 bytes, 30 times a Bitcoin-style one |
 | Speed | A blockDAG: one block per second, up to 1 MB each | More complex to build than a single chain |
 | 21 billion supply | 84 coins per block, halving about every 4 years, no premine | No built-in funding for development |
 
@@ -23,14 +23,12 @@ The limit is data, not computing power. The table shows payments per second for 
 
 | Signature | Bytes per payment | At 1 MB/s (home connection) | At 4 MB/s (fast fiber) |
 | --- | --- | --- | --- |
-| WOTS, for an address’s first payment (recommended) | 2,393 | 417 | 1,671 |
-| ML-DSA-87, NIST level 5, for later payments (recommended) | 7,420 | 134 | 539 |
+| ML-DSA-87, NIST level 5 (recommended) | 7,388 | 135 | 541 |
 | ML-DSA-65, level 3 | 5,403 | 185 | 740 |
 | ML-DSA-44, level 2 | 3,874 | 258 | 1,033 |
 | Signatures combined into a proof (future) | about 142, plus the proof | up to about 7,000 | up to about 28,000 |
 
-- **WOTS makes the everyday case small.** Wallets use a new address for each payment, so nearly every payment can be a first one. A network where no payment is a first one would carry 134 per second.
-- **Weaker ML-DSA buys little.** Dropping to ML-DSA-44 does not even double the speed of later payments. Combining signatures could raise the total further, to about 17 times the WOTS speed, so that is where the effort belongs.
+- **Weaker signatures buy little.** Dropping to ML-DSA-44 does not even double the speed. Combining signatures could raise it about fiftyfold, so that is where the effort belongs.
 - **Bigger blocks push people out.** At 4 MB/s, a node needs at least 32 Mbps of steady download and several times that in upload. That favors data centers.
 - **1 MB/s is the starting cap.** It needs 8 Mbps of steady download. The aim is for 25 Mbps of upload to be enough, which the testnet must confirm.
 
@@ -56,21 +54,12 @@ Every signature, address and network connection avoids the elliptic-curve math t
 
 | Part | Choice | Why |
 | --- | --- | --- |
-| First payment from an address | WOTS (LM-OTS with SHAKE256, from NIST SP 800-208) | Small, and relies only on hash functions |
-| Later payments from it | ML-DSA-87 | Finished NIST standard at its highest security level, and safe to use many times |
+| Everyday signatures | ML-DSA-87 | Finished NIST standard at its highest security level |
 | Backup key | SLH-DSA-SHAKE-256s | Relies only on hash functions, a different kind of math |
 | Addresses and block links | 256-bit SHA-3 family hashes | Quantum computers only weaken these, rather than break them |
 | Connections between nodes | ML-KEM-1024 | NIST’s post-quantum key exchange at its highest level |
 
-**WOTS signatures work once.** Each one reveals part of its secret key. One is safe, but signing two different payments with the same key can let a thief forge a third. That is why 0101 does not rely on WOTS alone:
-
-- A wallet must record a one-time key as used before it signs. If the key was used, or the wallet can’t be sure, it signs with ML-DSA instead. Raising a fee and restoring a backup both count as such cases.
-- Nodes refuse a one-time signature on a payment that sends coins back to the same address, since those coins would tempt a wallet to use the key again.
-- Each network derives its own keys, so a test payment cannot use up a real key.
-
-Nodes cannot catch every reuse, because that would mean remembering every used address forever. A faulty wallet, or two copies of one wallet, could still lose coins this way. The wallet’s record of used keys therefore needs the most careful review.
-
-**The backup key is the insurance.** ML-DSA rests on lattice math, which is younger than hash functions. Each address therefore commits to three keys, and the unused ones add only a 32-byte hash each to a payment. If ML-DSA were ever broken, the network could switch it off. Unused one-time keys would keep working, and owners of other addresses would move coins with the backup key. That signature is [29,792 bytes](https://openquantumsafe.org/liboqs/algorithms/sig/slh-dsa), acceptable for an emergency but too large for daily use.
+**The backup key is the insurance.** ML-DSA rests on lattice math, which is younger than hash functions. Each address therefore commits to two keys, and the backup adds nothing to a normal payment. If ML-DSA were ever broken, the network could switch it off and owners would move coins with the backup key. That signature is [29,792 bytes](https://openquantumsafe.org/liboqs/algorithms/sig/slh-dsa), acceptable for an emergency but too large for daily use.
 
 The backup has a limit: coins could be stolen between a break and the switch-off. Addresses hide the public key until first use, and wallets will use a new address each time to reduce that exposure.
 
@@ -84,8 +73,8 @@ Payments should first appear in a block in about one second. Safe settlement tak
 
 - **Why a blockDAG.** On a single chain with one-second blocks and a one-second network delay, about 63% of blocks would collide and be wasted. A blockDAG keeps parallel blocks and orders them. Kaspa has run [10 blocks per second since May 2025](https://2miners.com/blog/?p=5024) with this approach.
 - **Why one block per second, not ten.** More blocks do not carry more data when bandwidth is the limit. They would also multiply the mining proofs every node must check.
-- **Checking signatures is not the limit.** Go’s standard library verified about 3,700 ML-DSA-87 signatures per second on one 2.1 GHz core, and at most 134 fit in a second. One WOTS signature takes about 0.4 milliseconds to check on the 4-core test server, or about 17% of a core at full speed.
-- **Storage.** Permanently full blocks would produce about 32 TB a year. Signatures are at least 94% of that, so ordinary nodes can drop old ones after checking and keep about 1.8 TB. Archive nodes keep everything for anyone who wants to verify the full history.
+- **Checking signatures is not the limit.** Go’s standard library verified about 3,700 ML-DSA-87 signatures per second on one 2.1 GHz core, and 135 are needed.
+- **Storage.** Permanently full blocks would produce about 32 TB a year. Signatures are 98% of that, so ordinary nodes can drop old ones after checking and keep about 0.6 TB. Archive nodes keep everything for anyone who wants to verify the full history.
 
 Two later steps raise capacity. Payment channels settle small payments off-chain, with only the opening and closing on-chain. Combining signatures into one compact proof is the larger gain, but it is still research, and creating the proofs must not require data-center hardware.
 
@@ -115,7 +104,7 @@ The reward starts at 84 coins per block and halves every 125 million rewarded bl
 
 ## Build plan
 
-The node would be written in Rust, using established libraries for RandomX and the NIST algorithms instead of new cryptography. The one exception is WOTS, about 100 lines written for 0101 and checked against another implementation, because no suitable library was found.
+The node would be written in Rust, using established libraries for RandomX and the NIST algorithms instead of new cryptography.
 
 1. **Core rules.** Keys, addresses, payments, supply and block checks. Done when they pass NIST’s published test vectors and the supply never exceeds the cap.
 2. **Local network.** Several nodes mining, sharing blocks and agreeing on one history. Done when they recover from disconnections and simulated attacks.
