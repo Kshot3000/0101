@@ -46,10 +46,13 @@ pub enum TxError {
     ImmatureCoinbase,
     #[error("the outputs exceed the inputs")]
     Overspend,
+    /// Also the result of an invalid one-time signature.
     #[error("the signatures do not match the spending addresses")]
     WrongSigners,
     #[error("everyday keys have been switched off, use the backup key")]
     PrimaryKeysDisabled,
+    #[error("an address cannot be paid by its own one-time signature")]
+    OneTimeReuse,
     #[error("a signature is invalid")]
     BadSignature,
 }
@@ -61,7 +64,7 @@ pub struct SpendContext {
     /// Position in the block order at which the payment takes effect.
     pub position: u64,
     /// The emergency switch: false once the network has agreed that ML-DSA is
-    /// broken. From then on only backup keys can spend.
+    /// broken. From then on only one-time and backup keys can spend.
     pub primary_keys_enabled: bool,
 }
 
@@ -144,10 +147,20 @@ pub fn check_spend(
     {
         return Err(TxError::PrimaryKeysDisabled);
     }
-    if !tx.witnesses.iter().map(Witness::address).eq(distinct_addresses(&spent)) {
+    let owners = distinct_addresses(&spent);
+    if tx.witnesses.len() != owners.len() {
         return Err(TxError::WrongSigners);
     }
+    // Coins sent back to the same address would invite its owner to use the
+    // one-time key again.
+    let one_time = |witness: &Witness| matches!(witness, Witness::OneTime { .. });
+    if tx.witnesses.iter().zip(&owners).any(|(w, owner)| one_time(w) && tx.pays(owner)) {
+        return Err(TxError::OneTimeReuse);
+    }
     let message = tx.signing_message(context.network, &spent);
+    if !tx.witnesses.iter().zip(&owners).all(|(w, owner)| w.address(&message) == *owner) {
+        return Err(TxError::WrongSigners);
+    }
     if !tx.witnesses.iter().all(|witness| witness.verify(&message)) {
         return Err(TxError::BadSignature);
     }

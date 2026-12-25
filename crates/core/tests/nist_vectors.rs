@@ -1,5 +1,5 @@
-//! Checks the signature libraries against NIST's published test vectors
-//! (https://github.com/usnistgov/ACVP-Server).
+//! Checks the signature schemes against published test vectors, from NIST
+//! (https://github.com/usnistgov/ACVP-Server) unless a test says otherwise.
 
 use fips204::{
     ml_dsa_87,
@@ -10,6 +10,11 @@ use fips205::{
     traits::{KeyGen as _, SerDes as _, Verifier as _},
 };
 use serde_json::Value;
+use sha3::{
+    Shake256,
+    digest::{ExtendableOutput, Update, XofReader},
+};
+use zero1_core::one_time::recover_public_key;
 
 fn load(text: &str) -> Vec<Value> {
     serde_json::from_str(text).unwrap()
@@ -67,4 +72,31 @@ fn slh_dsa_shake_256s_signatures_and_keys() {
             .try_into()
             .is_ok_and(|sig| key.verify(&bytes(case, "message"), &sig, &bytes(case, "context")))
     });
+}
+
+/// NIST publishes no LM-OTS examples for SHAKE256 with 32-byte hashes. These
+/// were made with a separate implementation, hbs-lms 0.1.1. Each is the first
+/// signature of a tree of 32 keys, so the recovered key must lead to its root.
+#[test]
+fn one_time_signatures_match_another_implementation() {
+    let shake = |parts: &[&[u8]]| {
+        let mut xof = Shake256::default();
+        parts.iter().for_each(|part| xof.update(part));
+        let mut out = [0; 32];
+        xof.finalize_xof().read(&mut out);
+        out
+    };
+    for case in load(include_str!("vectors/lm-ots-shake-n32-w4.json")) {
+        let id = array(&case, "id");
+        let key = recover_public_key(&id, &bytes(&case, "message"), &array(&case, "signature"));
+        // The tree of RFC 8554, section 5.3.
+        let mut node = 32u32;
+        let mut hash = shake(&[&id, &node.to_be_bytes(), &[0x82, 0x82], &key]);
+        for sibling in bytes(&case, "path").chunks(32) {
+            node /= 2;
+            hash = shake(&[&id, &node.to_be_bytes(), &[0x83, 0x83], &hash, sibling]);
+        }
+        assert_eq!(node, 1);
+        assert_eq!(hash.to_vec(), bytes(&case, "root"));
+    }
 }

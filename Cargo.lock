@@ -919,6 +919,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "zero1-consensus"
+version = "0.1.0"
+dependencies = [
+ "primitive-types",
+ "proptest",
+ "thiserror",
+ "zero1-core",
+]
+
+[[package]]
 name = "zero1-core"
 version = "0.1.0"
 dependencies = [
