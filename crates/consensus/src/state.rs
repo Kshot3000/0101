@@ -27,11 +27,12 @@ use zero1_core::{
     amount::Amount,
     block::Block,
     emission::block_reward,
+    encoding::{Decode, DecodeError, Encode, Reader, encode_list},
     hash::Hash256,
     network::Network,
     state_root::{STATE_INTERVAL, state_position, state_root},
     transaction::{OutPoint, TxOutput},
-    utxo::{Undo, UtxoSet},
+    utxo::{Undo, UtxoEntry, UtxoSet, UtxoStore, UtxoView},
     validation::{SpendContext, check_spend},
 };
 
@@ -55,6 +56,8 @@ pub enum StateError {
     AgainstFinality(Hash256),
     #[error("the contents of block {0} are missing")]
     MissingContents(Hash256),
+    #[error("the stored state is damaged")]
+    Damaged,
 }
 
 /// Why [`ChainState::move_to`] stopped, and what it had changed by then.
@@ -92,54 +95,179 @@ pub struct Change {
     pub applied: Vec<ChainStep>,
 }
 
-struct Applied {
+/// What a block changed, which is what it takes to undo it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Applied {
     parent: Hash256,
     payments: Vec<Hash256>,
     undo: Vec<Undo>,
 }
 
-/// The unspent outputs as seen from one block on the selected chain.
-pub struct ChainState {
-    network: Network,
-    genesis: Hash256,
+impl Encode for Applied {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.parent.encode(out);
+        encode_list(&self.payments, out);
+        encode_list(&self.undo, out);
+    }
+}
+
+impl Decode for Applied {
+    fn decode(input: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        // Never comes from strangers, so there is no need for a tight limit.
+        let max = u32::MAX as usize;
+        Ok(Self {
+            parent: Hash256::decode(input)?,
+            payments: input.list(max)?,
+            undo: input.list(max)?,
+        })
+    }
+}
+
+/// Where a [`ChainState`] is kept.
+///
+/// Reading cannot report an error here. A store that can fail must remember
+/// that it did, and its user must then throw away everything since the last
+/// good point.
+pub trait StateStore: UtxoStore {
+    /// The block whose view this is.
+    fn tip(&self) -> Hash256;
+    fn set_tip(&mut self, block: Hash256);
+
     /// Nothing at or before this block can be undone.
-    base: Hash256,
-    tip: Hash256,
-    utxos: UtxoSet,
-    /// What each block between `base` and `tip` changed.
-    applied: HashMap<Hash256, Applied>,
+    fn base(&self) -> Hash256;
+    fn set_base(&mut self, block: Hash256);
+
+    /// What each block between the base and the tip changed.
+    fn is_applied(&self, block: &Hash256) -> bool;
+    fn insert_applied(&mut self, block: Hash256, applied: Applied);
+    fn take_applied(&mut self, block: &Hash256) -> Option<Applied>;
+
     /// The hash of the unspent outputs at each chain block that others state,
     /// see [`state_position`]. There are about 21 a day.
+    fn root_at(&self, block: &Hash256) -> Option<Hash256>;
+    fn insert_root(&mut self, block: Hash256, root: Hash256);
+    fn remove_root(&mut self, block: &Hash256);
+
+    /// See [`state_root`].
+    fn hash_utxos(&mut self) -> Hash256;
+}
+
+/// Keeps everything in memory.
+pub struct MemoryState {
+    utxos: UtxoSet,
+    tip: Hash256,
+    base: Hash256,
+    applied: HashMap<Hash256, Applied>,
     roots: HashMap<Hash256, Hash256>,
 }
 
+impl UtxoView for MemoryState {
+    fn get(&self, outpoint: &OutPoint) -> Option<UtxoEntry> {
+        self.utxos.get(outpoint)
+    }
+}
+
+impl UtxoStore for MemoryState {
+    fn insert(&mut self, outpoint: OutPoint, entry: UtxoEntry) {
+        self.utxos.insert(outpoint, entry);
+    }
+
+    fn remove(&mut self, outpoint: &OutPoint) -> Option<UtxoEntry> {
+        self.utxos.remove(outpoint)
+    }
+}
+
+impl StateStore for MemoryState {
+    fn tip(&self) -> Hash256 {
+        self.tip
+    }
+
+    fn set_tip(&mut self, block: Hash256) {
+        self.tip = block;
+    }
+
+    fn base(&self) -> Hash256 {
+        self.base
+    }
+
+    fn set_base(&mut self, block: Hash256) {
+        self.base = block;
+    }
+
+    fn is_applied(&self, block: &Hash256) -> bool {
+        self.applied.contains_key(block)
+    }
+
+    fn insert_applied(&mut self, block: Hash256, applied: Applied) {
+        self.applied.insert(block, applied);
+    }
+
+    fn take_applied(&mut self, block: &Hash256) -> Option<Applied> {
+        self.applied.remove(block)
+    }
+
+    fn root_at(&self, block: &Hash256) -> Option<Hash256> {
+        self.roots.get(block).copied()
+    }
+
+    fn insert_root(&mut self, block: Hash256, root: Hash256) {
+        self.roots.insert(block, root);
+    }
+
+    fn remove_root(&mut self, block: &Hash256) {
+        self.roots.remove(block);
+    }
+
+    fn hash_utxos(&mut self) -> Hash256 {
+        state_root(self.utxos.iter())
+    }
+}
+
+/// The unspent outputs as seen from one block on the selected chain.
+pub struct ChainState<S = MemoryState> {
+    network: Network,
+    genesis: Hash256,
+    store: S,
+}
+
 impl ChainState {
-    /// Starts at genesis, where nobody owns anything.
+    /// Starts at genesis in memory. Nobody owns anything yet.
     pub fn new(network: Network, genesis: Hash256) -> Self {
-        Self {
-            network,
-            genesis,
-            base: genesis,
-            tip: genesis,
+        let store = MemoryState {
             utxos: UtxoSet::default(),
+            tip: genesis,
+            base: genesis,
             applied: HashMap::new(),
             roots: HashMap::new(),
-        }
+        };
+        Self::with_store(network, genesis, store)
+    }
+
+    pub fn utxos(&self) -> &UtxoSet {
+        &self.store.utxos
+    }
+}
+
+impl<S: StateStore> ChainState<S> {
+    /// Continues with what is in the store. An empty store must have genesis as
+    /// its tip and its base.
+    pub fn with_store(network: Network, genesis: Hash256, store: S) -> Self {
+        Self { network, genesis, store }
+    }
+
+    pub fn into_store(self) -> S {
+        self.store
     }
 
     /// The block whose view this is.
     pub fn tip(&self) -> Hash256 {
-        self.tip
-    }
-
-    pub fn utxos(&self) -> &UtxoSet {
-        &self.utxos
+        self.store.tip()
     }
 
     /// The hash of the unspent outputs as seen from a block on the selected
     /// chain, if it is one that later blocks have to state.
     pub fn root_at(&self, block: &Hash256) -> Option<Hash256> {
-        self.roots.get(block).copied()
+        self.store.root_at(block)
     }
 
     /// Whether a block states the right unspent outputs.
@@ -164,11 +292,11 @@ impl ChainState {
         if !dag.contains(target) {
             return Err(StateError::UnknownBlock(*target).into());
         }
-        let is_applied = |id: &Hash256| *id == self.base || self.applied.contains_key(id);
+        let base = self.store.base();
         let mut ahead = Vec::new();
         let mut fork = None;
         for id in dag.selected_chain(target) {
-            if is_applied(&id) {
+            if id == base || self.store.is_applied(&id) {
                 fork = Some(id);
                 break;
             }
@@ -177,8 +305,11 @@ impl ChainState {
         let fork = fork.ok_or(StateError::AgainstFinality(*target))?;
 
         let mut change = Change::default();
-        while self.tip != fork {
-            change.undone.push(self.undo_tip());
+        while self.store.tip() != fork {
+            match self.undo_tip() {
+                Ok(step) => change.undone.push(step),
+                Err(error) => return Err(MoveError { error, change }),
+            }
         }
         for id in ahead.into_iter().rev() {
             match self.apply(id, dag, blocks) {
@@ -192,26 +323,25 @@ impl ChainState {
     /// Forgets how to undo `block` and everything before it, once it is final.
     /// Returns false if the block is not between the last one and the tip.
     pub fn finalize(&mut self, block: &Hash256) -> bool {
-        if !self.applied.contains_key(block) {
-            return *block == self.base;
-        }
+        let base = self.store.base();
         let mut at = *block;
-        while at != self.base {
-            at = self.applied.remove(&at).expect("the chain leads back to the base").parent;
+        while at != base {
+            let Some(applied) = self.store.take_applied(&at) else { return false };
+            at = applied.parent;
         }
-        self.base = *block;
+        self.store.set_base(*block);
         true
     }
 
-    fn undo_tip(&mut self) -> ChainStep {
-        let block = self.tip;
-        let applied = self.applied.remove(&block).expect("every block after the base has a record");
+    fn undo_tip(&mut self) -> Result<ChainStep, StateError> {
+        let block = self.store.tip();
+        let applied = self.store.take_applied(&block).ok_or(StateError::Damaged)?;
         for undo in applied.undo.into_iter().rev() {
-            self.utxos.revert(undo);
+            self.store.revert(undo);
         }
-        self.tip = applied.parent;
-        self.roots.remove(&self.tip);
-        ChainStep { block, payments: applied.payments }
+        self.store.set_tip(applied.parent);
+        self.store.remove_root(&applied.parent);
+        Ok(ChainStep { block, payments: applied.payments })
     }
 
     /// Applies the next block on the selected chain.
@@ -239,7 +369,8 @@ impl ChainState {
         let reached = dag.placement(&parent).map_or(0, |place| place.blue_score);
         let last_multiple = (position - 1) / STATE_INTERVAL * STATE_INTERVAL;
         if reached <= last_multiple {
-            self.roots.insert(parent, state_root(self.utxos.iter()));
+            let root = self.store.hash_utxos();
+            self.store.insert_root(parent, root);
         }
 
         let context = SpendContext {
@@ -254,8 +385,8 @@ impl ChainState {
         for (merged, block) in &merged {
             let mut total = Amount::ZERO;
             for payment in &block.payments {
-                let Ok(fee) = check_spend(payment, &self.utxos, &context) else { continue };
-                undo.push(self.utxos.apply(payment, position).expect("the payment was checked"));
+                let Ok(fee) = check_spend(payment, &self.store, &context) else { continue };
+                undo.push(self.store.apply(payment, position).map_err(|_| StateError::Damaged)?);
                 payments.push(payment.txid());
                 total = add(total, fee);
             }
@@ -277,7 +408,7 @@ impl ChainState {
             }
             let output = TxOutput { amount, address: contents.coinbase.address };
             let outpoint = OutPoint { source: block, index };
-            let done = self.utxos.credit(outpoint, output, position);
+            let done = self.store.credit(outpoint, output, position);
             undo.push(done.expect("a block is merged once on a chain"));
         };
         let mut red_fees = Amount::ZERO;
@@ -293,8 +424,8 @@ impl ChainState {
         }
         credit(id, RED_FEES_INDEX, &own, red_fees);
 
-        self.applied.insert(id, Applied { parent, payments: payments.clone(), undo });
-        self.tip = id;
+        self.store.insert_applied(id, Applied { parent, payments: payments.clone(), undo });
+        self.store.set_tip(id);
         Ok(ChainStep { block: id, payments })
     }
 }

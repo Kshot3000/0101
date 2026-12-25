@@ -179,6 +179,13 @@ impl Block {
         pow: &impl PowHasher,
     ) -> Result<(), BlockError> {
         self.header.check(expected_target, pow)?;
+        self.check_contents()
+    }
+
+    /// Checks that the contents are valid and belong to the header. If not, the
+    /// header may still be good: whoever sent the block could have replaced its
+    /// contents.
+    pub fn check_contents(&self) -> Result<(), BlockError> {
         if self.payments.len() > MAX_BLOCK_TXS || self.to_bytes().len() > MAX_BLOCK_BYTES {
             return Err(BlockError::TooLarge);
         }

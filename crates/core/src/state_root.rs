@@ -30,30 +30,64 @@ pub fn state_position(position: u64) -> u64 {
     settled - settled % STATE_INTERVAL
 }
 
-/// Hashes a whole set, in any order.
-pub fn state_root<'a>(entries: impl Iterator<Item = (&'a OutPoint, &'a UtxoEntry)>) -> Hash256 {
-    let mut leaves: Vec<(Hash256, Hash256)> = entries
-        .map(|(outpoint, entry)| {
-            let outpoint = outpoint.to_bytes();
-            let key = hash256(Domain::StateKey, &[&outpoint]);
-            (key, hash256(Domain::StateLeaf, &[&outpoint, &entry.to_bytes()]))
-        })
-        .collect();
-    leaves.sort_unstable();
-    branch(&leaves, 0)
+/// Where an output is in the tree.
+pub fn state_key(outpoint: &OutPoint) -> Hash256 {
+    hash256(Domain::StateKey, &[&outpoint.to_bytes()])
 }
 
-/// The hash of a branch whose keys all start with the same `depth` bits.
-fn branch(leaves: &[(Hash256, Hash256)], depth: usize) -> Hash256 {
+/// A branch of the tree, for updating the hash of a large set step by step.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StateBranch {
+    #[default]
+    Empty,
+    /// A single output, which has the same hash wherever it is.
+    One(Hash256),
+    /// The hash of two or more outputs.
+    Many(Hash256),
+}
+
+impl StateBranch {
+    pub fn output(outpoint: &OutPoint, entry: &UtxoEntry) -> Self {
+        Self::One(hash256(Domain::StateLeaf, &[&outpoint.to_bytes(), &entry.to_bytes()]))
+    }
+
+    /// The branch directly above these two.
+    pub fn join(left: Self, right: Self) -> Self {
+        match (left, right) {
+            (Self::Empty, Self::Empty) => Self::Empty,
+            (Self::One(hash), Self::Empty) | (Self::Empty, Self::One(hash)) => Self::One(hash),
+            _ => Self::Many(hash256(Domain::StateNode, &[&left.hash().0, &right.hash().0])),
+        }
+    }
+
+    pub fn hash(self) -> Hash256 {
+        match self {
+            Self::Empty => Hash256::default(),
+            Self::One(hash) | Self::Many(hash) => hash,
+        }
+    }
+}
+
+/// Hashes a whole set, in any order.
+pub fn state_root<'a>(entries: impl Iterator<Item = (&'a OutPoint, &'a UtxoEntry)>) -> Hash256 {
+    let mut leaves: Vec<_> = entries
+        .map(|(outpoint, entry)| (state_key(outpoint), StateBranch::output(outpoint, entry)))
+        .collect();
+    leaves.sort_unstable_by_key(|(key, _)| *key);
+    branch(&leaves, 0).hash()
+}
+
+/// The branch with these outputs, whose keys all start with the same `depth`
+/// bits.
+fn branch(leaves: &[(Hash256, StateBranch)], depth: usize) -> StateBranch {
     match leaves {
-        [] => Hash256::default(),
+        [] => StateBranch::Empty,
         [(_, leaf)] => *leaf,
         _ => {
             let is_left =
-                |(key, _): &(Hash256, Hash256)| key.0[depth / 8] >> (7 - depth % 8) & 1 == 0;
+                |(key, _): &(Hash256, StateBranch)| key.0[depth / 8] >> (7 - depth % 8) & 1 == 0;
             let (left, right) = leaves.split_at(leaves.partition_point(is_left));
-            let (left, right) = (branch(left, depth + 1), branch(right, depth + 1));
-            hash256(Domain::StateNode, &[&left.0, &right.0])
+            StateBranch::join(branch(left, depth + 1), branch(right, depth + 1))
         }
     }
 }

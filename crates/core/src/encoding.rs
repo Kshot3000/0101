@@ -107,6 +107,19 @@ macro_rules! integers {
 }
 integers!(u8, u16, u32, u64);
 
+impl<A: Encode, B: Encode> Encode for (A, B) {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.0.encode(out);
+        self.1.encode(out);
+    }
+}
+
+impl<A: Decode, B: Decode> Decode for (A, B) {
+    fn decode(input: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        Ok((A::decode(input)?, B::decode(input)?))
+    }
+}
+
 impl Encode for Hash256 {
     fn encode(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.0);

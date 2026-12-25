@@ -20,7 +20,7 @@ use zero1_core::{
     pow::CompactTarget,
     state_root::{STATE_INTERVAL, state_root},
     transaction::{KeyChoice, OutPoint, Transaction, TxOutput},
-    utxo::{UtxoSet, UtxoView},
+    utxo::{UtxoSet, UtxoStore, UtxoView},
     validation::{COINBASE_MATURITY, SpendContext, check_spend},
 };
 

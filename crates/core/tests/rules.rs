@@ -16,7 +16,7 @@ use zero1_core::{
     network::Network,
     pow::{CompactTarget, PowHasher, proof_number},
     transaction::{KeyChoice, OutPoint, Transaction, TxOutput, Witness},
-    utxo::{UtxoError, UtxoSet, UtxoView},
+    utxo::{UtxoError, UtxoSet, UtxoStore, UtxoView},
     validation::{COINBASE_MATURITY, SpendContext, TxError, check_payment, check_spend},
 };
 
