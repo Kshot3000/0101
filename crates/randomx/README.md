@@ -13,8 +13,6 @@
 
 These are the changes RandomX's own configuration guide calls safe. A unique salt gives every coin different data, and each pair of instructions is functionally equivalent, so speed and security are unaffected. The result is that software and rented hashrate set up for other RandomX coins cannot mine 0101 unmodified.
 
-`src/signed_hash.cpp` is our own. It follows RandomX's steps and also mixes the miner's signature into the start of the scratchpad, so that a worker needs the whole signature for every hash. That is what makes mining pools impractical. With an empty signature it gives plain RandomX hashes.
-
 Changing any setting changes every hash, which is a hard fork. The fixed hashes in `tests/hashes.rs` guard against doing that by accident.
 
 RandomX is under the BSD 3-clause license in `vendor/RandomX/LICENSE`.

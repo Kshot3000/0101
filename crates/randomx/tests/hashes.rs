@@ -3,9 +3,8 @@
 use std::{fs, sync::Arc, thread};
 
 use zero1_core::{
-    block::{BLOCK_VERSION, BlockError, BlockHeader, Seal},
+    block::{BLOCK_VERSION, BlockError, BlockHeader},
     hash::Hash256,
-    keys::{PRIMARY_SIGNATURE_LEN, PrimarySignature, Seed},
     pow::{CompactTarget, PowHasher},
 };
 use zero1_randomx::{Cache, Dataset, Engine, Verifier, Vm};
@@ -20,15 +19,10 @@ const EXPECTED: [(&[u8], &str); 3] = [
     (&[0xab; 200], "684db40cd7308a23bae26288a56903d2d4bc83ecff420f56541c700206332ac6"),
 ];
 
-/// Stands in for a signature of `0101`.
-const SIGNATURE: PrimarySignature = [0xcd; PRIMARY_SIGNATURE_LEN];
-const SIGNED: &str = "f6d07994d171d7d14cf1057280cf61f4fbcba4080f098eaa7b859e7f93ef712b";
-
 fn check(vm: &mut Vm) {
     // The second round shows that no state leaks from one hash to the next.
     for (input, expected) in EXPECTED.iter().chain(&EXPECTED) {
-        assert_eq!(vm.hash(input, b"").to_string(), *expected);
-        assert_eq!(vm.hash(b"0101", &SIGNATURE).to_string(), SIGNED);
+        assert_eq!(vm.hash(input).to_string(), *expected);
     }
 }
 
@@ -57,38 +51,21 @@ fn fast_native() {
     });
 }
 
-/// Every byte of the signature counts, and in its own way: it is not the same
-/// as a longer input.
 #[test]
-fn the_whole_signature_is_needed() {
-    let mut vm = Vm::light(cache(Engine::Native)).unwrap();
-    let mut signature = SIGNATURE;
-    let expected = vm.hash(b"0101", &signature);
-    assert_ne!(vm.hash(&[b"0101", &signature[..]].concat(), b""), expected);
-    for i in [0, 1, 2_000, PRIMARY_SIGNATURE_LEN - 1] {
-        signature[i] ^= 1;
-        assert_ne!(vm.hash(b"0101", &signature), expected);
-        signature[i] ^= 1;
-    }
-    assert_eq!(vm.hash(b"0101", &signature), expected);
-}
-
-#[test]
-fn verifier_depends_on_the_key() {
+fn verifier_depends_on_key_and_input() {
     let (one, two) = (Verifier::new(&KEY).unwrap(), Verifier::new(&Hash256([2; 32])).unwrap());
-    assert_eq!(one.pow_hash(b"0101", &SIGNATURE).to_string(), SIGNED);
-    assert_ne!(two.pow_hash(b"0101", &SIGNATURE).to_string(), SIGNED);
+    assert_eq!(one.pow_hash(b"0101").to_string(), EXPECTED[1].1);
+    assert_ne!(one.pow_hash(b"0101"), two.pow_hash(b"0101"));
+    assert_ne!(one.pow_hash(b"0101"), one.pow_hash(b"0102"));
 }
 
 #[test]
 fn a_mined_header_passes_the_full_check() {
     let target = CompactTarget(0x203f_ffff);
     let verifier = Verifier::new(&KEY).unwrap();
-    let keys = Seed::from_bytes([1; 32]).derive(0);
     let mut header = BlockHeader {
         version: BLOCK_VERSION,
         parents: vec![KEY],
-        miner: keys.address(),
         tx_root: KEY,
         witness_root: KEY,
         state_root: KEY,
@@ -97,20 +74,21 @@ fn a_mined_header_passes_the_full_check() {
         nonce: 0,
         mining_hash: KEY,
     };
-    let seal = loop {
-        let seal = Seal::new(&keys, &header).unwrap();
-        header.mining_hash = verifier.pow_hash(&header.mining_input(), &seal.signature);
+    let good = loop {
+        header.mining_hash = verifier.pow_hash(&header.mining_input());
         if header.check_quickly(target).is_ok() {
-            break seal;
+            break header;
         }
         header.nonce += 1;
     };
-    assert_eq!(header.check(&seal, target, &verifier), Ok(()));
+    assert_eq!(good.check(target, &verifier), Ok(()));
 
-    // The owner can sign again, but that is a new attempt.
-    let again = Seal::new(&keys, &header).unwrap();
-    assert_ne!(again, seal);
-    assert_eq!(header.check(&again, target, &verifier), Err(BlockError::FalseMiningHash));
+    let mut fake = good;
+    fake.mining_hash = Hash256([0; 32]);
+    while fake.check_quickly(target).is_err() {
+        fake.nonce += 1;
+    }
+    assert_eq!(fake.check(target, &verifier), Err(BlockError::FalseMiningHash));
 }
 
 /// Windows builds read the settings from a second file, which must match.

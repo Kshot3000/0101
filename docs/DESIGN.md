@@ -38,15 +38,12 @@ Chains that advertise thousands of payments per second generally rely on data-ce
 
 0101 should use RandomX, the algorithm that secures Monero. It runs random programs that exercise most of a CPU, so a specialized chip has to become something close to a CPU itself.
 
-- **What a miner needs.** Any modern 64-bit computer with about 2.1 GB of free memory. In a test on a 4-core cloud server, version 2 managed about 1,800 hashes per second, or about 1,370 with the signatures described below.
+- **What a miner needs.** Any modern 64-bit computer with about 2.1 GB of free memory. In a test on a 4-core cloud server, version 2 managed about 1,800 hashes per second.
 - **Checking is cheap.** The same server verified one version 2 proof in 23 milliseconds on one core, using 256 MB. At one block per second, that is about 2% of a core.
 - **Junk is rejected before that.** Each block states its RandomX result, and an ordinary hash over it must meet the difficulty target. That first check takes about a microsecond, so an attacker cannot keep nodes busy with free junk.
 - **Why version 2.** It does about 1.3 to 1.7 times more work per unit of energy on recent AMD chips, by [its authors’ tests](https://github.com/tevador/RandomX). It is newer, and as of October 2026 it was [on Monero’s test network but not its main one](https://cryptoticker.io/en/monero-fcmp-stressnet-fork-october-2026/).
 - **Own settings.** RandomX’s authors recommend this so that rented Monero hashrate cannot be pointed at a new coin unmodified.
-- **Frequent rewards.** One block per second means about 86,400 rewards a day. If 10,000 equal miners took part, each would find about nine blocks a day on their own.
-- **No ordinary pools.** Every mining attempt must be signed with the key that owns the reward. A pool would have to give that key to its workers, who could then take the coins, or send each 4-core worker about 50 Mbps of signatures. [Wownero](https://codeberg.org/wownero/wownero/releases?page=2), another RandomX coin, did something similar in 2021.
-- **What that costs.** Signing takes about a quarter of a miner’s time, and each block grows by 7,251 bytes, about one payment. If a million equal miners took part, each would find a block only about every 12 days. Hardware that signs faster could gain up to about a third.
-- **What it doesn’t stop.** A pool could ask workers for deposits, and farms or botnets that control all their machines need no pool.
+- **Frequent rewards.** One block per second means about 86,400 rewards a day. If 10,000 equal miners took part, each would find about nine blocks a day without joining a pool.
 
 **“Forever” needs upkeep.** Bitmain announced a RandomX machine, the Antminer X9, at 1 MH/s and 2,472 watts. That is about 405 hashes per joule, against about 260 for an efficient laptop-class Ryzen chip, so its edge was only about 1.6 times. [It was reportedly discontinued before shipping](https://oneminers.com/blogs/news/whatever-happened-to-the-antminer-x9-bitmain-monero-miner). No algorithm can promise permanent resistance, so 0101 should plan a review of the mining settings every two years.
 
@@ -65,7 +62,7 @@ Every signature, address and network connection avoids the elliptic-curve math t
 
 **The backup key is the insurance.** ML-DSA rests on lattice math, which is younger than hash functions. Each address therefore commits to two keys, and the backup adds nothing to a normal payment. If ML-DSA were ever broken, the network could switch it off and owners would move coins with the backup key. That signature is [29,792 bytes](https://openquantumsafe.org/liboqs/algorithms/sig/slh-dsa), acceptable for an emergency but too large for daily use.
 
-The backup has a limit: coins could be stolen between a break and the switch-off. Addresses hide the public key until first use, and wallets will use a new address each time to reduce that exposure. Miners sign with the everyday key too, so switching it off would also need a mining rule that works without it.
+The backup has a limit: coins could be stolen between a break and the switch-off. Addresses hide the public key until first use, and wallets will use a new address each time to reduce that exposure.
 
 **Why not smaller signatures?** FN-DSA signatures are about 666 bytes, but as of April 2026 [NIST had not published the draft standard](https://groups.google.com/a/list.nist.gov/g/pqc-forum/c/1HXzjlMUU6Y/m/HUXz-ml0AQAJ), and signing is [hard to implement safely](https://blog.cloudflare.com/ml-dsa-will-have-to-do/). Addresses carry a version number so new schemes can be added.
 
