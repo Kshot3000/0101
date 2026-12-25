@@ -7,15 +7,15 @@ use proptest::prelude::*;
 use zero1_core::{
     amount::{Amount, COIN},
     block::{
-        BLOCK_VERSION, Block, BlockError, BlockHeader, Coinbase, MAX_EXTRA_BYTES, MAX_PARENTS,
-        tx_root, witness_root,
+        BLOCK_VERSION, Block, BlockError, BlockHeader, Coinbase, MAX_BLOCK_BYTES, MAX_BLOCK_COINS,
+        MAX_EXTRA_BYTES, MAX_PARENTS, tx_root, witness_root,
     },
     encoding::{Decode, DecodeError, Encode},
     hash::Hash256,
     keys::{KeySet, Seed},
     network::Network,
     pow::{CompactTarget, PowHasher, proof_number},
-    transaction::{KeyChoice, OutPoint, Transaction, TxOutput, Witness},
+    transaction::{KeyChoice, MAX_TX_COINS, OutPoint, Transaction, TxOutput, Witness},
     utxo::{UtxoError, UtxoSet, UtxoStore, UtxoView},
     validation::{COINBASE_MATURITY, SpendContext, TxError, check_payment, check_spend},
 };
@@ -184,7 +184,16 @@ fn malformed_payments_are_refused() {
         with(|tx| tx.outputs = vec![pay(0, 20_000_000_000); 2]),
         Err(TxError::OutputOverflow)
     );
-    assert_eq!(with(|tx| tx.outputs = vec![pay(0, 1); 2_001]), Err(TxError::TooLarge));
+
+    // Inputs and outputs share one limit.
+    assert_eq!(with(|tx| tx.outputs = vec![pay(0, 1); MAX_TX_COINS - 1]), Ok(()));
+    assert_eq!(with(|tx| tx.outputs = vec![pay(0, 1); MAX_TX_COINS]), Err(TxError::TooLarge));
+    let spend = |count| {
+        let inputs = (0..count).map(|index| OutPoint { index, ..input }).collect();
+        check_payment(&Transaction::payment(inputs, vec![pay(0, 1)]))
+    };
+    assert_eq!(spend(MAX_TX_COINS as u32 - 1), Ok(()));
+    assert_eq!(spend(MAX_TX_COINS as u32), Err(TxError::TooLarge));
 }
 
 /// Stands in for RandomX: returns a fixed result.
@@ -364,6 +373,31 @@ fn bad_block_contents_are_refused() {
     assert_eq!(check(resigned), Err(BlockError::WitnessRoot));
 
     assert_eq!(check(block(vec![payment; 140])), Err(BlockError::TooLarge));
+}
+
+#[test]
+fn a_block_cannot_flood_nodes_with_tiny_outputs() {
+    let check = |sizes: &[usize]| {
+        let payments = sizes.iter().zip(0..).map(|(outputs, index)| {
+            let input = OutPoint { source: Hash256([1; 32]), index };
+            Transaction::payment(vec![input], vec![pay(0, 1); *outputs])
+        });
+        let block = block(payments.collect());
+        let result = block.check(target(), &WORK_DONE);
+        if result.is_ok() {
+            assert_eq!(Block::from_bytes(&block.to_bytes()), Ok(block));
+        }
+        result
+    };
+    let half = MAX_BLOCK_COINS / 2 - 1;
+    assert_eq!(check(&[half, half]), Ok(()));
+    assert_eq!(check(&[half, half - 1, 1]), Err(BlockError::TooManyCoins));
+    // A block full of ordinary payments has plenty of room.
+    assert_eq!(check(&[2; MAX_BLOCK_BYTES / 7_384]), Ok(()));
+    // The most payments that fit.
+    let most = MAX_BLOCK_COINS / 2;
+    assert_eq!(check(&vec![1; most]), Ok(()));
+    assert_eq!(check(&vec![1; most + 1]), Err(BlockError::TooManyCoins));
 }
 
 #[test]

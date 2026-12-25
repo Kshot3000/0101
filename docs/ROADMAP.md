@@ -16,7 +16,7 @@ Items are built in order. Each one is finished when its tests pass in CI and it 
 ## 2. Local network
 
 - [x] Block and state storage on disk that survives a crash, updating the hash of the unspent coins without rereading them all
-- [ ] Limit how many new coins a block can create, so that a flood of tiny payments cannot overwhelm home computers
+- [x] Limit how many new coins a block can create, so that a flood of tiny payments cannot overwhelm home computers
 - [ ] Pool of waiting payments, with fee rules
 - [ ] Encrypted connections between nodes using ML-KEM-1024
 - [ ] Sharing blocks and payments, and catching up after being offline

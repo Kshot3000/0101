@@ -9,8 +9,7 @@ use crate::{
     encoding::Encode,
     network::Network,
     transaction::{
-        MAX_INPUTS, MAX_OUTPUTS, MAX_WITNESSES, TX_VERSION, Transaction, TxOutput, Witness,
-        distinct_addresses,
+        MAX_TX_COINS, MAX_WITNESSES, TX_VERSION, Transaction, TxOutput, Witness, distinct_addresses,
     },
     utxo::UtxoView,
 };
@@ -66,8 +65,7 @@ pub fn check_payment(tx: &Transaction) -> Result<(), TxError> {
     if tx.version != TX_VERSION {
         return Err(TxError::Version);
     }
-    if tx.inputs.len() > MAX_INPUTS
-        || tx.outputs.len() > MAX_OUTPUTS
+    if tx.inputs.len() + tx.outputs.len() > MAX_TX_COINS
         || tx.witnesses.len() > MAX_WITNESSES
         || tx.to_bytes().len() > MAX_TX_BYTES
     {
