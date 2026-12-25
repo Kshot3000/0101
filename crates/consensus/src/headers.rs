@@ -5,8 +5,9 @@ use std::collections::HashMap;
 use primitive_types::U256;
 use thiserror::Error;
 use zero1_core::{
-    block::{BlockError, BlockHeader},
+    block::{BlockError, BlockHeader, Seal},
     hash::Hash256,
+    keys::PrimarySignature,
     pow::{CompactTarget, PowHasher, key_position},
     state_root::state_position,
 };
@@ -26,15 +27,15 @@ pub const MEDIAN_BLOCKS: usize = 61;
 
 /// The mining hash for any key. A node keeps the most recent keys ready.
 pub trait KeyedPow {
-    fn pow_hash(&self, key: &Hash256, header: &[u8]) -> Hash256;
+    fn pow_hash(&self, key: &Hash256, input: &[u8], signature: &PrimarySignature) -> Hash256;
 }
 
 /// A [`KeyedPow`] with its key filled in.
 struct WithKey<'a, P>(&'a P, Hash256);
 
 impl<P: KeyedPow> PowHasher for WithKey<'_, P> {
-    fn pow_hash(&self, header: &[u8]) -> Hash256 {
-        self.0.pow_hash(&self.1, header)
+    fn pow_hash(&self, input: &[u8], signature: &PrimarySignature) -> Hash256 {
+        self.0.pow_hash(&self.1, input, signature)
     }
 }
 
@@ -138,8 +139,31 @@ impl HeaderDag {
     pub fn add(
         &mut self,
         header: &BlockHeader,
+        seal: &Seal,
         now_ms: u64,
         pow: &impl KeyedPow,
+    ) -> Result<Placement, HeaderError> {
+        self.add_if(header, now_ms, |required| {
+            header.check(seal, required.target, &WithKey(pow, required.pow_key))
+        })
+    }
+
+    /// Adds a header without checking that its mining hash is true and that its
+    /// miner holds the right key. This is for old headers of which a random
+    /// sample is checked in full.
+    pub fn add_quickly(
+        &mut self,
+        header: &BlockHeader,
+        now_ms: u64,
+    ) -> Result<Placement, HeaderError> {
+        self.add_if(header, now_ms, |required| header.check_quickly(required.target))
+    }
+
+    fn add_if(
+        &mut self,
+        header: &BlockHeader,
+        now_ms: u64,
+        check: impl FnOnce(&Requirements) -> Result<(), BlockError>,
     ) -> Result<Placement, HeaderError> {
         let id = header.id();
         if self.dag.contains(&id) {
@@ -152,7 +176,7 @@ impl HeaderDag {
         if header.timestamp_ms > now_ms.saturating_add(MAX_FUTURE_MS) {
             return Err(HeaderError::TooNew);
         }
-        header.check(required.target, &WithKey(pow, required.pow_key))?;
+        check(&required)?;
 
         let work = header.target.work().unwrap_or(U256::zero());
         let placement = self.dag.insert(id, &header.parents, work)?;

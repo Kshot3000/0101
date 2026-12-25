@@ -21,6 +21,7 @@ thiserror = "2.0.24"
 zero1-core = { version = "0.1.0", path = "../core" }
 
 [build-dependencies]
+cc = "1"
 cmake = "0.1.58"
 
 [dev-dependencies]

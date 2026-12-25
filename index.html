@@ -49,7 +49,7 @@
         <input id="miners" type="range" min="30" max="60" step="1" value="40">
         <p class="ends"><span>1,000</span><span>1,000,000</span></p>
       </div>
-      <p class="big" aria-live="polite"><b id="found">8.6</b> <span id="foundUnit">blocks a day for each of them, on average, without joining a pool</span></p>
+      <p class="big" aria-live="polite"><b id="found">8.6</b> <span id="foundUnit">blocks a day for each of them, on average, mining alone</span></p>
       <div class="day" id="day" aria-hidden="true"></div>
       <p class="note" id="dayNote">An example day for one miner. Each lit mark is a block found.</p>
     </div>
@@ -61,7 +61,7 @@
           <div><dt>Processor</dt><dd>Any modern 64-bit CPU</dd></div>
           <div><dt>Free memory</dt><dd>About 2.1 GB</dd></div>
           <div><dt>Special hardware</dt><dd>None</dd></div>
-          <div><dt>Test result</dt><dd>About 1,800 hashes a second on a 4-core cloud server</dd></div>
+          <div><dt>Test result</dt><dd>About 1,370 hashes a second on a 4-core cloud server</dd></div>
         </dl>
       </div>
       <div>
@@ -73,7 +73,7 @@
         <p class="note">Approximate hashes per joule on standard RandomX. The X9 was reportedly discontinued before shipping. No algorithm can promise resistance forever, so the design plans a review of the mining settings every two years.</p>
       </div>
     </div>
-    <p class="state done">The mining hash is built and gives identical results on Linux, Windows and macOS. The miner program is still to come.</p>
+    <p class="state done">The mining hash is built, with a signature in every attempt so that ordinary mining pools don’t work. It gives identical results on Linux, Windows and macOS. The miner program is still to come.</p>
   </div>
 </section>
 
@@ -201,7 +201,7 @@
     </div>
     <dl class="risks">
       <div><dt>Being overpowered at launch</dt><dd>Any small proof-of-work coin can be attacked by someone with more computers. A long public test and an announced start date help miners arrive early.</dd></div>
-      <div><dt>Botnets and rented machines</dt><dd>Mining open to every CPU is open to hijacked and rented ones too.</dd></div>
+      <div><dt>Botnets and rented machines</dt><dd>Mining open to every CPU is open to hijacked and rented ones too. The rule against pools does not stop someone who controls all the machines.</dd></div>
       <div><dt>A new combination</dt><dd>CPU mining, a blockDAG and large quantum-resistant signatures each work alone. The test network has to prove them together.</dd></div>
       <div><dt>Slow first sync</dt><dd>Checking a year of mining proofs could take about six hours on a 4-core server. The block format now allows a shortcut, which still has to be built and tested.</dd></div>
       <div><dt>No outside audit yet</dt><dd>An independent security review and legal advice come before any launch.</dd></div>

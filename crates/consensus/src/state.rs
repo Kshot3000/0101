@@ -254,7 +254,7 @@ impl ChainState {
             if amount == Amount::ZERO {
                 return;
             }
-            let output = TxOutput { amount, address: contents.coinbase.address };
+            let output = TxOutput { amount, address: contents.header.miner };
             let outpoint = OutPoint { source: block, index };
             let done = self.utxos.credit(outpoint, output, position);
             undo.push(done.expect("a block is merged once on a chain"));

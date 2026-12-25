@@ -1,4 +1,4 @@
-//! The parts of `randomx.h` that are used here.
+//! The parts of `randomx.h` that are used here, and `signed_hash.cpp`.
 
 use std::ffi::{c_int, c_ulong, c_void};
 
@@ -33,10 +33,11 @@ unsafe extern "C" {
     pub fn randomx_release_dataset(dataset: *mut Dataset);
     pub fn randomx_create_vm(flags: c_int, cache: *mut Cache, dataset: *mut Dataset) -> *mut Vm;
     pub fn randomx_destroy_vm(machine: *mut Vm);
-    pub fn randomx_calculate_hash(
+    pub fn zero1_calculate_hash(
         machine: *mut Vm,
-        input: *const c_void,
-        input_size: usize,
+        message: *const u8,
+        message_size: usize,
+        signature_size: usize,
         output: *mut c_void,
     );
 }

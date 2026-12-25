@@ -231,7 +231,7 @@ const gap = rnd => -Math.log(1 - rnd());
     $('minersOut').textContent = fmt(n);
     input.setAttribute('aria-valuetext', fmt(n) + ' miners');
     $('found').textContent = count < 20 ? fmt(count, 1) : fmt(count);
-    $('foundUnit').textContent = `blocks a ${month ? 'month' : 'day'} for each of them, on average, without joining a pool`;
+    $('foundUnit').textContent = `blocks a ${month ? 'month' : 'day'} for each of them, on average, mining alone`;
     $('dayNote').textContent = `An example ${month ? 'month' : 'day'} for one miner. Each lit mark is a block found.`;
     const r = seeded(77);
     $('day').innerHTML = Array.from({ length: Math.round(count) }, () => `<i style="left:${(1 + r() * 98).toFixed(2)}%"></i>`).join('');

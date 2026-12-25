@@ -5,14 +5,15 @@ use std::sync::LazyLock;
 use primitive_types::U256;
 use proptest::prelude::*;
 use zero1_core::{
+    address::Address,
     amount::{Amount, COIN},
     block::{
-        BLOCK_VERSION, Block, BlockError, BlockHeader, Coinbase, MAX_EXTRA_BYTES, MAX_PARENTS,
-        tx_root, witness_root,
+        BLOCK_VERSION, Block, BlockError, BlockHeader, MAX_EXTRA_BYTES, MAX_PARENTS, Seal, tx_root,
+        witness_root,
     },
     encoding::{Decode, DecodeError, Encode},
     hash::Hash256,
-    keys::{KeySet, Seed},
+    keys::{KeySet, PrimarySignature, Seed},
     network::Network,
     pow::{CompactTarget, PowHasher, proof_number},
     transaction::{KeyChoice, OutPoint, Transaction, TxOutput, Witness},
@@ -191,7 +192,7 @@ fn malformed_payments_are_refused() {
 struct FixedPow(Hash256);
 
 impl PowHasher for FixedPow {
-    fn pow_hash(&self, _header: &[u8]) -> Hash256 {
+    fn pow_hash(&self, _input: &[u8], _signature: &PrimarySignature) -> Hash256 {
         self.0
     }
 }
@@ -203,11 +204,11 @@ fn target() -> CompactTarget {
 }
 
 fn block(payments: Vec<Transaction>) -> Block {
-    let coinbase = Coinbase { address: KEYS[0].address(), extra: vec![] };
     let header = BlockHeader {
         version: BLOCK_VERSION,
         parents: vec![Hash256([1; 32]), Hash256([2; 32])],
-        tx_root: tx_root(&coinbase, &payments),
+        miner: KEYS[0].address(),
+        tx_root: tx_root(&[], &payments),
         witness_root: witness_root(&payments),
         state_root: Hash256([3; 32]),
         timestamp_ms: 1_800_000_000_000,
@@ -215,10 +216,11 @@ fn block(payments: Vec<Transaction>) -> Block {
         nonce: 0,
         mining_hash: WORK_DONE.0,
     };
-    mine(Block { header, coinbase, payments })
+    let seal = Seal::new(&KEYS[0], &header).unwrap();
+    mine(Block { header, seal, extra: vec![], payments })
 }
 
-/// Finds a nonce for [`WORK_DONE`].
+/// Finds a nonce for [`WORK_DONE`] and signs.
 fn mine(mut block: Block) -> Block {
     let is_good = |header: &BlockHeader| {
         target().is_met_by(&proof_number(&header.mining_input(), &header.mining_hash))
@@ -226,6 +228,7 @@ fn mine(mut block: Block) -> Block {
     while !is_good(&block.header) {
         block.header.nonce += 1;
     }
+    block.seal = Seal::new(&KEYS[0], &block.header).unwrap();
     block
 }
 
@@ -271,7 +274,8 @@ fn bad_headers_are_refused() {
     assert_eq!(good.check(target(), &other), Err(BlockError::FalseMiningHash));
 
     // The work covers every field.
-    let changes: [fn(&mut BlockHeader); 7] = [
+    let changes: [fn(&mut BlockHeader); 8] = [
+        |h| h.miner = KEYS[1].address(),
         |h| h.parents[0].0[0] ^= 1,
         |h| h.tx_root.0[0] ^= 1,
         |h| h.witness_root.0[0] ^= 1,
@@ -296,6 +300,7 @@ fn the_header_format_is_frozen() {
     let header = BlockHeader {
         version: BLOCK_VERSION,
         parents: vec![Hash256([1; 32]), Hash256([2; 32])],
+        miner: Address::from_bytes(&[[1].as_slice(), &[7; 32]].concat()).unwrap(),
         tx_root: Hash256([3; 32]),
         witness_root: Hash256([4; 32]),
         state_root: Hash256([5; 32]),
@@ -310,7 +315,9 @@ fn the_header_format_is_frozen() {
         "02000000", // number of parents
         &same("01"),
         &same("02"),
-        &same("03"),        // payments and reward address
+        "01",               // address version
+        &same("07"),        // reward address
+        &same("03"),        // payments and extra data
         &same("04"),        // signatures
         &same("05"),        // unspent outputs
         "0807060504030201", // time
@@ -325,12 +332,40 @@ fn the_header_format_is_frozen() {
     assert_eq!(header.mining_input(), bytes[..bytes.len() - 32]);
     assert_eq!(
         proof_number(&header.mining_input(), &header.mining_hash).to_string(),
-        "1a6a05c4061f3aabb87f06278e4ba0072bb9e1aaf183e4fb107986be44eed89c"
+        "4220ccfe9cdd6cb1dc396192f5570d5a05650525ee796d260ea1444534c956a6"
     );
     assert_eq!(
         header.id().to_string(),
-        "e46eb7390eef3257fb362f290ba93fe13ec6359ff5624e346b0166c7a8073378"
+        "bc14a6737a92b5e8e0ff5ff04b06592d7265d7a1157f11cb4d9b7e0efb57dda4"
     );
+}
+
+#[test]
+fn only_the_owner_of_the_reward_can_mine() {
+    let good = block(vec![]);
+    let with = |change: &dyn Fn(&mut Block)| {
+        let mut block = good.clone();
+        change(&mut block);
+        block.check(target(), &WORK_DONE)
+    };
+    // A worker without the pool's key can sign only with another one.
+    let own = Seal::new(&KEYS[1], &good.header).unwrap();
+    assert_eq!(with(&|b| b.seal = own.clone()), Err(BlockError::WrongMinerKey));
+    assert_eq!(
+        with(&|b| b.seal.signature = own.signature.clone()),
+        Err(BlockError::MinerSignature)
+    );
+    assert_eq!(with(&|b| b.seal.backup_hash.0[0] ^= 1), Err(BlockError::WrongMinerKey));
+    assert_eq!(with(&|b| b.seal.signature[4_000] ^= 1), Err(BlockError::MinerSignature));
+
+    // A signature for one attempt is no use for the next.
+    let mut next = good.clone();
+    next.header.nonce += 1;
+    assert_ne!(next.header.signing_message(), good.header.signing_message());
+    let next = mine(next);
+    assert_eq!(with(&|b| b.seal = next.seal.clone()), Err(BlockError::MinerSignature));
+    // The size in the design.
+    assert_eq!(good.seal.to_bytes().len(), 7_251);
 }
 
 #[test]
@@ -347,11 +382,12 @@ fn bad_block_contents_are_refused() {
 
     // Nobody can redirect the reward of someone else's block.
     let mut redirected = block(vec![]);
-    redirected.coinbase.address = KEYS[1].address();
-    assert_eq!(check(redirected), Err(BlockError::TxRoot));
+    redirected.header.miner = KEYS[1].address();
+    assert_eq!(check(redirected.clone()), Err(BlockError::InsufficientWork));
+    assert_eq!(check(mine(redirected)), Err(BlockError::WrongMinerKey));
 
     let mut wordy = block(vec![]);
-    wordy.coinbase.extra = vec![0; MAX_EXTRA_BYTES + 1];
+    wordy.extra = vec![0; MAX_EXTRA_BYTES + 1];
     assert_eq!(check(wordy), Err(BlockError::ExtraTooLong));
 
     // Changing only a signature is caught, although the payment id is the same.
