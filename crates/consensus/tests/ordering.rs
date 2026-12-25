@@ -5,7 +5,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use primitive_types::U256;
 use proptest::prelude::*;
-use zero1_consensus::dag::{BlockDag, DagError, K, MAX_MERGE_SET, Placement};
+use zero1_consensus::dag::{BlockDag, DagError, Depths, K, MAX_MERGE_SET, Placement};
 use zero1_core::{block::MAX_PARENTS, hash::Hash256};
 
 /// Scrambled, so that ids do not follow the sequence of creation.
@@ -74,6 +74,28 @@ impl Reference {
             this.selected_parent.push(selected);
         }
         this
+    }
+
+    /// Whether block `n` merges only blocks that know the selected chain up to
+    /// `depth` behind its selected parent, or that a recent blue block merged.
+    fn merges_in_time(&self, n: usize, depth: u64) -> bool {
+        let selected = self.selected_parent[n];
+        let score = |b: usize| self.blue[b].len() as u64;
+        let mut root = selected;
+        while score(root) > score(selected).saturating_sub(depth) {
+            root = self.selected_parent[root];
+        }
+        let new = |set: &Set| -> Set {
+            set.iter()
+                .copied()
+                .filter(|b| *b != selected && !self.past[selected].contains(b))
+                .collect()
+        };
+        let recent = |b: usize| self.past[b].contains(&root);
+        let blues = new(&self.blue[n]);
+        new(&self.past[n]).into_iter().all(|b| {
+            recent(b) || blues.iter().any(|&blue| recent(blue) && self.past[blue].contains(&b))
+        })
     }
 
     fn is_k_cluster(&self, set: &Set) -> bool {
@@ -177,6 +199,29 @@ proptest! {
     #[test]
     fn matches_the_definition_on_a_slow_network(graph in graphs(60)) {
         check_against_reference(&graph);
+    }
+
+    /// Blocks that merge something too old are refused, and so is everything
+    /// that builds on them.
+    #[test]
+    fn the_merge_depth_matches_the_definition(graph in graphs(60), depth in 3u64..20) {
+        let reference = Reference::new(&graph);
+        let mut dag = BlockDag::with_depths(id(0), Depths { merge: depth, ..Depths::default() });
+        for (n, block) in graph.iter().enumerate().skip(1) {
+            if !block.parents.iter().all(|&parent| dag.contains(&id(parent))) {
+                continue;
+            }
+            let parents: Vec<Hash256> = block.parents.iter().map(|&p| id(p)).collect();
+            match dag.insert(id(n), &parents, block.work.into()) {
+                Ok(_) => prop_assert!(reference.merges_in_time(n, depth)),
+                Err(DagError::MergesTooOld(_)) => {
+                    prop_assert!(!reference.merges_in_time(n, depth));
+                }
+                Err(other) => prop_assert!(false, "{}", other),
+            }
+            // Miners must always be able to go on.
+            prop_assert!(dag.place(&dag.parents_for_new_block()).is_ok());
+        }
     }
 
     #[test]

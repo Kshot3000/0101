@@ -7,7 +7,7 @@ A payment coin that anyone can mine on an ordinary computer, built to withstand 
 | | |
 | --- | --- |
 | Mining | RandomX v2 on CPUs, with settings unique to 0101 |
-| Signatures | WOTS for an address's first payment, then ML-DSA-87, with an SLH-DSA-SHAKE-256s backup key in every address |
+| Signatures | ML-DSA-87, with an SLH-DSA-SHAKE-256s backup key in every address |
 | Blocks | A blockDAG, one block per second, up to 1 MB each |
 | Supply | 84 coins per block, halving every 125 million blocks, capped below 21 billion |
 | Premine | None |

@@ -9,7 +9,7 @@ use crate::transaction::{OutPoint, Transaction, TxOutput};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UtxoEntry {
     pub output: TxOutput,
-    /// Position in the block order at which the output was created.
+    /// The blue score of the block whose order created the output.
     pub created_at: u64,
     pub is_coinbase: bool,
 }
@@ -27,7 +27,7 @@ pub enum UtxoError {
     DuplicateOutput,
 }
 
-/// What a transaction changed, so that it can be reversed exactly when the
+/// What a payment or credit changed, so that it can be reversed exactly when the
 /// network settles on a different block order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Undo {
@@ -54,12 +54,17 @@ impl UtxoSet {
         self.0.is_empty()
     }
 
+    /// Every entry, in no particular order.
+    pub fn iter(&self) -> impl Iterator<Item = (&OutPoint, &UtxoEntry)> {
+        self.0.iter()
+    }
+
     /// Spends the inputs and adds the outputs. On an error nothing changes.
-    /// The transaction must already have passed validation.
+    /// The payment must already have passed validation.
     pub fn apply(&mut self, tx: &Transaction, position: u64) -> Result<Undo, UtxoError> {
         let txid = tx.txid();
         let created: Vec<OutPoint> =
-            (0..).take(tx.outputs.len()).map(|index| OutPoint { txid, index }).collect();
+            (0..).take(tx.outputs.len()).map(|index| OutPoint { source: txid, index }).collect();
         if created.iter().any(|outpoint| self.0.contains_key(outpoint)) {
             return Err(UtxoError::DuplicateOutput);
         }
@@ -73,15 +78,28 @@ impl UtxoSet {
             undo.spent.push((*outpoint, entry));
         }
         for (outpoint, output) in created.iter().zip(&tx.outputs) {
-            let entry =
-                UtxoEntry { output: *output, created_at: position, is_coinbase: tx.is_coinbase() };
+            let entry = UtxoEntry { output: *output, created_at: position, is_coinbase: false };
             self.0.insert(*outpoint, entry);
         }
         undo.created = created;
         Ok(undo)
     }
 
-    /// Reverses [`UtxoSet::apply`]. Undo the most recent change first.
+    /// Adds what a miner earned. On an error nothing changes.
+    pub fn credit(
+        &mut self,
+        outpoint: OutPoint,
+        output: TxOutput,
+        position: u64,
+    ) -> Result<Undo, UtxoError> {
+        if self.0.contains_key(&outpoint) {
+            return Err(UtxoError::DuplicateOutput);
+        }
+        self.0.insert(outpoint, UtxoEntry { output, created_at: position, is_coinbase: true });
+        Ok(Undo { spent: Vec::new(), created: vec![outpoint] })
+    }
+
+    /// Reverses [`UtxoSet::apply`] and [`UtxoSet::credit`]. Undo the most recent change first.
     pub fn revert(&mut self, undo: Undo) {
         for outpoint in &undo.created {
             self.0.remove(outpoint);
