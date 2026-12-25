@@ -15,8 +15,20 @@ A payment coin that anyone can mine on an ordinary computer, built to withstand 
 - [Design](https://claude.ai/artifact/QLMQ7JbgqzAQYwZ7zAYHY8): what is being built and why
 - [Roadmap](docs/ROADMAP.md): what is done and what comes next
 
+## Build
+
+You need [Rust](https://rustup.rs), CMake and a C++ compiler.
+
+```sh
+cargo test --workspace
+```
+
+The tests need about 3 GB of free memory, because they include the full mining mode.
+
 ## License
 
 0101 is open source. You may use it under either the [MIT license](LICENSE-MIT) or the [Apache License 2.0](LICENSE-APACHE), whichever you prefer.
 
 Unless you say otherwise, any contribution you submit for inclusion is licensed under both, with no extra terms. Every dependency must be open source too, which CI checks.
+
+The bundled copy of [RandomX](crates/randomx/README.md) keeps its own BSD 3-clause license.

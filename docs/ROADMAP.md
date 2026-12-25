@@ -5,10 +5,11 @@ Items are built in order. Each one is finished when its tests pass in CI and it 
 ## 1. Core rules
 
 - [x] Keys, addresses, payments, supply schedule and single-block checks
-- [ ] RandomX v2 mining hash with 0101's own settings, including how the key changes over time
+- [x] RandomX v2 mining hash with 0101's own settings, including how the key changes over time
 - [ ] Block ordering (GHOSTDAG) for a graph of parallel blocks
 - [ ] Difficulty adjustment after every block, and timestamp rules
 - [ ] Chain state: apply and undo blocks in order, coinbase amounts from the reward index, unique coinbase ids
+- [ ] Freeze the header format, after deciding on RandomX commitments for cheap junk rejection and faster first sync
 - [ ] Genesis blocks for the local and test networks
 
 ## 2. Local network
