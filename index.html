@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>0101 blockchain</title>
+<meta name="claude:search" content="Website for 0101, an open source payment coin in development that is designed for mining on home computers and for resisting quantum computers. Visitors read how mining, blocks, signatures and supply work, try small interactive diagrams, and see the build roadmap. An illustrated dusk apartment block has lit windows that spell 0101. Also a crypto project landing page.">
+<meta name="description" content="0101 is an open source payment coin designed for mining on ordinary computers and for withstanding quantum computers. In development: there is no coin to mine or buy yet.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#f4683f">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23341020'/%3E%3Cg fill='%23ffe08a'%3E%3Crect x='6' y='6' width='8' height='8'/%3E%3Crect x='18' y='18' width='8' height='8'/%3E%3C/g%3E%3Cg fill='%23f2542d'%3E%3Crect x='18' y='6' width='8' height='8'/%3E%3Crect x='6' y='18' width='8' height='8'/%3E%3C/g%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@75..125,400..900&display=swap">
+<link rel="stylesheet" href="site/style.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="hero" id="top">
+  <canvas id="scene" role="img" aria-label="An apartment block at dusk. Its lit windows spell 0101. Lit windows lift off into the sky and join a web of linked blocks."></canvas>
+  <nav aria-label="Main">
+    <a class="logo" href="#top">0101</a>
+    <div class="links">
+      <a href="#mining">Mining</a><a href="#blocks">Blocks</a><a href="#quantum">Quantum</a><a href="#supply">Supply</a><a href="#roadmap">Roadmap</a>
+    </div>
+    <a class="btn small" href="https://github.com/Kshot3000/0101">GitHub</a>
+  </nav>
+  <div class="intro" id="intro">
+    <h1>A coin for home computers, built to withstand quantum ones</h1>
+    <p>0101 is an open source payment coin. It is designed so that anyone can mine it on an ordinary computer, with quantum-resistant signatures from the first block.</p>
+    <p class="cta"><a class="btn" href="#roadmap">See what is built</a><a class="btn line" href="https://github.com/Kshot3000/0101">Read the code</a></p>
+    <p class="status"><b>In development.</b> There is no network yet, and no coin to mine or buy. Anyone selling 0101 today is not selling this.</p>
+  </div>
+  <button id="pause" class="pause" type="button">Pause animation</button>
+</header>
+
+<main id="main">
+
+<section class="dark" id="mining">
+  <div class="wrap">
+    <div class="head">
+      <h2>Mining that fits in a spare room</h2>
+      <p>Many coins end up mined by warehouses of single-purpose chips. 0101 uses RandomX v2, which runs random programs that exercise most of a CPU. A chip built to beat it has to become something close to a CPU itself.</p>
+    </div>
+
+    <div class="calc">
+      <div class="ctl">
+        <label for="miners">If <output id="minersOut" for="miners">10,000</output> equal miners took part</label>
+        <input id="miners" type="range" min="30" max="60" step="1" value="40">
+        <p class="ends"><span>1,000</span><span>1,000,000</span></p>
+      </div>
+      <p class="big" aria-live="polite"><b id="found">8.6</b> <span id="foundUnit">blocks a day for each of them, on average, without joining a pool</span></p>
+      <div class="day" id="day" aria-hidden="true"></div>
+      <p class="note" id="dayNote">An example day for one miner. Each lit mark is a block found.</p>
+    </div>
+
+    <div class="two">
+      <div>
+        <h3>What it will take</h3>
+        <dl class="specs">
+          <div><dt>Processor</dt><dd>Any modern 64-bit CPU</dd></div>
+          <div><dt>Free memory</dt><dd>About 2.1 GB</dd></div>
+          <div><dt>Special hardware</dt><dd>None</dd></div>
+          <div><dt>Test result</dt><dd>About 1,800 hashes a second on a 4-core cloud server</dd></div>
+        </dl>
+      </div>
+      <div>
+        <h3>The closest thing to a RandomX mining chip was only about 1.6 times as efficient</h3>
+        <div class="bars">
+          <div><span>Bitmain Antminer X9, as announced</span><i style="--w:100%"></i><b>405</b></div>
+          <div class="hot"><span>Efficient laptop-class Ryzen</span><i style="--w:64.2%"></i><b>260</b></div>
+        </div>
+        <p class="note">Approximate hashes per joule on standard RandomX. The X9 was reportedly discontinued before shipping. No algorithm can promise resistance forever, so the design plans a review of the mining settings every two years.</p>
+      </div>
+    </div>
+    <p class="state done">The mining hash is built and gives identical results on Linux, Windows and macOS. The miner program is still to come.</p>
+  </div>
+</section>
+
+<section class="peach" id="blocks">
+  <div class="wrap">
+    <div class="head">
+      <h2>A new block every second, with parallel work kept</h2>
+      <p>On a fast network, two people often find a block at the same moment. A single chain keeps one and discards the other. 0101 is designed as a blockDAG: every block links to all the recent ones it has seen, so parallel work still counts.</p>
+    </div>
+    <div class="dagbar">
+      <div class="seg" role="group" aria-label="Block structure">
+        <button type="button" id="mDag" aria-pressed="true">BlockDAG</button><button type="button" id="mChain" aria-pressed="false">Single chain</button>
+      </div>
+      <div class="ctl">
+        <label for="delay">Time for a block to cross the network: <output id="delayOut" for="delay">1.0 s</output></label>
+        <input id="delay" type="range" min="1" max="30" value="10">
+      </div>
+    </div>
+    <svg id="dag" role="img" aria-label="Diagram of blocks over time with links to earlier blocks"></svg>
+    <p class="axis"><span>Earlier</span><span id="dagSay"></span><span>Now</span></p>
+    <p class="big ink"><b id="coll">63%</b> <span>of blocks would be found while another is still travelling, at one block per second</span></p>
+    <div class="two">
+      <div><h3>If two blocks clash</h3><p>Two parallel blocks may hold payments that spend the same coins. Both blocks stay valid. Every node tries the payments in the same agreed order and skips any that no longer work.</p></div>
+      <div><h3>When history is final</h3><p>A node never gives up history more than twelve hours old, even for a chain with more work. The cost is that if the network were cut in two for longer than that, people would have to choose which half continues.</p></div>
+    </div>
+    <p class="state done">Block ordering, difficulty, coin ownership and finality are built and tested. They have not run on a real network yet.</p>
+  </div>
+</section>
+
+<section class="tomato" id="quantum">
+  <div class="wrap">
+    <div class="head">
+      <h2>Two locks on every address</h2>
+      <p>Large quantum computers are expected to break the signatures that most coins use today. No such machine exists yet. 0101 avoids that math everywhere, and every address also holds a backup key based on a different kind of math.</p>
+    </div>
+    <div class="seg" role="group" aria-label="Scenario">
+      <button type="button" id="qNorm" aria-pressed="true">Normal day</button><button type="button" id="qBroke" aria-pressed="false">If ML-DSA were broken</button>
+    </div>
+    <div class="locks" id="locks">
+      <article class="lock a">
+        <svg viewBox="0 0 220 90" aria-hidden="true"><use href="#key"/><path class="crack" d="M118 12l-12 22 16 10-14 34"/></svg>
+        <h3>Everyday key</h3>
+        <p class="alg">ML-DSA-87</p>
+        <p>NIST’s lattice-based signature standard at its highest security level.</p>
+        <p class="act" data-n="Signs every payment" data-b="Switched off by the network"></p>
+      </article>
+      <article class="lock b">
+        <svg viewBox="0 0 220 90" aria-hidden="true"><use href="#key"/></svg>
+        <h3>Backup key</h3>
+        <p class="alg">SLH-DSA-SHAKE-256s</p>
+        <p>Relies only on hash functions. Its signature is 29,792 bytes, too large for daily use but fine for an emergency.</p>
+        <p class="act" data-n="Waits, adding nothing to a normal payment" data-b="Moves your coins to safety"></p>
+      </article>
+    </div>
+    <p class="note" id="qNote" aria-live="polite"></p>
+    <dl class="parts">
+      <div><dt>Addresses and block links</dt><dd>256-bit SHA-3 family hashes, which quantum computers weaken rather than break</dd></div>
+      <div><dt>Connections between nodes</dt><dd>ML-KEM-1024, NIST’s post-quantum key exchange at its highest level</dd></div>
+      <div><dt>Room to change</dt><dd>Addresses carry a version number, so new signature schemes can be added</dd></div>
+    </dl>
+    <p class="state done">Keys, signatures and addresses are built, and the signatures pass NIST’s published test vectors. Encrypted node connections are still to come.</p>
+  </div>
+</section>
+
+<section class="peach" id="speed">
+  <div class="wrap">
+    <div class="head">
+      <h2>As fast as a home connection allows</h2>
+      <p>The rule behind 0101 is that a home computer on a home connection must be able to run the whole network. Security is set to maximum first, and speed is what fits in the bandwidth that remains.</p>
+    </div>
+    <div class="seg" role="group" aria-label="Bandwidth budget">
+      <button type="button" id="bHome" aria-pressed="true">1 MB/s, home connection</button><button type="button" id="bFast" aria-pressed="false">4 MB/s, fast fiber</button>
+    </div>
+    <div class="bars wide" id="speedBars"></div>
+    <p class="note">Payments per second, calculated for one input and two outputs. These are not measurements: the test network has to confirm them.</p>
+    <div class="two">
+      <div><h3>Why not pick the smaller signature?</h3><p>Dropping to the weakest level does not even double the speed. Moving to 4 MB/s would need at least 32 Mbps of steady download and several times that in upload, which favors data centers.</p></div>
+      <div><h3>Where more speed could come from</h3><p>Combining many signatures into one compact proof could raise the ceiling to about 7,000 payments a second on the same connection. That is still research, and it is not part of the first version.</p></div>
+    </div>
+    <p>0101 is not the fastest blockchain. The aim is to be the fastest that ordinary people can run at this level of security.</p>
+  </div>
+</section>
+
+<section class="dark" id="supply">
+  <div class="wrap">
+    <div class="head">
+      <h2>21 billion coins, halving about every four years</h2>
+      <p>The first blocks would pay 84 coins. After every 125 million blocks the reward halves, the same pattern as Bitcoin. Every coin is mined: there is no premine and no share set aside for the founders.</p>
+    </div>
+    <div class="supply">
+      <div class="map" id="map" aria-hidden="true"></div>
+      <div class="read">
+        <div class="ctl">
+          <label for="year"><output id="yearOut" for="year">10 years</output> after launch</label>
+          <input id="year" type="range" min="0" max="40" step="0.5" value="10">
+          <p class="ends"><span>Launch</span><span>40 years</span></p>
+        </div>
+        <dl class="figs" aria-live="polite">
+          <div><dt>Coins mined, in billions</dt><dd id="mined"></dd></div>
+          <div><dt>Share of the cap</dt><dd id="share"></dd></div>
+          <div><dt>Reward per block</dt><dd id="reward"></dd></div>
+        </dl>
+      </div>
+    </div>
+    <p class="state done">The supply schedule is built and tested. Rounding leaves the final total at 20,999,999,981.25 coins, just under the cap.</p>
+  </div>
+</section>
+
+<section class="peach" id="roadmap">
+  <div class="wrap">
+    <div class="head">
+      <h2>What is built, and what is not</h2>
+      <p>Pieces are built in order. Each one counts as done only when its tests pass and the code is public. <span id="roadSum"></span></p>
+    </div>
+    <div class="road" id="road"></div>
+    <p class="note" id="roadNote">As of December 25, 2026. The <a href="https://github.com/Kshot3000/0101/blob/main/docs/ROADMAP.md">roadmap on GitHub</a> is always current.</p>
+  </div>
+</section>
+
+<section class="peach tight" id="risks">
+  <div class="wrap">
+    <div class="head">
+      <h2>What could still go wrong</h2>
+      <p>These are the open problems, stated plainly. The <a href="https://github.com/Kshot3000/0101/blob/main/docs/DESIGN.md">full design</a> covers each one.</p>
+    </div>
+    <dl class="risks">
+      <div><dt>Being overpowered at launch</dt><dd>Any small proof-of-work coin can be attacked by someone with more computers. A long public test and an announced start date help miners arrive early.</dd></div>
+      <div><dt>Botnets and rented machines</dt><dd>Mining open to every CPU is open to hijacked and rented ones too.</dd></div>
+      <div><dt>A new combination</dt><dd>CPU mining, a blockDAG and large quantum-resistant signatures each work alone. The test network has to prove them together.</dd></div>
+      <div><dt>Slow first sync</dt><dd>Checking a year of mining proofs could take about six hours on a 4-core server, so new nodes need a safe shortcut.</dd></div>
+      <div><dt>No outside audit yet</dt><dd>An independent security review and legal advice come before any launch.</dd></div>
+    </dl>
+  </div>
+</section>
+
+<section class="lemon" id="code">
+  <div class="wrap two">
+    <div>
+      <h2>Open source, all of it</h2>
+      <p>Use, change and share the code under the MIT license or Apache 2.0, whichever you prefer. Everything it depends on is open source too.</p>
+      <p class="cta"><a class="btn" href="https://github.com/Kshot3000/0101">Open the repository</a></p>
+    </div>
+    <div>
+      <div class="codehead"><h3>Run the tests yourself</h3><button class="btn small" id="copy" type="button">Copy</button></div>
+      <pre id="cmd"><code>git clone https://github.com/Kshot3000/0101
+cd 0101
+cargo test --workspace</code></pre>
+      <p class="note">You need Rust, CMake, a C++ compiler and about 3 GB of free memory.</p>
+    </div>
+  </div>
+</section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <div class="foot">
+      <p><b>0101</b> is in development. There is no coin to mine or buy yet, and nothing here is an offer or financial advice.</p>
+      <p class="flinks"><a href="https://github.com/Kshot3000/0101">GitHub</a><a href="https://github.com/Kshot3000/0101/blob/main/docs/DESIGN.md">Design</a><a href="https://github.com/Kshot3000/0101/blob/main/docs/ROADMAP.md">Roadmap</a><a href="#top">Back to top</a></p>
+    </div>
+  </div>
+  <div class="windows" id="windows" aria-hidden="true"></div>
+</footer>
+
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
+  <g id="key"><path fill-rule="evenodd" d="M42 8a37 37 0 1 0 35 49h73v18h16V57h12v13h16V57h16V33H77A37 37 0 0 0 42 8Zm-8 22a15 15 0 1 1 0 30 15 15 0 0 1 0-30Z"/></g>
+</defs></svg>
+<script src="site/site.js"></script>
+</body>
+</html>
