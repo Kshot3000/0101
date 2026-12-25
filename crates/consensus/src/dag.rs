@@ -30,6 +30,11 @@ pub const K: usize = 18;
 /// check a block.
 pub const MAX_MERGE_SET: usize = 10 * K;
 
+/// Merged blocks further behind than this do not count towards the pace of
+/// mining. Otherwise anyone could mine blocks onto an old part of the graph,
+/// where it was still easy, and drive up the difficulty for everyone.
+pub const MAX_PACE_LAG: u64 = 600;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
 pub enum DagError {
     #[error("the block is already known")]
@@ -61,6 +66,11 @@ pub struct Placement {
     pub blue_score: u64,
     /// The total work of those blue blocks.
     pub blue_work: U256,
+    /// How many blocks lie behind this one, blue or red, leaving out those
+    /// that were merged very late. Difficulty is set from this count. If red
+    /// blocks were left out, a slow network would lower the difficulty, which
+    /// makes even more parallel and red blocks, and so on.
+    pub pace: u64,
 }
 
 /// Index of a block in [`BlockDag::nodes`].
@@ -80,6 +90,7 @@ struct Node {
     parallel_blues: HashMap<Index, usize>,
     blue_score: u64,
     blue_work: U256,
+    pace: u64,
 
     // Fast ancestor lookup.
     /// Distance to genesis along selected parents.
@@ -99,6 +110,7 @@ struct Draft {
     parallel_blues: HashMap<Index, usize>,
     blue_score: u64,
     blue_work: U256,
+    pace: u64,
 }
 
 /// Every known block and its place in the order.
@@ -126,6 +138,7 @@ impl BlockDag {
             parallel_blues: HashMap::new(),
             blue_score: 0,
             blue_work: U256::zero(),
+            pace: 0,
             depth: 0,
             jump: GENESIS,
             merged_by: Vec::new(),
@@ -176,6 +189,7 @@ impl BlockDag {
             parallel_blues: HashMap::new(),
             blue_score: node.blue_score,
             blue_work: node.blue_work,
+            pace: node.pace,
         }))
     }
 
@@ -221,11 +235,31 @@ impl BlockDag {
             parallel_blues: draft.parallel_blues.clone(),
             blue_score: draft.blue_score,
             blue_work: draft.blue_work,
+            pace: draft.pace,
             depth,
             jump,
             merged_by: Vec::new(),
         });
         Ok(self.describe(draft))
+    }
+
+    /// A block and its selected chain back to genesis, newest first. Empty if
+    /// the block is unknown.
+    pub fn selected_chain(&self, from: &Hash256) -> impl Iterator<Item = Hash256> {
+        let above = |&at: &Index| (at != GENESIS).then(|| self.nodes[at].selected_parent);
+        std::iter::successors(self.index.get(from).copied(), above).map(|at| self.nodes[at].id)
+    }
+
+    /// The last block at or before `position` on the selected chain of `from`,
+    /// which may be `from` itself. Returns `None` if `from` is unknown.
+    pub fn chain_block_at(&self, from: &Hash256, position: u64) -> Option<Hash256> {
+        let mut at = *self.index.get(from)?;
+        while self.nodes[at].blue_score > position {
+            let node = &self.nodes[at];
+            let far = self.nodes[node.jump].blue_score > position;
+            at = if far { node.jump } else { node.selected_parent };
+        }
+        Some(self.nodes[at].id)
     }
 
     /// The tip that the whole network should build on.
@@ -283,6 +317,7 @@ impl BlockDag {
             order: ids(&order),
             blue_score: draft.blue_score,
             blue_work: draft.blue_work,
+            pace: draft.pace,
         }
     }
 
@@ -306,6 +341,7 @@ impl BlockDag {
             parallel_blues: HashMap::from([(selected_parent, 0)]),
             blue_score: 0,
             blue_work: U256::zero(),
+            pace: 0,
         };
         for candidate in self.merge_set(selected_parent, parents)? {
             match self.parallel_blues_if_blue(&draft, candidate) {
@@ -320,6 +356,10 @@ impl BlockDag {
             }
         }
         let above = &self.nodes[selected_parent];
+        let in_time =
+            |&&block: &&Index| self.nodes[block].blue_score + MAX_PACE_LAG >= above.blue_score;
+        let merged = draft.blues.iter().chain(&draft.reds);
+        draft.pace = above.pace + merged.filter(in_time).count() as u64;
         draft.blue_score = above.blue_score + draft.blues.len() as u64;
         draft.blue_work = draft
             .blues
