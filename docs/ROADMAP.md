@@ -11,6 +11,7 @@ Items are built in order. Each one is finished when its tests pass in CI and it 
 - [x] Chain state: apply and undo blocks in order, coinbase amounts from the reward index, unique coinbase ids
 - [x] Finality: how old a block can be before it can no longer be merged or reordered
 - [x] Freeze the header format: a quick check of the mining work before the slow one, and a hash of the unspent coins for new nodes
+- [x] Anti-pool mining: every attempt is signed by the owner of the reward
 - [ ] Genesis blocks for the local and test networks
 
 ## 2. Local network
@@ -25,7 +26,7 @@ Items are built in order. Each one is finished when its tests pass in CI and it 
 ## 3. Wallet and miner
 
 - [ ] Wallet: backup phrase, sending, receiving, balance
-- [ ] Miner program
+- [ ] Miner program, with fast signing and a reward key kept apart from savings
 - [ ] Windows, macOS and Linux builds
 - [ ] Discarding old signatures to save disk space
 - [ ] Faster first sync: download the unspent coins, quick-check all headers and fully check a random sample

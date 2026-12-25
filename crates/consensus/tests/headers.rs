@@ -1,4 +1,9 @@
 //! Header rules, and simulations of a whole network of miners.
+//!
+//! The simulations decide who finds blocks when. Their mining hashes are all
+//! zeros, and the difficulty is low so that [`mine`] is quick.
+
+use std::sync::LazyLock;
 
 use primitive_types::U256;
 use zero1_consensus::{
@@ -6,46 +11,40 @@ use zero1_consensus::{
     headers::{HeaderDag, HeaderError, KeyedPow, MAX_FUTURE_MS, MEDIAN_BLOCKS},
 };
 use zero1_core::{
-    block::{BLOCK_VERSION, BlockError, BlockHeader},
+    block::{BLOCK_VERSION, BlockError, BlockHeader, Seal},
     hash::Hash256,
+    keys::{KeySet, PrimarySignature, Seed},
     pow::{CompactTarget, KEY_DELAY, KEY_INTERVAL},
     state_root::STATE_INTERVAL,
 };
 
 const START: u64 = 1_800_000_000_000;
 
-/// A mining hash that costs nothing. The simulations decide who finds blocks
-/// when, and use a low difficulty so that [`mine`] is quick.
-struct FreePow;
-
-impl KeyedPow for FreePow {
-    fn pow_hash(&self, _key: &Hash256, _header: &[u8]) -> Hash256 {
-        Hash256::default()
-    }
-}
-
 /// Must not be used at all.
 struct NoPow;
 
 impl KeyedPow for NoPow {
-    fn pow_hash(&self, _key: &Hash256, _header: &[u8]) -> Hash256 {
+    fn pow_hash(&self, _: &Hash256, _: &[u8], _: &PrimarySignature) -> Hash256 {
         panic!("the slow hash was computed for junk")
     }
 }
 
-/// Like [`FreePow`] with one particular key, and different with any other.
+/// All zeros with one particular key, and different with any other.
 struct OnlyKey(Hash256);
 
 impl KeyedPow for OnlyKey {
-    fn pow_hash(&self, key: &Hash256, _header: &[u8]) -> Hash256 {
+    fn pow_hash(&self, key: &Hash256, _: &[u8], _: &PrimarySignature) -> Hash256 {
         Hash256(if *key == self.0 { [0; 32] } else { [0xff; 32] })
     }
 }
+
+static KEYS: LazyLock<KeySet> = LazyLock::new(|| Seed::from_bytes([1; 32]).derive(0));
 
 fn header(parents: Vec<Hash256>, target: CompactTarget, timestamp_ms: u64) -> BlockHeader {
     BlockHeader {
         version: BLOCK_VERSION,
         parents,
+        miner: KEYS.address(),
         tx_root: Hash256::default(),
         witness_root: Hash256::default(),
         state_root: Hash256::default(),
@@ -56,7 +55,7 @@ fn header(parents: Vec<Hash256>, target: CompactTarget, timestamp_ms: u64) -> Bl
     }
 }
 
-/// Finds a nonce with which the header passes with [`FreePow`].
+/// Finds a nonce for a mining hash of zeros.
 fn mine(mut header: BlockHeader) -> BlockHeader {
     while header.check_quickly(header.target).is_err() {
         header.nonce += 1;
@@ -79,7 +78,7 @@ fn extend(dag: &mut HeaderDag, timestamp_ms: u64) -> Hash256 {
     let parents = dag.dag().parents_for_new_block();
     let target = dag.requirements(&parents).unwrap().target;
     let block = mine(header(parents, target, timestamp_ms));
-    dag.add(&block, timestamp_ms, &FreePow).unwrap();
+    dag.add_quickly(&block, timestamp_ms).unwrap();
     block.id()
 }
 
@@ -148,7 +147,7 @@ impl Network {
                 }
                 let (_, block) = self.in_flight.remove(0);
                 self.now_ms = arrival;
-                self.dag.add(&block, arrival as u64, &FreePow).unwrap();
+                self.dag.add_quickly(&block, arrival as u64).unwrap();
                 continue;
             }
 
@@ -232,7 +231,7 @@ fn honest_miners_are_not_shut_out_by_liars() {
     let parents = dag.dag().parents_for_new_block();
     let required = dag.requirements(&parents).unwrap();
     let mut add =
-        |time| dag.add(&mine(header(parents.clone(), required.target, time)), now, &FreePow);
+        |time| dag.add_quickly(&mine(header(parents.clone(), required.target, time)), now);
     assert_eq!(add(now), Err(HeaderError::TooOld));
     assert!(add(required.timestamp(now)).is_ok());
 }
@@ -250,7 +249,7 @@ fn timestamps_are_limited_on_both_sides() {
 
     let now = START + 100_000;
     let mut add =
-        |time| dag.add(&mine(header(parents.clone(), required.target, time)), now, &FreePow);
+        |time| dag.add_quickly(&mine(header(parents.clone(), required.target, time)), now);
     assert_eq!(add(required.min_timestamp_ms - 1), Err(HeaderError::TooOld));
     assert_eq!(add(now + MAX_FUTURE_MS + 1), Err(HeaderError::TooNew));
     assert!(add(required.min_timestamp_ms).is_ok());
@@ -261,20 +260,25 @@ fn timestamps_are_limited_on_both_sides() {
 fn a_miner_cannot_pick_the_difficulty_or_skip_the_work() {
     let mut dag = new_dag(1_000);
     let genesis = dag.dag().selected_tip();
+    let seal = |header: &BlockHeader| Seal::new(&KEYS, header).unwrap();
+    let error = |error| Err(HeaderError::Block(error));
     let easy = mine(header(vec![genesis], target_for(1), START + 1_000));
-    let wrong = HeaderError::Block(BlockError::WrongTarget);
-    assert_eq!(dag.add(&easy, START, &FreePow), Err(wrong));
+    assert_eq!(dag.add(&easy, &seal(&easy), START, &NoPow), error(BlockError::WrongTarget));
 
     let good = header(vec![genesis], target_for(1_000), START + 1_000);
-    let no_work = HeaderError::Block(BlockError::InsufficientWork);
-    assert_eq!(dag.add(&good, START, &NoPow), Err(no_work));
+    assert_eq!(dag.add(&good, &seal(&good), START, &NoPow), error(BlockError::InsufficientWork));
 
-    // Work on an invented mining hash, or with the wrong key, is found out.
+    // Work on an invented mining hash, or with the wrong key, is found out. So
+    // is a signature made for another attempt, before the slow hash.
     let good = mine(good);
-    let false_hash = HeaderError::Block(BlockError::FalseMiningHash);
-    assert_eq!(dag.add(&good, START, &OnlyKey(Hash256([9; 32]))), Err(false_hash));
-    assert!(dag.add(&good, START, &OnlyKey(genesis)).is_ok());
-    assert_eq!(dag.add(&good, START, &FreePow), Err(DagError::Duplicate.into()));
+    let result = dag.add(&good, &seal(&good), START, &OnlyKey(Hash256([9; 32])));
+    assert_eq!(result, error(BlockError::FalseMiningHash));
+    let mut other = good.clone();
+    other.nonce += 1;
+    assert_eq!(dag.add(&good, &seal(&other), START, &NoPow), error(BlockError::MinerSignature));
+
+    assert!(dag.add(&good, &seal(&good), START, &OnlyKey(genesis)).is_ok());
+    assert_eq!(dag.add_quickly(&good, START), Err(DagError::Duplicate.into()));
 }
 
 /// Mining many cheap blocks onto genesis must not raise the difficulty.
@@ -292,7 +296,7 @@ fn old_easy_blocks_do_not_affect_the_pace() {
     for n in 1..=100 {
         let target = dag.requirements(&[side]).unwrap().target;
         let block = mine(header(vec![side], target, START + n));
-        dag.add(&block, START, &FreePow).unwrap();
+        dag.add_quickly(&block, START).unwrap();
         side = block.id();
     }
     let after = dag.requirements(&[main, side]).unwrap();
@@ -315,7 +319,7 @@ fn the_mining_key_comes_from_the_right_block() {
         let expected = if position < first_change { genesis } else { key_block };
         assert_eq!(required.pow_key, expected);
         let block = mine(header(vec![parent], required.target, START + position * 1_000));
-        dag.add(&block, block.timestamp_ms, &FreePow).unwrap();
+        dag.add_quickly(&block, block.timestamp_ms).unwrap();
         parent = block.id();
         if position == KEY_INTERVAL {
             key_block = parent;

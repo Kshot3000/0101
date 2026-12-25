@@ -14,7 +14,7 @@ use std::{
 };
 
 use thiserror::Error;
-use zero1_core::{hash::Hash256, pow::PowHasher};
+use zero1_core::{hash::Hash256, keys::PrimarySignature, pow::PowHasher};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
 pub enum Error {
@@ -135,6 +135,9 @@ enum Memory {
     Fast { _dataset: Arc<Dataset> },
 }
 
+/// The part of the scratchpad that programs use most, `RANDOMX_SCRATCHPAD_L1`.
+const SCRATCHPAD_L1: usize = 16_384;
+
 /// Computes hashes, one at a time. Use one per thread.
 pub struct Vm {
     raw: NonNull<ffi::Vm>,
@@ -171,15 +174,22 @@ impl Vm {
         Ok(Self { raw, _memory: Memory::Fast { _dataset: dataset } })
     }
 
-    pub fn hash(&mut self, input: &[u8]) -> Hash256 {
+    /// Hashes the input followed by the signature. The signature is also mixed
+    /// into the working memory, see `signed_hash.cpp`. With an empty one this is
+    /// plain RandomX.
+    pub fn hash(&mut self, input: &[u8], signature: &[u8]) -> Hash256 {
+        assert!(signature.len() <= SCRATCHPAD_L1, "the signature is too long");
+        let message = [input, signature].concat();
         let mut out = [0; 32];
-        // SAFETY: `&mut self` gives exclusive use of the machine. The input is
-        // valid for its length, and the output has the 32 bytes RandomX writes.
+        // SAFETY: `&mut self` gives exclusive use of the machine. The message is
+        // valid for its length and ends with the signature, which fits in the
+        // scratchpad. The output has the 32 bytes RandomX writes.
         unsafe {
-            ffi::randomx_calculate_hash(
+            ffi::zero1_calculate_hash(
                 self.raw.as_ptr(),
-                input.as_ptr().cast(),
-                input.len(),
+                message.as_ptr(),
+                message.len(),
+                signature.len(),
                 out.as_mut_ptr().cast(),
             );
         }
@@ -208,8 +218,8 @@ impl Verifier {
 }
 
 impl PowHasher for Verifier {
-    fn pow_hash(&self, header: &[u8]) -> Hash256 {
+    fn pow_hash(&self, input: &[u8], signature: &PrimarySignature) -> Hash256 {
         // Each hash starts from scratch, so an earlier panic does no harm.
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).hash(header)
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).hash(input, signature)
     }
 }
