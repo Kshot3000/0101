@@ -114,5 +114,5 @@ The node would be written in Rust, using established libraries for RandomX and t
 1. **Core rules.** Keys, addresses, payments, supply and block checks. Done when they pass NIST’s published test vectors and the supply never exceeds the cap.
 2. **Local network.** Several nodes mining, sharing blocks and agreeing on one history. Done when they recover from disconnections and simulated attacks.
 3. **Wallet and miner.** Simple programs for Windows, macOS and Linux. Done when a non-technical person can mine and send a payment.
-4. **Public testnet.** Coins with no value, run by volunteers at home. Done when measured speed, bandwidth and settlement time support the numbers above.
+4. **Public testnet.** Coins with no value, run by volunteers at home. Its first block will hold the id of a Bitcoin block found just before the start, which proves that nobody mined early. Done when measured speed, bandwidth and settlement time support the numbers above.
 5. **Audit, then launch.** Outside review, fixes and an announced start with no early mining.

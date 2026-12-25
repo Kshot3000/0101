@@ -19,6 +19,15 @@ impl Network {
         }
     }
 
+    /// Written into the first block, so it must never change.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Main => "main",
+            Self::Test => "test",
+            Self::Local => "local",
+        }
+    }
+
     /// The first letters of every address on this network.
     pub const fn address_prefix(self) -> &'static str {
         match self {
