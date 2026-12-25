@@ -11,7 +11,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@75..125,400..900&display=swap">
-<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="site/style.css">
 </head>
 <body>
 <a class="skip" href="#main">Skip to content</a>
@@ -80,7 +80,7 @@
 <section class="peach" id="blocks">
   <div class="wrap">
     <div class="head">
-      <h2>A new block every second, and none thrown away</h2>
+      <h2>A new block every second, with parallel work kept</h2>
       <p>On a fast network, two people often find a block at the same moment. A single chain keeps one and discards the other. 0101 is designed as a blockDAG: every block links to all the recent ones it has seen, so parallel work still counts.</p>
     </div>
     <div class="dagbar">
@@ -95,7 +95,11 @@
     <svg id="dag" role="img" aria-label="Diagram of blocks over time with links to earlier blocks"></svg>
     <p class="axis"><span>Earlier</span><span id="dagSay"></span><span>Now</span></p>
     <p class="big ink"><b id="coll">63%</b> <span>of blocks would be found while another is still travelling, at one block per second</span></p>
-    <p class="state done">Block ordering, using a method called GHOSTDAG, is built and tested. It has not run on a real network yet.</p>
+    <div class="two">
+      <div><h3>If two blocks clash</h3><p>Two parallel blocks may hold payments that spend the same coins. Both blocks stay valid. Every node tries the payments in the same agreed order and skips any that no longer work.</p></div>
+      <div><h3>When history is final</h3><p>A node never gives up history more than twelve hours old, even for a chain with more work. The cost is that if the network were cut in two for longer than that, people would have to choose which half continues.</p></div>
+    </div>
+    <p class="state done">Block ordering, difficulty, coin ownership and finality are built and tested. They have not run on a real network yet.</p>
   </div>
 </section>
 
@@ -236,6 +240,6 @@ cargo test --workspace</code></pre>
 <svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
   <g id="key"><path fill-rule="evenodd" d="M42 8a37 37 0 1 0 35 49h73v18h16V57h12v13h16V57h16V33H77A37 37 0 0 0 42 8Zm-8 22a15 15 0 1 1 0 30 15 15 0 0 1 0-30Z"/></g>
 </defs></svg>
-<script src="site.js"></script>
+<script src="site/site.js"></script>
 </body>
 </html>

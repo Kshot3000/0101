@@ -325,9 +325,9 @@ const gap = rnd => -Math.log(1 - rnd());
 - [x] RandomX v2 mining hash with 0101's own settings, including how the key changes over time
 - [x] Block ordering (GHOSTDAG) for a graph of parallel blocks
 - [x] Difficulty adjustment after every block, and timestamp rules
-- [ ] Chain state: apply and undo blocks in order, coinbase amounts from the reward index, unique coinbase ids
-- [ ] Finality: how old a block can be before it can no longer be merged or reordered
-- [ ] Freeze the header format, after deciding on RandomX commitments for cheap junk rejection and faster first sync
+- [x] Chain state: apply and undo blocks in order, coinbase amounts from the reward index, unique coinbase ids
+- [x] Finality: how old a block can be before it can no longer be merged or reordered
+- [ ] Freeze the header format, after deciding on RandomX commitments for cheap junk rejection and faster first sync, and on whether headers commit to the chain state
 - [ ] Genesis blocks for the local and test networks
 ## 2. Local network
 - [ ] Block and state storage on disk that survives a crash
