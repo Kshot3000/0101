@@ -57,6 +57,24 @@ pub enum StateError {
     MissingContents(Hash256),
 }
 
+/// Why [`ChainState::move_to`] stopped, and what it had changed by then.
+///
+/// The changes are real and stay in place. Whoever keeps track of payments must
+/// take them into account, or payments that were undone would be forgotten.
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+#[error("{error}")]
+pub struct MoveError {
+    pub error: StateError,
+    pub change: Change,
+}
+
+impl From<StateError> for MoveError {
+    /// An error before anything changed.
+    fn from(error: StateError) -> Self {
+        Self { error, change: Change::default() }
+    }
+}
+
 /// What changed when one block of the selected chain took effect.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChainStep {
@@ -142,9 +160,9 @@ impl ChainState {
         target: &Hash256,
         dag: &BlockDag,
         blocks: &impl BlockSource,
-    ) -> Result<Change, StateError> {
+    ) -> Result<Change, MoveError> {
         if !dag.contains(target) {
-            return Err(StateError::UnknownBlock(*target));
+            return Err(StateError::UnknownBlock(*target).into());
         }
         let is_applied = |id: &Hash256| *id == self.base || self.applied.contains_key(id);
         let mut ahead = Vec::new();
@@ -163,7 +181,10 @@ impl ChainState {
             change.undone.push(self.undo_tip());
         }
         for id in ahead.into_iter().rev() {
-            change.applied.push(self.apply(id, dag, blocks)?);
+            match self.apply(id, dag, blocks) {
+                Ok(step) => change.applied.push(step),
+                Err(error) => return Err(MoveError { error, change }),
+            }
         }
         Ok(change)
     }

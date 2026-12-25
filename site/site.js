@@ -282,10 +282,10 @@ const gap = rnd => -Math.log(1 - rnd());
 
 /* ---------- Speed: calculated payments per second ---------- */
 {
-  const rows = [['ML-DSA-87, the highest level, chosen for 0101', 135, 541], ['ML-DSA-65, middle level', 185, 740], ['ML-DSA-44, lowest level', 258, 1033]];
+  const rows = [['ML-DSA-87, the highest level, chosen for 0101', 135, 541], ['ML-DSA-65, middle level', 184, 737], ['ML-DSA-44, lowest level', 256, 1026]];
   $('speedBars').innerHTML = rows.map((r, i) => `<div class="${i ? '' : 'hot'}"><span>${r[0]}</span><i></i><b></b></div>`).join('');
   const set = k => {
-    [...$('speedBars').children].forEach((el, i) => { el.children[1].style.setProperty('--w', rows[i][k] / 1033 * 100 + '%'); el.children[2].textContent = fmt(rows[i][k]); });
+    [...$('speedBars').children].forEach((el, i) => { el.children[1].style.setProperty('--w', rows[i][k] / 1026 * 100 + '%'); el.children[2].textContent = fmt(rows[i][k]); });
     $('bHome').setAttribute('aria-pressed', k === 1); $('bFast').setAttribute('aria-pressed', k === 2);
   };
   $('bHome').addEventListener('click', () => set(1)); $('bFast').addEventListener('click', () => set(2)); set(1);
@@ -327,10 +327,10 @@ const gap = rnd => -Math.log(1 - rnd());
 - [x] Difficulty adjustment after every block, and timestamp rules
 - [x] Chain state: apply and undo blocks in order, coinbase amounts from the reward index, unique coinbase ids
 - [x] Finality: how old a block can be before it can no longer be merged or reordered
-- [ ] Freeze the header format, after deciding on RandomX commitments for cheap junk rejection and faster first sync, and on whether headers commit to the chain state
+- [x] Freeze the header format: a quick check of the mining work before the slow one, and a hash of the unspent coins for new nodes
 - [ ] Genesis blocks for the local and test networks
 ## 2. Local network
-- [ ] Block and state storage on disk that survives a crash
+- [ ] Block and state storage on disk that survives a crash, updating the hash of the unspent coins without rereading them all
 - [ ] Pool of waiting payments, with fee rules
 - [ ] Encrypted connections between nodes using ML-KEM-1024
 - [ ] Sharing blocks and payments, and catching up after being offline
@@ -341,7 +341,7 @@ const gap = rnd => -Math.log(1 - rnd());
 - [ ] Miner program
 - [ ] Windows, macOS and Linux builds
 - [ ] Discarding old signatures to save disk space
-- [ ] Faster first sync
+- [ ] Faster first sync: download the unspent coins, quick-check all headers and fully check a random sample
 ## 4. Needs Kshot
 - [ ] Public testnet: hosting and announcement
 - [ ] Independent security audit
@@ -385,7 +385,9 @@ const gap = rnd => -Math.log(1 - rnd());
 {
   const b = $('copy');
   b.addEventListener('click', () => {
-    navigator.clipboard.writeText($('cmd').textContent).then(() => 'Copied', () => 'Select the text to copy').then(t => { b.textContent = t; setTimeout(() => { b.textContent = 'Copy'; }, 2000); });
+    // Browsers offer no clipboard on pages that are not served securely.
+    const copied = navigator.clipboard ? navigator.clipboard.writeText($('cmd').textContent) : Promise.reject(new Error('No clipboard'));
+    copied.then(() => 'Copied', () => 'Select the text to copy').then(t => { b.textContent = t; setTimeout(() => { b.textContent = 'Copy'; }, 2000); });
   });
   $('windows').innerHTML = Array.from({ length: 7 * COLS }, (_, i) => `<i class="${isDigit(i % COLS, Math.floor(i / COLS) + 2) ? 'y' : ''}"></i>`).join('');
 }

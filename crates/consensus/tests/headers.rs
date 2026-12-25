@@ -335,3 +335,20 @@ fn headers_state_the_unspent_outputs_of_a_settled_block() {
         chain.push(extend(&mut dag, START + position * 1_000));
     }
 }
+
+/// Old blocks were easy to mine, so junk built on them is almost free. It must
+/// be refused without computing the slow hash.
+#[test]
+fn junk_on_final_history_is_refused_cheaply() {
+    let easiest = target_for(1);
+    let depths = Depths { merge: 5, finality: 10 };
+    let mut dag = HeaderDag::new(&header(vec![], easiest, START), easiest, depths).unwrap();
+    let genesis = dag.dag().selected_tip();
+    let target = dag.requirements(&[genesis]).unwrap().target;
+    let junk = mine(header(vec![genesis], target, START + 1));
+    for n in 1..=20 {
+        extend(&mut dag, START + n * 1_000);
+    }
+    assert_ne!(dag.finalize(), genesis);
+    assert_eq!(dag.add(&junk, START, &NoPow), Err(DagError::AgainstFinality.into()));
+}

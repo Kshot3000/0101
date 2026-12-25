@@ -175,7 +175,9 @@ impl BlockDag {
         let node = Node {
             id: genesis,
             parents: Vec::new(),
-            work: U256::zero(),
+            // Not zero, or the first block would weigh no more than genesis and
+            // their ids would decide which of them is the tip.
+            work: U256::one(),
             selected_parent: GENESIS,
             blues: Vec::new(),
             reds: Vec::new(),
@@ -216,10 +218,13 @@ impl BlockDag {
         Some(self.is_before(*self.index.get(ancestor)?, *self.index.get(block)?))
     }
 
-    /// Where a block with these parents would stand. Miners use this to
-    /// prepare a new block.
+    /// Where a block with these parents would stand, or why it would be refused.
+    /// Miners use this to prepare a new block.
     pub fn place(&self, parents: &[Hash256]) -> Result<Placement, DagError> {
-        Ok(self.describe(self.draft(&self.resolve(parents)?)?))
+        let parents = self.resolve(parents)?;
+        let draft = self.draft(&parents)?;
+        self.check_finality(&parents)?;
+        Ok(self.describe(draft))
     }
 
     /// The stored placement of a block. `None` if it is unknown or genesis.
@@ -257,15 +262,7 @@ impl BlockDag {
         }
         let parents = self.resolve(parents)?;
         let draft = self.draft(&parents)?;
-        // No block that is still acceptable can merge such a block, so there
-        // is no reason to keep it. It could be junk made with old, low
-        // difficulty.
-        let knows_final = |&parent: &Index| {
-            parent == self.final_block || self.is_before(self.final_block, parent)
-        };
-        if !parents.iter().any(knows_final) {
-            return Err(DagError::AgainstFinality);
-        }
+        self.check_finality(&parents)?;
 
         let new = self.nodes.len();
         for &merged in draft.blues.iter().chain(&draft.reds) {
@@ -392,6 +389,17 @@ impl BlockDag {
             .iter()
             .map(|id| self.index.get(id).copied().ok_or(DagError::UnknownParent(*id)))
             .collect()
+    }
+
+    /// Refuses a block that does not have the final block behind it.
+    ///
+    /// No block that is still acceptable can merge such a block, so there is no
+    /// reason to keep it. It could be junk made with old, low difficulty.
+    fn check_finality(&self, parents: &[Index]) -> Result<(), DagError> {
+        let knows_final = |&parent: &Index| {
+            parent == self.final_block || self.is_before(self.final_block, parent)
+        };
+        if parents.iter().any(knows_final) { Ok(()) } else { Err(DagError::AgainstFinality) }
     }
 
     fn describe(&self, draft: Draft) -> Placement {
