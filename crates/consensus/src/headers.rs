@@ -11,7 +11,7 @@ use zero1_core::{
 };
 
 use crate::{
-    dag::{BlockDag, DagError, Placement},
+    dag::{BlockDag, DagError, Depths, Placement},
     difficulty::Schedule,
 };
 
@@ -80,7 +80,7 @@ pub struct HeaderDag {
 impl HeaderDag {
     /// Starts from a genesis header, which is trusted. Returns `None` if one of
     /// the targets is invalid.
-    pub fn new(genesis: &BlockHeader, easiest: CompactTarget) -> Option<Self> {
+    pub fn new(genesis: &BlockHeader, easiest: CompactTarget, depths: Depths) -> Option<Self> {
         let schedule = Schedule {
             genesis_time_ms: genesis.timestamp_ms,
             genesis_target: genesis.target.expand()?,
@@ -88,7 +88,7 @@ impl HeaderDag {
         };
         let id = genesis.id();
         Some(Self {
-            dag: BlockDag::new(id),
+            dag: BlockDag::with_depths(id, depths),
             timestamps: HashMap::from([(id, genesis.timestamp_ms)]),
             schedule,
         })
@@ -96,6 +96,11 @@ impl HeaderDag {
 
     pub fn dag(&self) -> &BlockDag {
         &self.dag
+    }
+
+    /// See [`BlockDag::finalize`].
+    pub fn finalize(&mut self) -> Hash256 {
+        self.dag.finalize()
     }
 
     /// Works out what a block with these parents must look like. Everything

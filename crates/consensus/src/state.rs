@@ -44,6 +44,8 @@ pub trait BlockSource {
 pub enum StateError {
     #[error("block {0} is not in the block order")]
     UnknownBlock(Hash256),
+    #[error("block {0} would undo history that is already final")]
+    AgainstFinality(Hash256),
     #[error("the contents of block {0} are missing")]
     MissingContents(Hash256),
 }
@@ -75,16 +77,25 @@ struct Applied {
 pub struct ChainState {
     network: Network,
     genesis: Hash256,
+    /// Nothing at or before this block can be undone.
+    base: Hash256,
     tip: Hash256,
     utxos: UtxoSet,
-    /// What each block between genesis and `tip` changed.
+    /// What each block between `base` and `tip` changed.
     applied: HashMap<Hash256, Applied>,
 }
 
 impl ChainState {
     /// Starts at genesis, where nobody owns anything.
     pub fn new(network: Network, genesis: Hash256) -> Self {
-        Self { network, genesis, tip: genesis, utxos: UtxoSet::default(), applied: HashMap::new() }
+        Self {
+            network,
+            genesis,
+            base: genesis,
+            tip: genesis,
+            utxos: UtxoSet::default(),
+            applied: HashMap::new(),
+        }
     }
 
     /// The block whose view this is.
@@ -110,7 +121,7 @@ impl ChainState {
         if !dag.contains(target) {
             return Err(StateError::UnknownBlock(*target));
         }
-        let is_applied = |id: &Hash256| *id == self.genesis || self.applied.contains_key(id);
+        let is_applied = |id: &Hash256| *id == self.base || self.applied.contains_key(id);
         let mut ahead = Vec::new();
         let mut fork = None;
         for id in dag.selected_chain(target) {
@@ -120,7 +131,7 @@ impl ChainState {
             }
             ahead.push(id);
         }
-        let fork = fork.ok_or(StateError::UnknownBlock(self.genesis))?;
+        let fork = fork.ok_or(StateError::AgainstFinality(*target))?;
 
         let mut change = Change::default();
         while self.tip != fork {
@@ -132,9 +143,23 @@ impl ChainState {
         Ok(change)
     }
 
+    /// Forgets how to undo `block` and everything before it, once it is final.
+    /// Returns false if the block is not between the last one and the tip.
+    pub fn finalize(&mut self, block: &Hash256) -> bool {
+        if !self.applied.contains_key(block) {
+            return *block == self.base;
+        }
+        let mut at = *block;
+        while at != self.base {
+            at = self.applied.remove(&at).expect("the chain leads back to the base").parent;
+        }
+        self.base = *block;
+        true
+    }
+
     fn undo_tip(&mut self) -> ChainStep {
         let block = self.tip;
-        let applied = self.applied.remove(&block).expect("every block after genesis has a record");
+        let applied = self.applied.remove(&block).expect("every block after the base has a record");
         for undo in applied.undo.into_iter().rev() {
             self.utxos.revert(undo);
         }

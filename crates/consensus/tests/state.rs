@@ -259,6 +259,31 @@ fn a_change_of_chain_reports_what_was_undone() {
 }
 
 #[test]
+fn final_blocks_cannot_be_undone() {
+    let mut chain = Chain::new();
+    let fork = chain.extend(chain.genesis, 5);
+    let last = chain.extend(fork, 1);
+    let tip = chain.extend(last, 5);
+    let rival = chain.extend(fork, 20);
+
+    let mut state = chain.state_at(&tip);
+    assert!(!state.finalize(&rival));
+    assert!(state.finalize(&last) && state.finalize(&last));
+    assert!(!state.finalize(&fork));
+    for target in [rival, fork] {
+        let result = state.move_to(&target, &chain.dag, &chain.blocks);
+        assert_eq!(result, Err(StateError::AgainstFinality(target)));
+        assert_eq!(state.tip(), tip);
+    }
+    // Everything after it still works in both directions.
+    let next = chain.extend(last, 7);
+    for target in [last, tip, next] {
+        state.move_to(&target, &chain.dag, &chain.blocks).unwrap();
+        assert_eq!(state.utxos(), chain.state_at(&target).utxos());
+    }
+}
+
+#[test]
 fn missing_blocks_stop_the_state_at_a_correct_point() {
     let mut chain = Chain::new();
     let middle = chain.extend(chain.genesis, 5);
