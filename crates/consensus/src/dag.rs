@@ -12,6 +12,9 @@
 //!    blocks are nearly always blue. A chain mined in secret is not.
 //! 4. The heaviest block is the one with the most blue work behind it. Red
 //!    blocks add no weight, so hiding blocks does not help an attacker.
+//!
+//! Two limits keep old history in place, see [`Depths`]. The first is a rule
+//! for every block. The second is each node's own memory of what it saw.
 
 use std::collections::{HashMap, HashSet};
 
@@ -35,6 +38,30 @@ pub const MAX_MERGE_SET: usize = 10 * K;
 /// where it was still easy, and drive up the difficulty for everyone.
 pub const MAX_PACE_LAG: u64 = 600;
 
+/// How old blocks can be before they are left out, counted in blue blocks on
+/// the selected chain. That is about one per second.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Depths {
+    /// A block that forked off further back than this can no longer be merged.
+    pub merge: u64,
+    /// A node never gives up a selected chain block this far behind its tip.
+    /// This must be much larger than `merge`, so that nodes which agree on the
+    /// tip never disagree on whether a new block is acceptable.
+    pub finality: u64,
+}
+
+impl Default for Depths {
+    /// One hour to merge, twelve hours to finality.
+    ///
+    /// A shorter finality limits what a miner with most of the power can
+    /// rewrite, but makes it more likely that a long network failure leaves
+    /// two halves that need people to reunite them. Monero's deepest
+    /// reorganization, in September 2025, went back 36 minutes.
+    fn default() -> Self {
+        Self { merge: 3_600, finality: 43_200 }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
 pub enum DagError {
     #[error("the block is already known")]
@@ -49,6 +76,12 @@ pub enum DagError {
     MergeSetTooLarge,
     #[error("a block must contain some work")]
     NoWork,
+    #[error("the block merges {0}, which forked off too long ago")]
+    MergesTooOld(Hash256),
+    /// If this happens to a block with a lot of work behind it, the network
+    /// has split, and people need to look at it.
+    #[error("the block contradicts history that is already final")]
+    AgainstFinality,
 }
 
 /// Where a block stands, worked out from its parents alone.
@@ -116,18 +149,29 @@ struct Draft {
 /// Every known block and its place in the order.
 ///
 /// The result depends only on which blocks are known, never on the sequence in
-/// which they arrived, so all nodes agree.
+/// which they arrived, so all nodes agree. The one exception is history that a
+/// node has declared final with [`BlockDag::finalize`].
 pub struct BlockDag {
     nodes: Vec<Node>,
     index: HashMap<Hash256, Index>,
     /// Blocks that no other block builds on yet.
     tips: HashSet<Index>,
+    depths: Depths,
+    /// The heaviest block whose selected chain keeps all final history. This is
+    /// normally a tip, but a rival chain can build on it without replacing it.
+    best: Index,
+    /// The newest block that can no longer be undone.
+    final_block: Index,
 }
 
 const GENESIS: Index = 0;
 
 impl BlockDag {
     pub fn new(genesis: Hash256) -> Self {
+        Self::with_depths(genesis, Depths::default())
+    }
+
+    pub fn with_depths(genesis: Hash256, depths: Depths) -> Self {
         let node = Node {
             id: genesis,
             parents: Vec::new(),
@@ -147,6 +191,9 @@ impl BlockDag {
             nodes: vec![node],
             index: HashMap::from([(genesis, GENESIS)]),
             tips: HashSet::from([GENESIS]),
+            depths,
+            best: GENESIS,
+            final_block: GENESIS,
         }
     }
 
@@ -210,6 +257,15 @@ impl BlockDag {
         }
         let parents = self.resolve(parents)?;
         let draft = self.draft(&parents)?;
+        // No block that is still acceptable can merge such a block, so there
+        // is no reason to keep it. It could be junk made with old, low
+        // difficulty.
+        let knows_final = |&parent: &Index| {
+            parent == self.final_block || self.is_before(self.final_block, parent)
+        };
+        if !parents.iter().any(knows_final) {
+            return Err(DagError::AgainstFinality);
+        }
 
         let new = self.nodes.len();
         for &merged in draft.blues.iter().chain(&draft.reds) {
@@ -240,6 +296,9 @@ impl BlockDag {
             jump,
             merged_by: Vec::new(),
         });
+        if self.weight(new) > self.weight(self.best) && self.is_on_chain_of(self.final_block, new) {
+            self.best = new;
+        }
         Ok(self.describe(draft))
     }
 
@@ -253,30 +312,60 @@ impl BlockDag {
     /// The last block at or before `position` on the selected chain of `from`,
     /// which may be `from` itself. Returns `None` if `from` is unknown.
     pub fn chain_block_at(&self, from: &Hash256, position: u64) -> Option<Hash256> {
-        let mut at = *self.index.get(from)?;
+        let from = *self.index.get(from)?;
+        Some(self.nodes[self.chain_index_at(from, position)].id)
+    }
+
+    fn chain_index_at(&self, from: Index, position: u64) -> Index {
+        let mut at = from;
         while self.nodes[at].blue_score > position {
             let node = &self.nodes[at];
             let far = self.nodes[node.jump].blue_score > position;
             at = if far { node.jump } else { node.selected_parent };
         }
-        Some(self.nodes[at].id)
+        at
     }
 
     /// The tip that the whole network should build on.
     pub fn selected_tip(&self) -> Hash256 {
-        self.nodes[self.sorted_tips()[0]].id
+        self.nodes[self.best].id
+    }
+
+    /// The newest block that can no longer be undone. At first, genesis.
+    pub fn final_block(&self) -> Hash256 {
+        self.nodes[self.final_block].id
+    }
+
+    /// Makes everything final that is deep enough behind the selected tip, and
+    /// returns the newest final block.
+    ///
+    /// A node should call this after every block, but not while it is catching
+    /// up. Until it has compared what several others offer, it cannot know
+    /// that the chain it is reading is the heaviest.
+    pub fn finalize(&mut self) -> Hash256 {
+        let position = self.nodes[self.best].blue_score.saturating_sub(self.depths.finality);
+        let candidate = self.chain_index_at(self.best, position);
+        if self.nodes[candidate].depth > self.nodes[self.final_block].depth {
+            self.final_block = candidate;
+        }
+        self.final_block()
     }
 
     /// The parents for a new block: the selected tip and as many other tips as
     /// the limits allow, in ascending order of id as headers require.
     pub fn parents_for_new_block(&self) -> Vec<Hash256> {
-        let mut chosen = Vec::new();
+        let mut chosen = vec![self.best];
         for tip in self.sorted_tips() {
             if chosen.len() == MAX_PARENTS {
                 break;
             }
+            // A heavier tip contradicts final history. As a parent it would
+            // become the selected one.
+            if self.weight(tip) >= self.weight(self.best) {
+                continue;
+            }
             chosen.push(tip);
-            if chosen.len() > 1 && self.merge_set(chosen[0], &chosen).is_err() {
+            if self.draft(&chosen).is_err() {
                 chosen.pop();
             }
         }
@@ -355,6 +444,8 @@ impl BlockDag {
                 None => draft.reds.push(candidate),
             }
         }
+        self.check_merge_depth(&draft)?;
+
         let above = &self.nodes[selected_parent];
         let in_time =
             |&&block: &&Index| self.nodes[block].blue_score + MAX_PACE_LAG >= above.blue_score;
@@ -366,6 +457,29 @@ impl BlockDag {
             .iter()
             .fold(above.blue_work, |sum, &blue| sum.saturating_add(self.nodes[blue].work));
         Ok(draft)
+    }
+
+    /// Refuses blocks that forked off too long ago.
+    ///
+    /// Whether a block is too old changes from one second to the next. Someone
+    /// could release a block at the last moment, so that some miners merge it
+    /// and the others cannot merge those miners' blocks any more. An old block
+    /// is therefore still accepted together with a recent blue block that has
+    /// already merged it.
+    fn check_merge_depth(&self, draft: &Draft) -> Result<(), DagError> {
+        let above = draft.selected_parent;
+        let oldest = self.nodes[above].blue_score.saturating_sub(self.depths.merge);
+        let root = self.chain_index_at(above, oldest);
+        let recent = |&block: &Index| self.is_before(root, block);
+        let merged_blues = &draft.blues[1..];
+        let recent_blues: Vec<Index> = merged_blues.iter().copied().filter(recent).collect();
+        for &block in merged_blues.iter().chain(&draft.reds) {
+            let vouched_for = || recent_blues.iter().any(|&blue| self.is_before(block, blue));
+            if !recent(&block) && !vouched_for() {
+                return Err(DagError::MergesTooOld(self.nodes[block].id));
+            }
+        }
+        Ok(())
     }
 
     /// Everything behind `parents` that is not behind the selected parent,

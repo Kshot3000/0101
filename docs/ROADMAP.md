@@ -9,7 +9,7 @@ Items are built in order. Each one is finished when its tests pass in CI and it 
 - [x] Block ordering (GHOSTDAG) for a graph of parallel blocks
 - [x] Difficulty adjustment after every block, and timestamp rules
 - [x] Chain state: apply and undo blocks in order, coinbase amounts from the reward index, unique coinbase ids
-- [ ] Finality: how old a block can be before it can no longer be merged or reordered
+- [x] Finality: how old a block can be before it can no longer be merged or reordered
 - [ ] Freeze the header format, after deciding on RandomX commitments for cheap junk rejection and faster first sync, and on whether headers commit to the chain state
 - [ ] Genesis blocks for the local and test networks
 

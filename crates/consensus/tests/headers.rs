@@ -2,7 +2,7 @@
 
 use primitive_types::U256;
 use zero1_consensus::{
-    dag::{DagError, MAX_PACE_LAG},
+    dag::{DagError, Depths, MAX_PACE_LAG},
     headers::{HeaderDag, HeaderError, KeyedPow, MAX_FUTURE_MS, MEDIAN_BLOCKS},
 };
 use zero1_core::{
@@ -49,7 +49,8 @@ fn target_for(hashes: u64) -> CompactTarget {
 }
 
 fn new_dag(hashes: u64) -> HeaderDag {
-    HeaderDag::new(&header(vec![], target_for(hashes), START), target_for(1)).unwrap()
+    HeaderDag::new(&header(vec![], target_for(hashes), START), target_for(1), Depths::default())
+        .unwrap()
 }
 
 /// Adds a valid block on top of the current tips.
