@@ -1,0 +1,79 @@
+//! Proof-of-work targets and the interface to the mining algorithm.
+
+use primitive_types::U256;
+
+use crate::hash::Hash256;
+
+/// The mining algorithm. RandomX v2 plugs in here.
+pub trait PowHasher {
+    /// Hashes a complete encoded block header.
+    fn pow_hash(&self, header: &[u8]) -> Hash256;
+}
+
+/// A mining target in compact form: one byte of size, three of precision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CompactTarget(pub u32);
+
+impl CompactTarget {
+    /// Expands the target. Returns `None` for zero, for values beyond 256 bits
+    /// and for any spelling other than the canonical one.
+    pub fn expand(self) -> Option<U256> {
+        let size = self.0 >> 24;
+        let mantissa = U256::from(self.0 & 0x00ff_ffff);
+        if size > 32 {
+            return None;
+        }
+        let target =
+            if size <= 3 { mantissa >> (8 * (3 - size)) } else { mantissa << (8 * (size - 3)) };
+        (!target.is_zero() && Self::from_target(target) == self).then_some(target)
+    }
+
+    /// Rounds a target down to its compact form.
+    pub fn from_target(target: U256) -> Self {
+        let size = target.bits().div_ceil(8) as u32;
+        let mantissa = if size <= 3 {
+            target.low_u32() << (8 * (3 - size))
+        } else {
+            (target >> (8 * (size - 3))).low_u32()
+        };
+        Self(size << 24 | mantissa)
+    }
+
+    /// Whether a mining hash, read as a little-endian number, is low enough.
+    pub fn is_met_by(self, hash: &Hash256) -> bool {
+        self.expand().is_some_and(|target| U256::from_little_endian(&hash.0) <= target)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_form_round_trips() {
+        for bits in 1..=256usize {
+            let target = U256::MAX >> (256 - bits);
+            let compact = CompactTarget::from_target(target);
+            let expanded = compact.expand().unwrap();
+            assert!(expanded <= target);
+            assert_eq!(CompactTarget::from_target(expanded), compact);
+        }
+    }
+
+    #[test]
+    fn odd_spellings_are_refused() {
+        assert_eq!(CompactTarget(0).expand(), None);
+        assert_eq!(CompactTarget(0x2100_0001).expand(), None);
+        assert_eq!(CompactTarget(0x0400_00ff).expand(), None);
+        assert_eq!(CompactTarget(0x0112_3456).expand(), None);
+        assert_eq!(CompactTarget(0x0112_0000).expand(), Some(U256::from(0x12)));
+    }
+
+    #[test]
+    fn target_boundary_is_inclusive() {
+        let target = CompactTarget(0x0301_0000);
+        let hash = |n: u32| Hash256(U256::from(n).to_little_endian());
+        assert!(target.is_met_by(&hash(0x01_0000)));
+        assert!(!target.is_met_by(&hash(0x01_0001)));
+    }
+}
