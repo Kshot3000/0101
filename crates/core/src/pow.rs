@@ -2,10 +2,7 @@
 
 use primitive_types::U256;
 
-use crate::{
-    hash::{Domain, Hash256, hash256},
-    keys::PrimarySignature,
-};
+use crate::hash::{Domain, Hash256, hash256};
 
 /// The mining key changes once per this many blocks, about every three days.
 pub const KEY_INTERVAL: u64 = 1 << 18;
@@ -27,10 +24,8 @@ pub fn key_position(position: u64) -> u64 {
 
 /// The mining algorithm, set up for one key. See the `zero1-randomx` crate.
 pub trait PowHasher {
-    /// Hashes [`crate::block::BlockHeader::mining_input`] and the miner's
-    /// signature of it. Every part of the signature must be needed to compute
-    /// the hash, see [`crate::block::Seal`].
-    fn pow_hash(&self, input: &[u8], signature: &PrimarySignature) -> Hash256;
+    /// Hashes [`crate::block::BlockHeader::mining_input`].
+    fn pow_hash(&self, header: &[u8]) -> Hash256;
 }
 
 /// The number that must meet the target.

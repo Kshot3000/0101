@@ -949,7 +949,6 @@ dependencies = [
 name = "zero1-randomx"
 version = "0.1.0"
 dependencies = [
- "cc",
  "cmake",
  "hex",
  "thiserror",

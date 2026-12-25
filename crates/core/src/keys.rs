@@ -27,7 +27,6 @@ pub const PRIMARY_KEY_LEN: usize = ml_dsa_87::PK_LEN;
 pub const PRIMARY_SIGNATURE_LEN: usize = ml_dsa_87::SIG_LEN;
 pub const BACKUP_KEY_LEN: usize = slh::PK_LEN;
 pub const BACKUP_SIGNATURE_LEN: usize = slh::SIG_LEN;
-pub type PrimarySignature = [u8; PRIMARY_SIGNATURE_LEN];
 
 /// Names this use of the keys inside the NIST signature schemes.
 const CONTEXT: &[u8] = b"0101/payment/v1";

@@ -12,10 +12,10 @@ use zero1_consensus::{
 };
 use zero1_core::{
     amount::{Amount, COIN},
-    block::{BLOCK_VERSION, Block, BlockHeader, Seal, tx_root, witness_root},
+    block::{BLOCK_VERSION, Block, BlockHeader, Coinbase, tx_root, witness_root},
     emission::block_reward,
     hash::Hash256,
-    keys::{KeySet, PRIMARY_SIGNATURE_LEN, Seed},
+    keys::{KeySet, Seed},
     network::Network,
     pow::CompactTarget,
     state_root::{STATE_INTERVAL, state_root},
@@ -69,12 +69,12 @@ impl Chain {
     fn add(&mut self, parents: &[Hash256], miner: usize, payments: Vec<Transaction>) -> Hash256 {
         let mut parents = parents.to_vec();
         parents.sort_unstable();
+        let coinbase = Coinbase { address: KEYS[miner].address(), extra: vec![] };
         self.nonce += 1;
         let header = BlockHeader {
             version: BLOCK_VERSION,
             parents,
-            miner: KEYS[miner].address(),
-            tx_root: tx_root(&[], &payments),
+            tx_root: tx_root(&coinbase, &payments),
             witness_root: witness_root(&payments),
             state_root: self.state_root,
             timestamp_ms: 0,
@@ -84,13 +84,7 @@ impl Chain {
         };
         let id = header.id();
         self.dag.insert(id, &header.parents, 1.into()).unwrap();
-        // The chain state takes checked blocks, so this need not be a real one.
-        let seal = Seal {
-            key: Box::new(*KEYS[miner].primary_public()),
-            backup_hash: KEYS[miner].backup_hash(),
-            signature: Box::new([0; PRIMARY_SIGNATURE_LEN]),
-        };
-        self.blocks.0.insert(id, Arc::new(Block { header, seal, extra: vec![], payments }));
+        self.blocks.0.insert(id, Arc::new(Block { header, coinbase, payments }));
         id
     }
 
@@ -410,7 +404,7 @@ fn reference(chain: &Chain, tip: &Hash256) -> UtxoSet {
             rewarded += 1;
         }
         for (outpoint, (amount, block)) in earnings.into_iter().filter(|(_, e)| e.0 > 0) {
-            let address = chain.blocks.0[&block].header.miner;
+            let address = chain.blocks.0[&block].coinbase.address;
             utxos.credit(outpoint, TxOutput { amount: units(amount), address }, position).unwrap();
         }
     }
