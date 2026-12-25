@@ -5,7 +5,7 @@ use thiserror::Error;
 use crate::{
     address::Address,
     amount::Amount,
-    encoding::{Decode, DecodeError, Encode, Reader, encode_byte_list, encode_list},
+    encoding::{Decode, DecodeError, Encode, Reader, encode_list},
     hash::{Domain, Hash256, hash256, hash512},
     keys::{
         self, BACKUP_KEY_LEN, BACKUP_SIGNATURE_LEN, KeySet, PRIMARY_KEY_LEN, PRIMARY_SIGNATURE_LEN,
@@ -18,12 +18,14 @@ pub const TX_VERSION: u16 = 1;
 pub const MAX_INPUTS: usize = 2_000;
 pub const MAX_OUTPUTS: usize = 2_000;
 pub const MAX_WITNESSES: usize = 16;
-pub const MAX_PAYLOAD_BYTES: usize = 128;
 
-/// Points at one output of an earlier transaction.
+/// Points at one output of an earlier payment, or at what a block earned its
+/// miner.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct OutPoint {
-    pub txid: Hash256,
+    /// The id of the payment, or of the block for a miner's earnings. The two
+    /// can never be equal, because they are hashed with different prefixes.
+    pub source: Hash256,
     pub index: u32,
 }
 
@@ -76,14 +78,12 @@ pub enum KeyChoice {
     Backup,
 }
 
-/// A payment, or the coinbase that pays miners in each block.
+/// A payment.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Transaction {
     pub version: u16,
     pub inputs: Vec<OutPoint>,
     pub outputs: Vec<TxOutput>,
-    /// Extra data, allowed only in a coinbase.
-    pub payload: Vec<u8>,
     /// One per distinct spending address, in order of first use. Kept apart
     /// from the rest so that old signatures can be discarded.
     pub witnesses: Vec<Witness>,
@@ -102,22 +102,13 @@ pub enum SignError {
 impl Transaction {
     /// An unsigned payment.
     pub fn payment(inputs: Vec<OutPoint>, outputs: Vec<TxOutput>) -> Self {
-        Self { version: TX_VERSION, inputs, outputs, payload: Vec::new(), witnesses: Vec::new() }
-    }
-
-    pub fn coinbase(outputs: Vec<TxOutput>, payload: Vec<u8>) -> Self {
-        Self { version: TX_VERSION, inputs: Vec::new(), outputs, payload, witnesses: Vec::new() }
-    }
-
-    pub fn is_coinbase(&self) -> bool {
-        self.inputs.is_empty()
+        Self { version: TX_VERSION, inputs, outputs, witnesses: Vec::new() }
     }
 
     fn encode_body(&self, out: &mut Vec<u8>) {
         self.version.encode(out);
         encode_list(&self.inputs, out);
         encode_list(&self.outputs, out);
-        encode_byte_list(&self.payload, out);
     }
 
     fn body(&self) -> Vec<u8> {
@@ -193,14 +184,14 @@ pub fn distinct_addresses(spent: &[TxOutput]) -> Vec<Address> {
 
 impl Encode for OutPoint {
     fn encode(&self, out: &mut Vec<u8>) {
-        self.txid.encode(out);
+        self.source.encode(out);
         self.index.encode(out);
     }
 }
 
 impl Decode for OutPoint {
     fn decode(input: &mut Reader<'_>) -> Result<Self, DecodeError> {
-        Ok(Self { txid: Hash256::decode(input)?, index: u32::decode(input)? })
+        Ok(Self { source: Hash256::decode(input)?, index: u32::decode(input)? })
     }
 }
 
@@ -272,7 +263,6 @@ impl Decode for Transaction {
             version: u16::decode(input)?,
             inputs: input.list(MAX_INPUTS)?,
             outputs: input.list(MAX_OUTPUTS)?,
-            payload: input.byte_list(MAX_PAYLOAD_BYTES)?,
             witnesses: input.list(MAX_WITNESSES)?,
         })
     }
