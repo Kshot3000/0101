@@ -4,6 +4,9 @@
 //! who owns what afterwards, and how to undo it. After a crash or a power
 //! failure, the file is as it was after some earlier block, never in between.
 //!
+//! Signatures take up most of the space, but nobody needs them once a block is
+//! old. They are stored apart from the rest, so that a node can discard them.
+//!
 //! Only recent headers are also kept in memory, because the block order is
 //! worked out from them. They are read again when a node starts.
 
@@ -23,7 +26,7 @@ use redb::{
 };
 use thiserror::Error;
 use zero1_consensus::{
-    dag::OldBlock,
+    dag::{BlockDag, OldBlock},
     genesis::Genesis,
     headers::{HeaderDag, HeaderError, HeaderRecord, KeyedPow},
     state::{ChainState, Change, StateError},
@@ -42,10 +45,14 @@ use zero1_core::{
 use crate::{
     state::{DiskBlocks, DiskState, Failure},
     tables::{
-        BLOCKS, CHAIN, FORMAT, HEADERS, HISTORY, META, OWNERS, POSITIONS, ROOTS, UTXOS,
-        decode_utxo, get_meta, owner, set_meta,
+        BLOCKS, CHAIN, FORMAT, HEADERS, HISTORY, META, OWNERS, POSITIONS, ROOTS, SIGNATURES,
+        SIGNED, UTXOS, decode_utxo, get_block, get_meta, owner, put_block, set_meta,
     },
 };
+
+/// How many blocks can lose their signatures at a time. When a node
+/// starts to discard them, it may have a lot to catch up on.
+const DISCARD_AT_ONCE: u64 = 100;
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -99,6 +106,8 @@ pub struct Chain {
     db: Database,
     genesis: Genesis,
     headers: HeaderDag,
+    /// How many of the newest positions keep their signatures, if not all.
+    kept_signatures: Option<u64>,
     /// Set while memory may be ahead of the disk.
     stopped: bool,
 }
@@ -152,9 +161,10 @@ impl Chain {
         }
         // Creates the other tables, so that they can be read from now on.
         DiskBlocks::open(&transaction, &Failure::default())?;
+        transaction.open_table(SIGNED)?;
         DiskState::open(&transaction, &Failure::default())?;
         transaction.commit()?;
-        Ok(Self { db, genesis, headers, stopped: false })
+        Ok(Self { db, genesis, headers, kept_signatures: None, stopped: false })
     }
 
     pub fn genesis(&self) -> &Genesis {
@@ -163,6 +173,16 @@ impl Chain {
 
     pub fn headers(&self) -> &HeaderDag {
         &self.headers
+    }
+
+    /// From now on, [`Chain::finalize`] discards signatures that are more than
+    /// `positions` behind the tip. With `None`, it keeps all that are left.
+    ///
+    /// Blocks that are still in memory always keep theirs, because they may
+    /// still be undone. Without its signatures, a block can no longer be passed
+    /// on to others.
+    pub fn keep_signatures(&mut self, positions: Option<u64>) {
+        self.kept_signatures = positions;
     }
 
     /// Checks a block, stores it and moves to the new tip, if there is one. Once
@@ -182,11 +202,8 @@ impl Chain {
         self.headers.insert_checked(&block.header)?;
         let transaction = begin(&self.db)?;
         let id = block.header.id();
-        transaction
-            .open_table(BLOCKS)
-            .map_err(StorageError::from)?
-            .insert(id.0, block.to_bytes().as_slice())
-            .map_err(StorageError::from)?;
+        let position = self.headers.dag().position(&id).expect("it was just added");
+        put_contents(&transaction, &id, position, block)?;
         put_header(&transaction, &self.headers, &id)?;
         let tip = self.headers.dag().selected_tip();
         let change = self.with_state(&transaction, |state, blocks| {
@@ -221,6 +238,9 @@ impl Chain {
                     table.remove(id.0)?;
                 }
                 extend_history(&transaction, &pruned.chain)?;
+            }
+            if let Some(kept) = self.kept_signatures {
+                discard_signatures(&transaction, self.headers.dag(), kept)?;
             }
             transaction.commit()?;
         }
@@ -280,11 +300,20 @@ impl Chain {
         list.collect::<Result<_, StorageError>>().map(Some)
     }
 
-    /// A block that was added before. `None` for genesis, which is not stored.
+    /// A block that was added before. `None` for genesis, which is not stored,
+    /// and if the signatures were discarded.
     pub fn block(&self, id: &Hash256) -> Result<Option<Arc<Block>>, StorageError> {
+        let read = self.db.begin_read()?;
+        let (blocks, signatures) = (read.open_table(BLOCKS)?, read.open_table(SIGNATURES)?);
+        Ok(get_block(&blocks, &signatures, &id.0)?.map(Arc::new))
+    }
+
+    /// Like [`Chain::block`], but always without signatures, so that it is there
+    /// even if they were discarded.
+    pub fn block_without_signatures(&self, id: &Hash256) -> Result<Option<Block>, StorageError> {
         let table = self.db.begin_read()?.open_table(BLOCKS)?;
         let Some(bytes) = table.get(id.0)? else { return Ok(None) };
-        Ok(Some(Arc::new(Block::from_bytes(bytes.value())?)))
+        Ok(Some(Block::from_bytes(bytes.value())?))
     }
 
     /// An unspent output, as seen from the tip.
@@ -397,6 +426,45 @@ fn begin(db: &Database) -> Result<WriteTransaction, StorageError> {
     let mut transaction = db.begin_write()?;
     transaction.set_quick_repair(true);
     Ok(transaction)
+}
+
+fn put_contents(
+    transaction: &WriteTransaction,
+    id: &Hash256,
+    position: u64,
+    block: &Block,
+) -> Result<(), StorageError> {
+    let mut blocks = transaction.open_table(BLOCKS)?;
+    if put_block(&mut blocks, &mut transaction.open_table(SIGNATURES)?, &id.0, block)? {
+        let mut signed = transaction.open_table(SIGNED)?;
+        let next = signed.last()?.map_or(0, |(number, _)| number.value() + 1);
+        signed.insert(next, (id.0, position))?;
+    }
+    Ok(())
+}
+
+/// Discards the signatures of blocks more than `kept` positions behind the tip,
+/// unless they are still in memory. If there are many, some are left for later.
+fn discard_signatures(
+    transaction: &WriteTransaction,
+    dag: &BlockDag,
+    kept: u64,
+) -> Result<(), StorageError> {
+    let tip = dag.position(&dag.selected_tip()).unwrap_or(0);
+    let mut signed = transaction.open_table(SIGNED)?;
+    let mut signatures = transaction.open_table(SIGNATURES)?;
+    for _ in 0..DISCARD_AT_ONCE {
+        let Some((number, id)) = signed.first()?.and_then(|(number, block)| {
+            let (id, position) = block.value();
+            let is_old = position < tip.saturating_sub(kept) && !dag.contains(&Hash256(id));
+            is_old.then(|| (number.value(), id))
+        }) else {
+            break;
+        };
+        signatures.remove(id)?;
+        signed.remove(number)?;
+    }
+    Ok(())
 }
 
 fn put_header(

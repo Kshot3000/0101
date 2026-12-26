@@ -48,8 +48,14 @@ fn hub() -> Hub<FreePow> {
 }
 
 fn hub_with(depths: Depths) -> Hub<FreePow> {
+    hub_that_keeps(None, depths)
+}
+
+/// Signatures more than `kept` positions behind the tip are discarded.
+fn hub_that_keeps(kept: Option<u64>, depths: Depths) -> Hub<FreePow> {
     let genesis = Genesis::new(Network::Local, START, "").unwrap().with_depths(depths);
-    let chain = Chain::open_on(InMemoryBackend::new(), genesis).unwrap();
+    let mut chain = Chain::open_on(InMemoryBackend::new(), genesis).unwrap();
+    chain.keep_signatures(kept);
     Hub::new(chain, Pool::new(Limits::default()), FreePow)
 }
 
@@ -101,6 +107,8 @@ struct Net {
     sent: u64,
     next_link: PeerId,
     mined: u64,
+    /// Who gave up whom for not having old blocks any more.
+    useless: Vec<(usize, usize)>,
     /// How many messages of each kind arrived.
     counts: BTreeMap<String, usize>,
 }
@@ -151,6 +159,14 @@ impl Net {
                 }
                 // Only attackers have such names.
                 Action::Disconnect(1_000_000.., _) => {}
+                // This one is no fault, but the connection is of no use.
+                Action::Disconnect(name, Reason::NoHistory) => {
+                    let (other, its_name) = self.links.remove(&(node, name)).unwrap();
+                    self.links.remove(&(other, its_name));
+                    self.nodes[other].disconnect(its_name, self.now).unwrap();
+                    self.collect(other);
+                    self.useless.push((node, other));
+                }
                 Action::Disconnect(_, reason) => panic!("honest nodes stay connected: {reason:?}"),
             }
         }
@@ -187,9 +203,13 @@ impl Net {
     }
 
     fn assert_agreement(&self) {
-        for node in &self.nodes {
-            assert_eq!(tip(node), tip(&self.nodes[0]));
-            assert_eq!(len(node), len(&self.nodes[0]));
+        self.assert_agreement_of(&(0..self.nodes.len()).collect::<Vec<_>>());
+    }
+
+    fn assert_agreement_of(&self, nodes: &[usize]) {
+        for node in nodes {
+            assert_eq!(tip(&self.nodes[*node]), tip(&self.nodes[nodes[0]]));
+            assert_eq!(len(&self.nodes[*node]), len(&self.nodes[nodes[0]]));
         }
     }
 }
@@ -364,6 +384,64 @@ fn nodes_help_others_with_old_history() {
     block.header.nonce += 1;
     node.receive(1_000, &announcement(&block).to_bytes(), now).unwrap();
     assert_eq!(node.take_actions(), []);
+}
+
+/// Nodes without old signatures work like any others, except that a new node has
+/// to find one that still has them.
+#[test]
+fn a_new_node_needs_someone_with_old_signatures() {
+    let depths = Depths { merge: 60, finality: 100, history: 300 };
+    let mut net = Net::new(0);
+    net.nodes.extend([Some(600), None, Some(600)].map(|kept| hub_that_keeps(kept, depths)));
+    let mut rewards = Vec::new();
+    for _ in 0..COINBASE_MATURITY + 20 {
+        net.now += 1_000;
+        rewards.push(net.mine(0));
+    }
+    net.link(0, 1);
+    net.link(0, 2);
+    net.run(20_000);
+    let mut paid = Vec::new();
+    for reward in &rewards[..5] {
+        net.nodes[0].submit_payment(pay(*reward)).unwrap().unwrap();
+        paid.push(net.mine(0));
+        net.run(1_000);
+    }
+    let mine = |net: &mut Net, blocks| {
+        for _ in 0..blocks {
+            net.mine(0);
+            net.run(1_000);
+        }
+    };
+    mine(&mut net, 100);
+    net.unlink(0, 2);
+    let early = tip(&net.nodes[2]);
+    mine(&mut net, 590);
+    net.assert_agreement_of(&[0, 1]);
+    let has = |net: &Net, node: usize, id| net.nodes[node].chain().block(id).unwrap().is_some();
+    assert!(paid.iter().all(|id| has(&net, 1, id) && !has(&net, 0, id)));
+
+    // One that was away for a while needs nothing that is gone.
+    net.link(2, 0);
+    net.run(10_000);
+    net.assert_agreement_of(&[0, 1, 2]);
+    assert_ne!(tip(&net.nodes[2]), early);
+    assert_eq!(net.useless, []);
+
+    // A new one does, and must not take what it got for everything.
+    net.nodes.push(hub_with(depths));
+    net.link(3, 0);
+    net.run(10_000);
+    assert_eq!(net.useless, [(3, 0)]);
+    assert!(!net.nodes[3].is_caught_up());
+    assert!(!net.nodes[3].chain().contains(&paid[0]).unwrap());
+    net.link(3, 0);
+    net.link(3, 1);
+    net.run(20_000);
+    assert_eq!(net.useless, [(3, 0); 2]);
+    assert!(net.nodes[3].is_caught_up());
+    net.assert_agreement();
+    assert!(paid.iter().all(|id| has(&net, 3, id)));
 }
 
 /// Payments reach miners at the other end, and blocks do not repeat them.
@@ -700,6 +778,12 @@ fn whoever_does_not_deliver_is_replaced() {
     assert!(lab.said().contains(&(2, Ok(Message::GetBlocks(vec![id])))));
     lab.tell(2, Message::Block(Arc::new(block)));
     assert_eq!(tip(&lab.hub), id);
+
+    // Whoever does not have a block is given up at once, but only for one that it
+    // was asked for.
+    lab.said();
+    lab.tell(2, Message::NoBlock(Hash256([7; 32])));
+    assert_eq!(lab.said(), []);
 
     // The same with a payment.
     let payment = pay(rewards[1].header.id());

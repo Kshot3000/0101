@@ -267,6 +267,7 @@ static STORY: LazyLock<Story> = LazyLock::new(|| {
 struct Contents {
     tip: Hash256,
     blocks: u64,
+    signatures: BTreeSet<[u8; 32]>,
     utxos: BTreeMap<OutPoint, String>,
     root: Hash256,
 }
@@ -284,8 +285,16 @@ fn contents(chain: &Chain) -> Contents {
     // Always checked here, because nothing else would notice a mistake in it.
     let owners = read.open_table(OWNERS).unwrap();
     assert!(owners.iter().unwrap().map(|entry| entry.unwrap().0.value()).eq(owned));
+    let signatures = read.open_table(SIGNATURES).unwrap();
+    let signatures: BTreeSet<_> =
+        signatures.iter().unwrap().map(|entry| entry.unwrap().0.value()).collect();
+    let signed = read.open_table(SIGNED).unwrap();
+    let signed: Vec<_> = signed.iter().unwrap().map(|entry| entry.unwrap().1.value().0).collect();
+    assert_eq!(signed.len(), signatures.len());
+    assert_eq!(BTreeSet::from_iter(signed), signatures);
     let meta = read.open_table(META).unwrap();
     Contents {
+        signatures,
         tip: get_meta(&meta, "tip").unwrap(),
         root: get_meta(&meta, "root").unwrap(),
         blocks: read.open_table(BLOCKS).unwrap().iter().unwrap().count() as u64,
@@ -702,4 +711,90 @@ fn old_history_stays_on_disk() {
     assert_eq!(chain.history_after(merged, 10).unwrap(), None);
     assert!(!chain.contains(&Hash256([9; 32])).unwrap());
     assert_eq!(chain.headers().dag().key_block(&tip, 1_000), Some(genesis().id()));
+}
+
+/// Signatures go once they are old, wherever the block is in the order, and
+/// everything else stays.
+#[test]
+fn old_signatures_are_discarded() {
+    let id = |block: &Block| block.header.id();
+    let run = |kept: Option<u64>| {
+        let disk = Disk::from_bytes(STORY.disk.clone(), None);
+        let mut chain = open(&disk).unwrap();
+        chain.keep_signatures(kept);
+        for block in &STORY.blocks {
+            add(&mut chain, block).unwrap();
+        }
+        let positions: Vec<_> =
+            STORY.blocks.iter().map(|b| chain.headers().dag().position(&id(b)).unwrap()).collect();
+        for n in 0..260 {
+            let tip = chain.headers().dag().selected_tip();
+            let block = mine(chain.headers(), vec![tip], vec![]);
+            add(&mut chain, &block).unwrap();
+            chain.finalize().unwrap();
+            if n == 130 {
+                drop(chain);
+                chain = open(&disk).unwrap();
+                chain.keep_signatures(kept);
+            }
+
+            let dag = chain.headers().dag();
+            let tip = dag.position(&dag.selected_tip()).unwrap();
+            for (block, position) in STORY.blocks.iter().zip(&positions) {
+                let may_go = kept.is_some_and(|kept| position + kept < tip)
+                    && !dag.contains(&id(block))
+                    && !block.payments.is_empty();
+                match chain.block(&id(block)).unwrap() {
+                    Some(found) => assert!(*found == *block),
+                    None => assert!(may_go),
+                }
+            }
+        }
+        (chain, positions)
+    };
+
+    let everything = contents(&run(None).0);
+    assert_eq!(everything.signatures.len(), 30);
+    let mut left = Vec::new();
+    for kept in [0, 200, 280] {
+        let (chain, positions) = run(Some(kept));
+        let found = contents(&chain);
+        let dag = chain.headers().dag();
+        let tip = dag.position(&dag.selected_tip()).unwrap();
+        let blocks = STORY.blocks.iter().zip(positions);
+        let recent = blocks.filter(|(block, at)| !block.payments.is_empty() && at + kept >= tip);
+        // A few more can be left behind a block that arrived before them.
+        let extra = found.signatures.len().checked_sub(recent.count());
+        assert!(extra.is_some_and(|extra| extra < 3), "{extra:?}");
+        left.push(found.signatures.len());
+        assert!(Contents { signatures: everything.signatures.clone(), ..found } == everything);
+        for block in &STORY.blocks {
+            let mut stripped = block.clone();
+            stripped.payments.iter_mut().for_each(|payment| payment.witnesses.clear());
+            let found = chain.block_without_signatures(&id(block)).unwrap();
+            assert!(found == Some(stripped));
+        }
+    }
+    assert!(left[..2] == [0, 0] && (1..30).contains(&left[2]), "{left:?}");
+}
+
+/// A node that starts to discard signatures does not do all at once.
+#[test]
+fn many_old_signatures_go_little_by_little() {
+    let disk = Disk::from_bytes(STORY.disk.clone(), None);
+    let chain = open(&disk).unwrap();
+    let left = |transaction: &WriteTransaction| {
+        let numbers = transaction.open_table(SIGNED).unwrap().len().unwrap();
+        assert_eq!(numbers, transaction.open_table(SIGNATURES).unwrap().len().unwrap());
+        numbers
+    };
+    let transaction = begin(&chain.db).unwrap();
+    for n in 0..250_u64 {
+        let id = Hash256([n as u8; 32]);
+        put_contents(&transaction, &id, n, &STORY.blocks[0]).unwrap();
+    }
+    for expected in [150, 50, 0, 0] {
+        discard_signatures(&transaction, chain.headers().dag(), 0).unwrap();
+        assert_eq!(left(&transaction), expected);
+    }
 }

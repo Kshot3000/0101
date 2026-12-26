@@ -11,6 +11,8 @@
 //!   with the ids of what comes after the newest that they share. Every node
 //!   does this with each new connection, and when a new block builds on one that
 //!   it does not know. Blocks are then fetched from all that have them.
+//!   A node that has discarded old signatures says so when it is asked for such
+//!   a block. It is of no use then, so the connection ends and others are tried.
 //! - **Payments** are offered by id and fetched from one node, then from another
 //!   if the first does not deliver.
 //!
@@ -84,6 +86,8 @@ pub enum Reason {
     BadBlock,
     BadPayment,
     NoAnswer,
+    /// It cannot help us to catch up. Another node may.
+    NoHistory,
 }
 
 impl Reason {
@@ -93,6 +97,7 @@ impl Reason {
             Self::BadBlock => "it sent a block that breaks the rules",
             Self::BadPayment => "it sent a payment that breaks the rules",
             Self::NoAnswer => "it does not answer",
+            Self::NoHistory => "it no longer has old blocks that are missing here",
         }
     }
 }
@@ -387,15 +392,22 @@ impl<P: KeyedPow> Hub<P> {
                     return Ok(());
                 }
                 for block in ids {
-                    if let Some(block) = self.chain.block(&block)? {
-                        self.send(id, Message::Block(block), now_ms);
-                    }
+                    let found = self.chain.block(&block)?;
+                    let answer = found.map_or(Message::NoBlock(block), Message::Block);
+                    self.send(id, answer, now_ms);
                 }
             }
             Message::Block(block) => {
                 // Anything that was not asked for is ignored.
                 if peer.delivered(&block.header.id(), now_ms) {
                     self.take_block(id, block, now_ms)?;
+                }
+            }
+            // Everything after it would be missing too. If this node stayed, we
+            // would seem to have caught up with it.
+            Message::NoBlock(block) => {
+                if peer.owes.contains(&block) {
+                    self.expel(id, Reason::NoHistory);
                 }
             }
             Message::NewBlock { header, coinbase, payments } => {

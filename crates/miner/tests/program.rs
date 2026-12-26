@@ -31,6 +31,7 @@ impl Running {
             listen: Some(([127, 0, 0, 1], 0).into()),
             control_port: 0,
             connect: connect.to_vec(),
+            keep_signatures: None,
             verbose: false,
         };
         let node = Node::start(config, MiningKeys::default()).unwrap();

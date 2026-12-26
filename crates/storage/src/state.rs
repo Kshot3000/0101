@@ -16,8 +16,8 @@ use zero1_core::{
 use crate::{
     StorageError,
     tables::{
-        APPLIED, BLOCKS, META, OWNERS, Owner, ROOTS, TREE, UTXOS, decode_utxo, get_meta, owner,
-        set_meta,
+        APPLIED, BLOCKS, META, OWNERS, Owner, ROOTS, SIGNATURES, TREE, UTXOS, decode_utxo,
+        get_block, get_meta, owner, set_meta,
     },
     tree::{TreeTable, update_tree},
 };
@@ -48,6 +48,7 @@ impl Failure {
 
 pub struct DiskBlocks<'t> {
     blocks: Bytes<'t>,
+    signatures: Bytes<'t>,
     failure: &'t Failure,
 }
 
@@ -56,17 +57,14 @@ impl<'t> DiskBlocks<'t> {
         transaction: &'t WriteTransaction,
         failure: &'t Failure,
     ) -> Result<Self, StorageError> {
-        Ok(Self { blocks: transaction.open_table(BLOCKS)?, failure })
+        let blocks = transaction.open_table(BLOCKS)?;
+        Ok(Self { blocks, signatures: transaction.open_table(SIGNATURES)?, failure })
     }
 }
 
 impl BlockSource for DiskBlocks<'_> {
     fn block(&self, id: &Hash256) -> Option<Arc<Block>> {
-        let read = || match self.blocks.get(id.0)? {
-            Some(bytes) => Ok(Some(Arc::new(Block::from_bytes(bytes.value())?))),
-            None => Ok(None),
-        };
-        self.failure.catch(read())?
+        self.failure.catch(get_block(&self.blocks, &self.signatures, &id.0))?.map(Arc::new)
     }
 }
 

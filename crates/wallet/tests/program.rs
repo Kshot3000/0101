@@ -105,6 +105,7 @@ fn people_can_pay_each_other() {
         listen: None,
         control_port: 0,
         connect: vec![],
+        keep_signatures: None,
         verbose: false,
     };
     let node = Node::start(config, FreePow).unwrap();
