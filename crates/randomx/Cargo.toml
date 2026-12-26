@@ -20,6 +20,9 @@ undocumented_unsafe_blocks = "deny"
 thiserror = "2.0.24"
 zero1-core = { version = "0.1.0", path = "../core" }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2.180"
+
 [build-dependencies]
 cmake = "0.1.58"
 

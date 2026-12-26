@@ -38,11 +38,12 @@ Chains that advertise thousands of payments per second generally rely on data-ce
 
 0101 should use RandomX, the algorithm that secures Monero. It runs random programs that exercise most of a CPU, so a specialized chip has to become something close to a CPU itself.
 
-- **What a miner needs.** Any modern 64-bit computer with about 2.1 GB of free memory. In a test on a 4-core cloud server, version 2 managed about 1,800 hashes per second.
+- **What a miner needs.** Any modern 64-bit computer with about 2.1 GB of free memory. In a test on a 4-core cloud server, the miner managed about 2,100 hashes per second. With less memory free, it falls back to a mode that needs 0.3 GB but is more than ten times slower.
 - **Checking is cheap.** The same server verified one version 2 proof in 23 milliseconds on one core, using 256 MB. At one block per second, that is about 2% of a core.
 - **Junk is rejected before that.** Each block states its RandomX result, and an ordinary hash over it must meet the difficulty target. That first check takes about a microsecond, so an attacker cannot keep nodes busy with free junk.
 - **Why version 2.** It does about 1.3 to 1.7 times more work per unit of energy on recent AMD chips, by [its authors’ tests](https://github.com/tevador/RandomX). It is newer, and as of October 2026 it was [on Monero’s test network but not its main one](https://cryptoticker.io/en/monero-fcmp-stressnet-fork-october-2026/).
 - **Own settings.** RandomX’s authors recommend this so that rented Monero hashrate cannot be pointed at a new coin unmodified.
+- **Made for a computer in use.** The miner gives way to all other programs. When the mining key changes, about every three days, it prepares the new one minutes ahead if there is memory for both, so that blocks keep coming.
 - **Frequent rewards.** One block per second means about 86,400 rewards a day. If 10,000 equal miners took part, each would find about nine blocks a day without joining a pool.
 
 **“Forever” needs upkeep.** Bitmain announced a RandomX machine, the Antminer X9, at 1 MH/s and 2,472 watts. That is about 405 hashes per joule, against about 260 for an efficient laptop-class Ryzen chip, so its edge was only about 1.6 times. [It was reportedly discontinued before shipping](https://oneminers.com/blogs/news/whatever-happened-to-the-antminer-x9-bitmain-monero-miner). No algorithm can promise permanent resistance, so 0101 should plan a review of the mining settings every two years.

@@ -1,0 +1,26 @@
+[package]
+name = "zero1-miner"
+description = "Mines 0101 coins with the processor of an ordinary computer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+getrandom = "0.4.4"
+sysinfo = { version = "0.38.4", default-features = false, features = ["system"] }
+thiserror = "2.0.24"
+thread-priority = "3.1.1"
+zero1-core = { version = "0.1.0", path = "../core" }
+zero1-node = { version = "0.1.0", path = "../node" }
+zero1-randomx = { version = "0.1.0", path = "../randomx" }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+zero1-consensus = { version = "0.1.0", path = "../consensus" }
+zero1-storage = { version = "0.1.0", path = "../storage" }

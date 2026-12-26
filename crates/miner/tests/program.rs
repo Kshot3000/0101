@@ -1,0 +1,173 @@
+//! Runs the miner program with real nodes and the real mining hash.
+
+use std::{
+    io::{BufRead, BufReader},
+    net::SocketAddr,
+    path::Path,
+    process::{Child, Command, Stdio},
+    sync::mpsc::{self, Receiver},
+    thread::{self, JoinHandle},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use tempfile::TempDir;
+use zero1_consensus::genesis::Genesis;
+use zero1_core::{keys::Seed, network::Network};
+use zero1_node::{Config, MiningKeys, Node, control::Client};
+use zero1_storage::StorageError;
+
+struct Running {
+    thread: JoinHandle<Result<(), StorageError>>,
+    listen: SocketAddr,
+    client: Client,
+}
+
+impl Running {
+    fn start(folder: &Path, start_ms: u64, connect: &[SocketAddr]) -> Self {
+        let config = Config {
+            folder: folder.to_owned(),
+            genesis: Genesis::new(Network::Local, start_ms, "").unwrap(),
+            listen: Some(([127, 0, 0, 1], 0).into()),
+            control_port: 0,
+            connect: connect.to_vec(),
+            verbose: false,
+        };
+        let node = Node::start(config, MiningKeys::default()).unwrap();
+        let listen = node.listen().unwrap();
+        let thread = thread::spawn(move || node.run());
+        Self { thread, listen, client: Client::open(folder).unwrap() }
+    }
+
+    fn blocks(&mut self) -> u64 {
+        self.client.status().unwrap().blocks
+    }
+
+    fn stop(mut self) {
+        self.client.stop().unwrap();
+        self.thread.join().unwrap().unwrap();
+    }
+}
+
+struct Program {
+    child: Child,
+    lines: Receiver<String>,
+}
+
+impl Program {
+    fn start(node: &Path, address: &str, options: &[&str]) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_zero1-miner"))
+            .args(["--light", "--threads", "2", "--address", address, "--node"])
+            .arg(node)
+            .args(options)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let output = BufReader::new(child.stdout.take().unwrap());
+        let (sender, lines) = mpsc::channel();
+        thread::spawn(move || {
+            output.lines().map_while(Result::ok).try_for_each(|line| sender.send(line))
+        });
+        Self { child, lines }
+    }
+
+    /// Waits until it says this, and returns the rest of the line.
+    fn wait_for(&self, words: &str) -> String {
+        loop {
+            let line = self.lines.recv_timeout(Duration::from_secs(120)).unwrap();
+            if let Some(rest) = line.strip_prefix(words) {
+                return rest.trim().to_owned();
+            }
+        }
+    }
+}
+
+impl Drop for Program {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn the_program_mines_for_a_node() {
+    let folders: Vec<_> = (0..2).map(|_| TempDir::new().unwrap()).collect();
+    // Long enough ago that mining is as easy as it gets.
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis();
+    let start_ms = now as u64 - 6 * 60 * 60 * 1_000;
+    let keys = Seed::from_bytes([1; 32]).derive(0);
+    let address = keys.address().to_text(Network::Local);
+
+    // It can be started before the node.
+    let miner = Program::start(folders[0].path(), &address, &[]);
+    miner.wait_for("Waiting for the node. ");
+    let mut a = Running::start(folders[0].path(), start_ms, &[]);
+    // A node on its own cannot know whether it has missed something.
+    miner.wait_for("Waiting, because the node has no connections");
+    thread::sleep(Duration::from_secs(1));
+    assert_eq!(a.blocks(), 0);
+
+    let mut b = Running::start(folders[1].path(), start_ms, &[a.listen]);
+    miner.wait_for("Mining.");
+    let first = miner.wait_for("Found block");
+    let second = miner.wait_for("Found block");
+    assert_ne!(first, second);
+    while b.blocks() < 2 {
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    // It goes on by itself when the node comes back.
+    a.stop();
+    miner.wait_for("Waiting for the node. ");
+    let mut a = Running::start(folders[0].path(), start_ms, &[b.listen]);
+    miner.wait_for("Mining.");
+    miner.wait_for("Found block");
+    drop(miner);
+
+    // The coins go where they should.
+    let position = a.client.coins(Network::Local, &[]).unwrap().position;
+    let coins = a.client.coins(Network::Local, &[keys.address()]).unwrap().coins;
+    assert!(!coins.is_empty() && coins.len() as u64 <= position);
+
+    // Two miners with the same address do not find the same blocks.
+    let before = a.blocks();
+    let miners = [0, 1].map(|_| Program::start(folders[0].path(), &address, &["--alone"]));
+    let found: Vec<_> = miners
+        .iter()
+        .flat_map(|miner| [miner.wait_for("Found block"), miner.wait_for("Found block")])
+        .collect();
+    assert_eq!(found.iter().collect::<std::collections::HashSet<_>>().len(), 4);
+    assert!(a.blocks() >= before + 4);
+    drop(miners);
+    a.stop();
+    b.stop();
+}
+
+#[test]
+fn mistakes_are_explained() {
+    let run = |arguments: &[&str]| {
+        let program = env!("CARGO_BIN_EXE_zero1-miner");
+        let output = Command::new(program).args(arguments).output().unwrap();
+        let said = [output.stdout, output.stderr].map(|bytes| String::from_utf8(bytes).unwrap());
+        (output.status.success(), said.concat())
+    };
+    assert!(run(&["--help"]).0);
+    for (arguments, expected) in [
+        (&["--light"][..], "--address"),
+        (&["--threads", "0"], "0 is not a number"),
+        (&["--threads"], "needs a value"),
+        (&["--nonsense"], "--nonsense is not known"),
+    ] {
+        let (is_good, said) = run(arguments);
+        assert!(!is_good && said.contains("Error: ") && said.contains(expected), "{said}");
+    }
+
+    let folder = TempDir::new().unwrap();
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis();
+    let node = Running::start(folder.path(), now as u64, &[]);
+    let path = folder.path().to_str().unwrap();
+    let (is_good, said) = run(&["--light", "--alone", "--node", path, "--address", "somewhere"]);
+    assert!(!is_good && said.contains("Error: "), "{said}");
+    // The mistake shows before the slow part.
+    assert!(!said.contains("Preparing"), "{said}");
+    node.stop();
+}

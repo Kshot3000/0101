@@ -132,6 +132,8 @@ pub struct Template {
     pub block: Block,
     /// The key for the mining hash.
     pub key: Hash256,
+    /// The key in ten minutes. Miners need time to prepare for a new one.
+    pub next_key: Hash256,
     /// If this is false, the block probably comes too late to earn anything.
     pub caught_up: bool,
 }
@@ -140,6 +142,7 @@ pub struct Template {
 struct TemplateText {
     block: String,
     key: String,
+    next_key: String,
     caught_up: bool,
 }
 
@@ -180,13 +183,20 @@ struct CoinsText {
     more: bool,
 }
 
+/// The error for every request that comes while the node stops.
+pub(crate) const STOPPING: &str = "the node is stopping";
+
 /// The answer to a request, or what went wrong.
 pub type Reply = Result<Value, String>;
 
 impl Template {
     pub(crate) fn to_reply(&self) -> Reply {
-        let (block, key) = (to_text(&self.block), self.key.to_string());
-        to_reply(&TemplateText { block, key, caught_up: self.caught_up })
+        to_reply(&TemplateText {
+            block: to_text(&self.block),
+            key: self.key.to_string(),
+            next_key: self.next_key.to_string(),
+            caught_up: self.caught_up,
+        })
     }
 }
 
@@ -380,9 +390,15 @@ impl Client {
     pub fn template(&mut self, address: &str, extra: &[u8]) -> Result<Template, ClientError> {
         let (address, extra) = (address.to_owned(), hex::encode(extra));
         let text: TemplateText = self.ask(Request::Template { address, extra })?;
-        let read = || Some((from_text(&text.block, "").ok()?, from_text(&text.key, "").ok()?));
-        let (block, key) = read().ok_or(ClientError::Unreadable)?;
-        Ok(Template { block, key, caught_up: text.caught_up })
+        let read = || {
+            Ok::<_, String>(Template {
+                block: from_text(&text.block, "")?,
+                key: from_text(&text.key, "")?,
+                next_key: from_text(&text.next_key, "")?,
+                caught_up: text.caught_up,
+            })
+        };
+        read().map_err(|_| ClientError::Unreadable)
     }
 
     /// Hands in a mined block and returns its id.
@@ -463,6 +479,7 @@ impl Client {
             .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
         match serde_json::from_str(&line).map_err(|_| ClientError::Unreadable)? {
             Answer::Ok(value) => serde_json::from_value(value).map_err(|_| ClientError::Unreadable),
+            Answer::Error(error) if error == STOPPING => Err(ClientError::NotRunning),
             Answer::Error(error) => Err(ClientError::Refused(error)),
         }
     }

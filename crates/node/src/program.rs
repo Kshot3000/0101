@@ -207,7 +207,7 @@ impl<P: Pow> Node<P> {
             let (sender, reply) = mpsc::channel();
             // Both fail only if the node has stopped.
             let _ = ask.send(Event::Control(request, sender));
-            reply.recv().unwrap_or_else(|_| Err("the node is stopping".into()))
+            reply.recv().unwrap_or_else(|_| Err(control::STOPPING.into()))
         };
         control::serve(control, &config.folder, shared.stopped.clone(), ask)
             .map_err(NodeError::Control)?;
@@ -500,12 +500,16 @@ impl<P: Pow> Node<P> {
 
     /// Gets the next mining key ready before the first block needs it.
     fn prepare_key(&self) {
-        let dag = self.hub.chain().headers().dag();
-        let tip = dag.selected_tip();
-        let position = dag.position(&tip).unwrap_or(0) + KEY_LEAD;
-        if let Some(key) = dag.key_block(&tip, position) {
+        if let Some(key) = self.next_key() {
             self.pow.clone().prepare(key);
         }
+    }
+
+    /// The mining key in [`KEY_LEAD`] blocks.
+    fn next_key(&self) -> Option<Hash256> {
+        let dag = self.hub.chain().headers().dag();
+        let tip = dag.selected_tip();
+        dag.key_block(&tip, dag.position(&tip)? + KEY_LEAD)
     }
 
     // Control.
@@ -520,7 +524,8 @@ impl<P: Pow> Node<P> {
                     let headers = self.hub.chain().headers();
                     let required = headers.requirements(&block.header.parents);
                     let key = required.expect("these parents were just chosen").pow_key;
-                    Template { block, key, caught_up: self.hub.is_caught_up() }.to_reply()
+                    let next_key = self.next_key().unwrap_or(key);
+                    Template { block, key, next_key, caught_up: self.hub.is_caught_up() }.to_reply()
                 }
                 Err(error) => Err(error),
             },

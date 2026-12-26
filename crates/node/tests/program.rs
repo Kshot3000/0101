@@ -104,6 +104,8 @@ fn keys() -> KeySet {
 
 fn mine(client: &mut Client, address: &str, number: u64, pow: &impl KeyedPow) -> Block {
     let template = client.template(address, &number.to_bytes()).unwrap();
+    // It takes days until the key changes for the first time.
+    assert_eq!(template.next_key, template.key);
     let mut block = template.block;
     loop {
         block.header.mining_hash = pow.pow_hash(&template.key, &block.header.mining_input());
