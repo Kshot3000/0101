@@ -77,7 +77,9 @@ mod tests {
         assert_eq!(LIST.lines().count(), 2_048);
         assert!(LIST.lines().is_sorted());
         let hash = "2f5eed53a4727b4bf8880d8f3f199efc90e58503646d9ff8eff3a2ed3b24dbda";
-        assert_eq!(hex::encode(Sha256::digest(LIST)), hash);
+        // Git may give the file other line endings on Windows.
+        let list: String = LIST.lines().map(|word| format!("{word}\n")).collect();
+        assert_eq!(hex::encode(Sha256::digest(list)), hash);
     }
 
     /// From <https://github.com/trezor/python-mnemonic/blob/master/vectors.json>.
