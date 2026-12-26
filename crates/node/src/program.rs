@@ -38,7 +38,7 @@ use crate::{
         self, Coin, Coins, MAX_ADDRESSES, MAX_COINS, PeerStatus, Reply, Request, Status, Template,
         coins_reply, from_text, to_reply,
     },
-    hub::{Action, Hub, PeerId},
+    hub::{Action, Hub, PeerId, Reason},
     keys::Pow,
     message::Message,
     peer::{Connection, Flow, Greeting, MAX_NODES, greet, lock},
@@ -438,6 +438,11 @@ impl<P: Pow> Node<P> {
                     }
                 }
                 Action::Disconnect(id, reason) => {
+                    if reason == Reason::NoHistory
+                        && let Some(peer) = self.peers.get(&id)
+                    {
+                        lock(&self.shared.book).useless(peer.node, now_ms());
+                    }
                     self.drop_peer(id, reason.as_str());
                 }
             }

@@ -20,6 +20,8 @@ const FIRST_PAUSE_MS: u64 = 5_000;
 const LONGEST_PAUSE_MS: u64 = 60 * 60 * 1_000;
 /// For nodes that the owner asked for.
 const LONGEST_KEPT_PAUSE_MS: u64 = 30_000;
+/// How long to leave alone a node that no longer has the old blocks we need.
+const USELESS_PAUSE_MS: u64 = 10 * 60 * 1_000;
 /// A node that never worked is forgotten after this many failures.
 const MAX_FAILURES: u32 = 5;
 /// One that worked before gets about a day.
@@ -127,6 +129,15 @@ impl Book {
         let limit = if entry.worked { MAX_FAILURES_AFTER_SUCCESS } else { MAX_FAILURES };
         if !entry.kept && entry.failures >= limit {
             self.entries.remove(&node);
+        }
+    }
+
+    /// Notes that a node works but cannot help for now. Without a long pause,
+    /// many of these would always come before nodes that were never tried.
+    pub fn useless(&mut self, node: SocketAddr, now_ms: u64) {
+        if let Some(entry) = self.entries.get_mut(&canonical(node)) {
+            let pause = if entry.kept { LONGEST_KEPT_PAUSE_MS } else { USELESS_PAUSE_MS };
+            entry.next_try_ms = now_ms + pause;
         }
     }
 
@@ -252,6 +263,24 @@ mod tests {
         // The owner's choice always fits.
         book.keep(node("9.9.1.1:2"));
         assert_eq!(choose(&mut book, 0), Some(node("9.9.1.1:2")));
+    }
+
+    #[test]
+    fn nodes_that_cannot_help_make_room_for_others() {
+        let mut book = Book::new(false);
+        let (useless, kept, untested) = (node("1.1.1.1:1"), node("2.2.2.2:2"), node("3.3.3.3:3"));
+        book.suggest(useless);
+        book.keep(kept);
+        book.suggest(untested);
+        for node in [useless, kept] {
+            book.worked(node, 0);
+            book.useless(node, 0);
+        }
+        assert_eq!(choose(&mut book, FIRST_PAUSE_MS), Some(untested));
+        assert_eq!(choose(&mut book, LONGEST_KEPT_PAUSE_MS), Some(kept));
+        book.forget(kept);
+        assert_eq!(choose(&mut book, USELESS_PAUSE_MS - 1), Some(untested));
+        assert_eq!(choose(&mut book, USELESS_PAUSE_MS), Some(useless));
     }
 
     #[test]

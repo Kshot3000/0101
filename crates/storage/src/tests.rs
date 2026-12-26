@@ -797,4 +797,17 @@ fn many_old_signatures_go_little_by_little() {
         discard_signatures(&transaction, chain.headers().dag(), 0).unwrap();
         assert_eq!(left(&transaction), expected);
     }
+
+    // Signatures are read when they are removed. Doing that for many large
+    // blocks would keep a slow disk busy for longer than a block takes.
+    let large = vec![0; DISCARD_BYTES_AT_ONCE / 4];
+    for n in 0..10_u64 {
+        let id = [n as u8; 32];
+        transaction.open_table(SIGNATURES).unwrap().insert(id, large.as_slice()).unwrap();
+        transaction.open_table(SIGNED).unwrap().insert(n, (id, 0)).unwrap();
+    }
+    for expected in [6, 2, 0] {
+        discard_signatures(&transaction, chain.headers().dag(), 0).unwrap();
+        assert_eq!(left(&transaction), expected);
+    }
 }
