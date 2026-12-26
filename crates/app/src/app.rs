@@ -139,6 +139,14 @@ impl App {
                             below \"Your payments\".";
                 self.dialog = message("Sent", text);
             }
+            Event::Unconfirmed => {
+                // Nothing should invite people to pay a second time.
+                self.clear_payment();
+                let text = "The node did not answer, so the payment may still be on its way. \
+                            Do not pay again. The wallet keeps sending it until it arrives, and \
+                            you can follow it below \"Your payments\".";
+                self.dialog = message("Not confirmed yet", text);
+            }
             Event::Phrase(phrase) => self.dialog = Some(Dialog::Phrase(phrase)),
             Event::Locked { then, was_wrong } => {
                 let password = Text::default();

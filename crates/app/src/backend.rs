@@ -5,6 +5,7 @@
 //! [`Command`]s with [`Event`]s.
 
 use std::{
+    cell::Cell,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
@@ -214,6 +215,9 @@ pub enum Event {
         possible: Amount,
     },
     Paid,
+    /// The payment was made, but the node did not confirm it. The wallet sends
+    /// it again by itself.
+    Unconfirmed,
     Phrase(Zeroizing<String>),
     /// Anything else that worked.
     Done,
@@ -429,7 +433,9 @@ fn watch_node(folder: &Path, state: &Shared, stop: &AtomicBool, wake: &Wake) {
 fn mine(settings: Settings, state: &Shared, stop: &AtomicBool, wake: &Wake) -> Result<(), String> {
     let is_light = settings.mode == Mode::Light;
     let mut miner = Miner::new(settings).map_err(|error| error.to_string())?;
-    let (mut last, mut hashes) = (Instant::now(), 0);
+    // When the last measurement began, and the hashes until then. `None` while it
+    // does not mine.
+    let mut measured = None;
     let show = |mining: Mining| {
         let mut state = lock(state);
         // Whoever pressed the button should see that it did something.
@@ -440,16 +446,21 @@ fn mine(settings: Settings, state: &Shared, stop: &AtomicBool, wake: &Wake) -> R
         wake();
     };
     while !stop.load(Ordering::Relaxed) {
-        let mut is_new = false;
+        // Whether it has begun or stopped to mine.
+        let change = Cell::new(None);
+        let pause = |mining| {
+            change.set(Some(false));
+            show(mining);
+        };
         let result = miner.step(&mut |event| match event {
-            MinerEvent::NoNode => show(Mining::Waiting("Waiting for the node")),
-            MinerEvent::Behind { .. } => show(Mining::Waiting("Waiting for the newest blocks")),
+            MinerEvent::NoNode => pause(Mining::Waiting("Waiting for the node")),
+            MinerEvent::Behind { .. } => pause(Mining::Waiting("Waiting for the newest blocks")),
             MinerEvent::NoMemory => {
-                show(Mining::Waiting("Waiting for other programs to free some memory"))
+                pause(Mining::Waiting("Waiting for other programs to free some memory"))
             }
-            MinerEvent::Preparing => show(Mining::Preparing),
+            MinerEvent::Preparing => pause(Mining::Preparing),
             MinerEvent::Mining => {
-                is_new = true;
+                change.set(Some(true));
                 show(Mining::On { speed: None, pace: None, is_light });
             }
             MinerEvent::Found(_) => {
@@ -461,15 +472,18 @@ fn mine(settings: Settings, state: &Shared, stop: &AtomicBool, wake: &Wake) -> R
             MinerEvent::Refused(_) => {}
         });
         result.map_err(|error| error.to_string())?;
-        if is_new {
-            (last, hashes) = (Instant::now(), miner.hashes());
-        } else if last.elapsed() >= MEASURE {
+        if let Some(is_mining) = change.get() {
+            measured = is_mining.then(|| (Instant::now(), miner.hashes()));
+        }
+        if let Some((last, hashes)) = measured
+            && last.elapsed() >= MEASURE
+        {
             let speed = (miner.hashes() - hashes) as f64 / last.elapsed().as_secs_f64();
             if speed > 0.0 {
                 let pace = miner.hashes_per_block().map(|hashes| hashes / speed);
                 show(Mining::On { speed: Some(speed), pace, is_light });
             }
-            (last, hashes) = (Instant::now(), miner.hashes());
+            measured = Some((Instant::now(), miner.hashes()));
         }
     }
     Ok(())
@@ -480,6 +494,7 @@ enum Trouble {
     NeedsPassword,
     WrongPassword,
     ShouldCombine(Amount),
+    Unconfirmed,
     Other(String),
 }
 
@@ -491,6 +506,7 @@ impl From<WalletError> for Trouble {
             WalletError::Plan(PlanError::TooManyCoins { possible }) => {
                 Self::ShouldCombine(possible)
             }
+            WalletError::Unconfirmed(_) => Self::Unconfirmed,
             error => Self::Other(in_plain_words(&error)),
         }
     }
@@ -562,6 +578,14 @@ impl Keeper {
             match Wallet::open(&self.path) {
                 Ok(wallet) => self.wallet = Some(wallet),
                 Err(WalletError::Missing(_)) => return self.show(WalletState::Missing),
+                Err(WalletError::Damaged) => {
+                    return self.show(WalletState::Unusable(format!(
+                        "Its file is damaged, but your 24 words can bring the coins back. Move \
+                         the file {} to another folder. Then choose \"I already have 24 words\" \
+                         here.",
+                        self.path.display()
+                    )));
+                }
                 Err(error) => return self.show(WalletState::Unusable(in_plain_words(&error))),
             }
         }
@@ -639,6 +663,7 @@ impl Keeper {
                 Event::Locked { then: Box::new(command), was_wrong: true }
             }
             Err(Trouble::ShouldCombine(possible)) => Event::ShouldCombine { possible },
+            Err(Trouble::Unconfirmed) => Event::Unconfirmed,
             Err(Trouble::Other(error)) => Event::Failed(error),
         }
     }
@@ -744,7 +769,14 @@ impl Keeper {
         let Some((plan, to, _)) = self.planned.take().filter(is_current) else {
             return Err(Trouble::Other("The wallet has changed. Please check again.".into()));
         };
+        let before = wallet.address()?;
         wallet.pay(&mut Client::open(&self.node)?, plan, to)?;
+        // The newest address now has the change. Whoever gets it to pay there
+        // could find this payment, so the window shows another one. It does no
+        // harm if that fails.
+        if wallet.address().is_ok_and(|address| address != before) {
+            let _ = wallet.new_address();
+        }
         Ok(Event::Paid)
     }
 }

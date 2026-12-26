@@ -19,7 +19,9 @@ use zero1_app::{
     look,
 };
 use zero1_consensus::{genesis::Genesis, headers::KeyedPow};
-use zero1_core::{hash::Hash256, keys::Seed, network::Network, validation::COINBASE_MATURITY};
+use zero1_core::{
+    address::Address, hash::Hash256, keys::Seed, network::Network, validation::COINBASE_MATURITY,
+};
 use zero1_miner::Mode;
 use zero1_node::{Config, Node, Pow, control::Client, start_time};
 
@@ -241,8 +243,12 @@ fn people_can_do_everything() {
     assert_eq!(client.status().unwrap().waiting_payments, 1);
     mine(&mut client, &friend, 2);
     window.wait_to_see("Done, less than a minute ago");
-    // The change went to a new address, and that is the one to be paid at now.
-    assert_ne!(window.address(), home);
+    // The one to be paid at now is new. Whoever gets it must not be able to find
+    // this payment by its change.
+    let new = window.address();
+    assert_ne!(new, home);
+    let new = Address::from_text(&new, Network::Local).unwrap();
+    assert!(client.coins(Network::Local, &[new]).unwrap().coins.is_empty());
 
     // Sending everything leaves nothing.
     window.enter("To which address?", &friend);
@@ -315,6 +321,19 @@ fn people_can_do_everything() {
 }
 
 #[test]
+fn a_damaged_wallet_can_be_restored() {
+    let folder = TempDir::new().unwrap();
+    let path = folder.path().join("local-wallet.json");
+    fs::write(&path, "{\"version\":1}").unwrap();
+    let mut window = Window::open(folder.path());
+    window.wait_to_see("The wallet cannot be opened");
+    // Without a terminal, people need to know what to do.
+    assert!(window.sees("local-wallet.json") && window.sees("I already have 24 words"));
+    fs::rename(&path, folder.path().join("old")).unwrap();
+    window.wait_to_see("Welcome to 0101");
+}
+
+#[test]
 fn the_window_mines_with_its_own_node() {
     let folder = TempDir::new().unwrap();
     let local: PathBuf = folder.path().join("local");
@@ -325,6 +344,22 @@ fn the_window_mines_with_its_own_node() {
     window.wait_to_see("tries per second");
     window.wait_to_see("blocks found");
     assert!(window.sees("This is slow because"));
+
+    // Without a node, it does not look as if it was still mining.
+    let start = local.join("start.txt");
+    let time = fs::read(&start).unwrap();
+    fs::write(&start, "nonsense").unwrap();
+    Client::open(&local).unwrap().stop().unwrap();
+    window.wait_to_see("The node cannot run");
+    window.wait_to_see("Waiting for the node");
+    let end = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < end {
+        window.harness.step();
+        assert!(!window.sees("tries per second"));
+        thread::sleep(Duration::from_millis(50));
+    }
+    fs::write(&start, time).unwrap();
+    window.wait_to_see("tries per second");
     window.press("Stop mining");
     window.wait_to_see("Start mining");
     let blocks = Client::open(&local).unwrap().status().unwrap().blocks;
