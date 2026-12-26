@@ -1,0 +1,355 @@
+//! How wallets, miners and people control a node on the same computer.
+//!
+//! The node listens on a port that only this computer can reach. Every request
+//! is one line of JSON and gets one line back:
+//!
+//! ```text
+//! {"secret":"…","method":"status"}
+//! {"ok":{"network":"local", …}}
+//! {"secret":"…","method":"submit_block","block":"00…"}
+//! {"error":"the block is ahead of this computer's clock"}
+//! ```
+//!
+//! Blocks, payments and ids are in hexadecimal, in the same encoding that nodes
+//! use among themselves.
+//!
+//! The port and the secret are in the file `control.json` in the node's folder.
+//! Both change with every start. So web pages and other users of the computer
+//! cannot give orders, even if they find the port.
+
+use std::{
+    fs,
+    io::{self, BufRead, BufReader, Read, Write},
+    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    thread,
+    time::Duration,
+};
+
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::Value;
+use thiserror::Error;
+use zero1_core::{
+    block::{Block, MAX_BLOCK_BYTES},
+    encoding::{Decode, Encode},
+    hash::Hash256,
+    transaction::Transaction,
+};
+
+pub const FILE_NAME: &str = "control.json";
+
+/// Room for the largest block in hexadecimal.
+const MAX_LINE: u64 = 2 * MAX_BLOCK_BYTES as u64 + 100_000;
+const MAX_CLIENTS: usize = 16;
+/// How long a client may take to show that it knows the secret.
+const FIRST_LINE_TIME: Duration = Duration::from_secs(5);
+/// A client that says nothing for this long has to connect again.
+const IDLE_TIME: Duration = Duration::from_secs(600);
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "method", rename_all = "snake_case")]
+pub enum Request {
+    Status,
+    /// Asks for a block to mine that pays `address`. `extra` is up to 128 bytes
+    /// in hexadecimal. Miners who share an address must each use their own.
+    Template {
+        address: String,
+        #[serde(default)]
+        extra: String,
+    },
+    SubmitBlock {
+        block: String,
+    },
+    SubmitPayment {
+        payment: String,
+    },
+    /// Connects to another node, and again whenever that connection ends.
+    Connect {
+        node: SocketAddr,
+    },
+    Stop,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Status {
+    pub version: String,
+    pub network: String,
+    /// When the network started, in milliseconds since 1970.
+    pub start_ms: u64,
+    pub genesis: String,
+    /// The newest block in the agreed order.
+    pub tip: String,
+    /// All blocks after genesis.
+    pub blocks: u64,
+    /// Whether there is nothing left to fetch from other nodes. A node without
+    /// connections cannot know.
+    pub caught_up: bool,
+    /// How many hashes the next block takes on average.
+    pub hashes_per_block: String,
+    pub waiting_payments: u64,
+    /// Where other nodes can connect.
+    pub listen: Option<SocketAddr>,
+    pub peers: Vec<PeerStatus>,
+    /// How many other nodes it has heard of.
+    pub known_nodes: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerStatus {
+    pub node: SocketAddr,
+    /// Whether this node started the connection.
+    pub outgoing: bool,
+}
+
+/// A block that only lacks its nonce and mining hash.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Template {
+    pub block: Block,
+    /// The key for the mining hash.
+    pub key: Hash256,
+    /// If this is false, the block probably comes too late to earn anything.
+    pub caught_up: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct TemplateText {
+    block: String,
+    key: String,
+    caught_up: bool,
+}
+
+/// The answer to a request, or what went wrong.
+pub type Reply = Result<Value, String>;
+
+impl Template {
+    pub(crate) fn to_reply(&self) -> Reply {
+        let (block, key) = (to_text(&self.block), self.key.to_string());
+        to_reply(&TemplateText { block, key, caught_up: self.caught_up })
+    }
+}
+
+pub(crate) fn to_reply(value: &impl Serialize) -> Reply {
+    serde_json::to_value(value).map_err(|error| error.to_string())
+}
+
+fn to_text(value: &impl Encode) -> String {
+    hex::encode(value.to_bytes())
+}
+
+/// Reads a value from hexadecimal. `what` is for the error message.
+pub(crate) fn from_text<T: Decode>(text: &str, what: &str) -> Result<T, String> {
+    let bytes = hex::decode(text).map_err(|_| format!("the {what} is not in hexadecimal"))?;
+    T::from_bytes(&bytes).map_err(|error| format!("the {what} cannot be read: {error}"))
+}
+
+#[derive(Serialize, Deserialize)]
+struct Envelope {
+    secret: String,
+    #[serde(flatten)]
+    request: Request,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Answer {
+    Ok(Value),
+    Error(String),
+}
+
+#[derive(Serialize, Deserialize)]
+struct ControlFile {
+    port: u16,
+    secret: String,
+}
+
+/// Starts to take requests in the background and writes the file that clients
+/// need. `ask` passes a request on to the node. The next connection after
+/// `stopped` is set ends it.
+pub(crate) fn serve(
+    listener: TcpListener,
+    folder: &Path,
+    stopped: Arc<AtomicBool>,
+    ask: impl Fn(Request) -> Reply + Send + Sync + 'static,
+) -> io::Result<()> {
+    let mut secret = [0; 32];
+    getrandom::fill(&mut secret).map_err(io::Error::other)?;
+    let secret = hex::encode(secret);
+    let file = ControlFile { port: listener.local_addr()?.port(), secret: secret.clone() };
+    write_private(&folder.join(FILE_NAME), &serde_json::to_string(&file)?)?;
+
+    let shared = Arc::new((secret, ask));
+    let clients = Arc::new(AtomicUsize::new(0));
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            if stopped.load(Ordering::Relaxed) {
+                return;
+            }
+            let Ok(stream) = stream else {
+                // For example, if too many files are open.
+                thread::sleep(Duration::from_millis(100));
+                continue;
+            };
+            if clients.fetch_add(1, Ordering::Relaxed) >= MAX_CLIENTS {
+                clients.fetch_sub(1, Ordering::Relaxed);
+                continue;
+            }
+            let (shared, clients) = (shared.clone(), clients.clone());
+            thread::spawn(move || {
+                // A client that goes away in the middle is no problem.
+                let _ = answer(&stream, &shared.0, &shared.1);
+                clients.fetch_sub(1, Ordering::Relaxed);
+            });
+        }
+    });
+    Ok(())
+}
+
+/// Creates a file that other users of the computer cannot read.
+fn write_private(path: &Path, text: &str) -> io::Result<()> {
+    // An old file may have other permissions.
+    if let Err(error) = fs::remove_file(path)
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        return Err(error);
+    }
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)?.write_all(text.as_bytes())
+}
+
+fn answer(stream: &TcpStream, secret: &str, ask: &impl Fn(Request) -> Reply) -> io::Result<()> {
+    stream.set_nodelay(true)?;
+    stream.set_read_timeout(Some(FIRST_LINE_TIME))?;
+    stream.set_write_timeout(Some(IDLE_TIME))?;
+    let mut reader = BufReader::new(stream);
+    while let Some(line) = read_line(&mut reader)? {
+        // Whoever does not know the secret gets no second try. A web page would
+        // start with an HTTP header, which is not JSON.
+        let value: Value = serde_json::from_str(&line)?;
+        if !value["secret"].as_str().is_some_and(|given| is_same(given, secret)) {
+            return write_line(stream, &Answer::Error("the secret is wrong".into()));
+        }
+        stream.set_read_timeout(Some(IDLE_TIME))?;
+        let reply = match serde_json::from_value::<Envelope>(value) {
+            Ok(envelope) => ask(envelope.request),
+            Err(error) => Err(format!("the request cannot be read: {error}")),
+        };
+        write_line(stream, &reply.map_or_else(Answer::Error, Answer::Ok))?;
+    }
+    Ok(())
+}
+
+/// Takes equally long wherever the first difference is.
+fn is_same(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0, |all, (a, b)| all | (a ^ b)) == 0
+}
+
+/// `None` if the other side has closed the connection.
+fn read_line(reader: &mut impl BufRead) -> io::Result<Option<String>> {
+    let mut line = String::new();
+    reader.take(MAX_LINE).read_line(&mut line)?;
+    match line.pop() {
+        None => Ok(None),
+        Some('\n') => Ok(Some(line)),
+        Some(_) => Err(io::ErrorKind::UnexpectedEof.into()),
+    }
+}
+
+fn write_line(mut stream: &TcpStream, value: &impl Serialize) -> io::Result<()> {
+    let mut line = serde_json::to_vec(value)?;
+    line.push(b'\n');
+    stream.write_all(&line)
+}
+
+#[derive(Debug, Error)]
+pub enum ClientError {
+    #[error("no node is running in this folder")]
+    NotRunning,
+    #[error("the connection to the node failed: {0}")]
+    Io(#[from] io::Error),
+    #[error("the node sent an answer that cannot be read")]
+    Unreadable,
+    /// The node's own words.
+    #[error("{0}")]
+    Refused(String),
+}
+
+/// A connection to a running node.
+pub struct Client {
+    stream: BufReader<TcpStream>,
+    secret: String,
+}
+
+impl Client {
+    /// Connects to the node that uses this folder.
+    pub fn open(folder: &Path) -> Result<Self, ClientError> {
+        let text =
+            fs::read_to_string(folder.join(FILE_NAME)).map_err(|error| match error.kind() {
+                io::ErrorKind::NotFound => ClientError::NotRunning,
+                _ => error.into(),
+            })?;
+        let file: ControlFile = serde_json::from_str(&text).map_err(|_| ClientError::Unreadable)?;
+        // A node that was stopped by force leaves the file behind.
+        let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, file.port))
+            .map_err(|_| ClientError::NotRunning)?;
+        stream.set_nodelay(true)?;
+        let mut client = Self { stream: BufReader::new(stream), secret: file.secret };
+        // Until it has seen the secret, the node hangs up after a few seconds.
+        // This also finds out whether another program now uses the port.
+        client.status().map_err(|_| ClientError::NotRunning)?;
+        Ok(client)
+    }
+
+    pub fn status(&mut self) -> Result<Status, ClientError> {
+        self.ask(Request::Status)
+    }
+
+    /// Gets a block to mine. See [`Request::Template`].
+    pub fn template(&mut self, address: &str, extra: &[u8]) -> Result<Template, ClientError> {
+        let (address, extra) = (address.to_owned(), hex::encode(extra));
+        let text: TemplateText = self.ask(Request::Template { address, extra })?;
+        let read = || Some((from_text(&text.block, "").ok()?, from_text(&text.key, "").ok()?));
+        let (block, key) = read().ok_or(ClientError::Unreadable)?;
+        Ok(Template { block, key, caught_up: text.caught_up })
+    }
+
+    /// Hands in a mined block and returns its id.
+    pub fn submit_block(&mut self, block: &Block) -> Result<Hash256, ClientError> {
+        self.ask_id(Request::SubmitBlock { block: to_text(block) })
+    }
+
+    /// Hands in a signed payment and returns its id.
+    pub fn submit_payment(&mut self, payment: &Transaction) -> Result<Hash256, ClientError> {
+        self.ask_id(Request::SubmitPayment { payment: to_text(payment) })
+    }
+
+    pub fn connect(&mut self, node: SocketAddr) -> Result<(), ClientError> {
+        self.ask(Request::Connect { node })
+    }
+
+    pub fn stop(&mut self) -> Result<(), ClientError> {
+        self.ask(Request::Stop)
+    }
+
+    fn ask_id(&mut self, request: Request) -> Result<Hash256, ClientError> {
+        let id: String = self.ask(request)?;
+        from_text(&id, "").map_err(|_| ClientError::Unreadable)
+    }
+
+    fn ask<T: DeserializeOwned>(&mut self, request: Request) -> Result<T, ClientError> {
+        let envelope = Envelope { secret: self.secret.clone(), request };
+        write_line(self.stream.get_ref(), &envelope)?;
+        let line = read_line(&mut self.stream)?
+            .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
+        match serde_json::from_str(&line).map_err(|_| ClientError::Unreadable)? {
+            Answer::Ok(value) => serde_json::from_value(value).map_err(|_| ClientError::Unreadable),
+            Answer::Error(error) => Err(ClientError::Refused(error)),
+        }
+    }
+}

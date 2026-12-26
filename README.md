@@ -25,6 +25,16 @@ cargo test --workspace
 
 The tests need about 3 GB of free memory, because they include the full mining mode.
 
+## Run a local network
+
+There is no public network yet. You can run a private one to try things out:
+
+```sh
+cargo run --release -p zero1-node
+```
+
+It prints the options with which a second node can join. On the same computer, the second one also needs its own `--folder` and `--listen 127.0.0.1:0`. Use `zero1-node status` to see what a node is doing, and `zero1-node --help` for the rest. The wallet and the miner are still to come.
+
 ## License
 
 0101 is open source. You may use it under either the [MIT license](LICENSE-MIT) or the [Apache License 2.0](LICENSE-APACHE), whichever you prefer.

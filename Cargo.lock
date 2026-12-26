@@ -1212,11 +1212,18 @@ dependencies = [
 name = "zero1-node"
 version = "0.1.0"
 dependencies = [
+ "getrandom 0.4.4",
+ "hex",
  "redb",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
  "zero1-consensus",
  "zero1-core",
  "zero1-net",
  "zero1-pool",
+ "zero1-randomx",
  "zero1-storage",
 ]
 

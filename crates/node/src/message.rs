@@ -3,10 +3,11 @@
 use std::sync::Arc;
 
 use zero1_core::{
-    block::{Block, BlockHeader, Coinbase, MAX_BLOCK_COINS},
+    block::{Block, BlockHeader, Coinbase, MAX_BLOCK_BYTES, MAX_BLOCK_COINS},
     encoding::{Decode, DecodeError, Encode, Reader, encode_list},
     hash::Hash256,
     transaction::Transaction,
+    validation::MAX_TX_BYTES,
 };
 
 /// How many ids fit in a message.
@@ -52,6 +53,25 @@ pub enum Message {
     HavePayments(Vec<Hash256>),
     GetPayments(Vec<Hash256>),
     Payment(Transaction),
+}
+
+impl Message {
+    /// If this is an encoded question with a possibly large answer, splits it
+    /// into questions whose answers are at most about 1 MB each. A node can
+    /// then answer them one by one, as fast as the other side takes them.
+    pub fn split_question(data: &[u8]) -> Option<Vec<Self>> {
+        if !matches!(data.first(), Some(1 | 3 | 6 | 10)) {
+            return None;
+        }
+        let split = |ids: Vec<Hash256>, size, kind: fn(Vec<Hash256>) -> Self| {
+            ids.chunks(size).map(|part| kind(part.to_vec())).collect()
+        };
+        Some(match Self::from_bytes(data).ok()? {
+            Self::GetBlocks(ids) => split(ids, 1, Self::GetBlocks),
+            Self::GetPayments(ids) => split(ids, MAX_BLOCK_BYTES / MAX_TX_BYTES, Self::GetPayments),
+            other => vec![other],
+        })
+    }
 }
 
 impl Encode for Message {

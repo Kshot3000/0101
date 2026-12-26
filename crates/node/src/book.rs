@@ -1,0 +1,326 @@
+//! Remembers where other nodes are.
+//!
+//! Addresses come from other nodes, who may lie. Someone who wants to surround
+//! a node with their own could offer thousands. So addresses near each other,
+//! which are cheap to get, count as one group with little room, and a node is
+//! passed on only by those who have reached it themselves.
+
+use std::{
+    collections::{HashMap, HashSet},
+    fmt::Write,
+    hash::{BuildHasher, RandomState},
+    net::{IpAddr, SocketAddr},
+};
+
+const MAX_ENTRIES: usize = 2_000;
+const MAX_IN_GROUP: usize = 32;
+/// After a failure, a node is tried again after this time, then after twice as
+/// long, and so on.
+const FIRST_PAUSE_MS: u64 = 5_000;
+const LONGEST_PAUSE_MS: u64 = 60 * 60 * 1_000;
+/// For nodes that the owner asked for.
+const LONGEST_KEPT_PAUSE_MS: u64 = 30_000;
+/// A node that never worked is forgotten after this many failures.
+const MAX_FAILURES: u32 = 5;
+/// One that worked before gets about a day.
+const MAX_FAILURES_AFTER_SUCCESS: u32 = 30;
+
+/// Addresses that probably belong to the same owner.
+pub type Group = [u8; 5];
+
+/// `None` for addresses on this computer or a home network, which nobody can
+/// get in bulk to attack others.
+pub fn group(ip: IpAddr) -> Option<Group> {
+    match ip.to_canonical() {
+        IpAddr::V4(ip) if ip.is_loopback() || ip.is_private() || ip.is_link_local() => None,
+        IpAddr::V6(ip)
+            if ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local() =>
+        {
+            None
+        }
+        IpAddr::V4(ip) => {
+            let [a, b, ..] = ip.octets();
+            Some([4, a, b, 0, 0])
+        }
+        IpAddr::V6(ip) => {
+            let [a, b, c, d, ..] = ip.octets();
+            Some([6, a, b, c, d])
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Entry {
+    /// The owner asked for this one.
+    kept: bool,
+    worked: bool,
+    failures: u32,
+    next_try_ms: u64,
+}
+
+pub struct Book {
+    entries: HashMap<SocketAddr, Entry>,
+    /// Whether to accept addresses on home networks from others.
+    private: bool,
+    /// Puts nodes in an order that nobody else can predict.
+    random: RandomState,
+    draws: u64,
+}
+
+impl Book {
+    pub fn new(private: bool) -> Self {
+        Self { entries: HashMap::new(), private, random: RandomState::new(), draws: 0 }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Adds a node that the owner asked for. It is never given up.
+    pub fn keep(&mut self, node: SocketAddr) {
+        let entry = self.entries.entry(canonical(node)).or_default();
+        (entry.kept, entry.next_try_ms) = (true, 0);
+    }
+
+    /// Adds a node that someone else named, if there is room.
+    pub fn suggest(&mut self, node: SocketAddr) {
+        let node = canonical(node);
+        let ip = node.ip();
+        let is_broadcast = matches!(ip, IpAddr::V4(ip) if ip.is_broadcast());
+        if node.port() == 0 || ip.is_unspecified() || ip.is_multicast() || is_broadcast {
+            return;
+        }
+        let group = group(ip);
+        let in_group = || self.entries.keys().filter(|node| self::group(node.ip()) == group);
+        if self.entries.contains_key(&node)
+            || self.entries.len() >= MAX_ENTRIES
+            || group.is_none() && !self.private
+            || group.is_some() && in_group().count() >= MAX_IN_GROUP
+        {
+            return;
+        }
+        self.entries.insert(node, Entry::default());
+    }
+
+    /// Notes that a node was reached.
+    pub fn worked(&mut self, node: SocketAddr, now_ms: u64) {
+        if let Some(entry) = self.entries.get_mut(&canonical(node)) {
+            entry.worked = true;
+            entry.failures = 0;
+            // If the connection ends soon, this keeps it from starting again
+            // and again.
+            entry.next_try_ms = now_ms + FIRST_PAUSE_MS;
+        }
+    }
+
+    pub fn failed(&mut self, node: SocketAddr, now_ms: u64) {
+        let node = canonical(node);
+        let Some(entry) = self.entries.get_mut(&node) else { return };
+        let limit = if entry.kept { LONGEST_KEPT_PAUSE_MS } else { LONGEST_PAUSE_MS };
+        let pause = FIRST_PAUSE_MS << entry.failures.min(20);
+        entry.failures += 1;
+        entry.next_try_ms = now_ms + pause.min(limit);
+        let limit = if entry.worked { MAX_FAILURES_AFTER_SUCCESS } else { MAX_FAILURES };
+        if !entry.kept && entry.failures >= limit {
+            self.entries.remove(&node);
+        }
+    }
+
+    pub fn forget(&mut self, node: SocketAddr) {
+        self.entries.remove(&canonical(node));
+    }
+
+    /// Picks a node to connect to, at random. Those asked for by the owner come
+    /// first, then those that worked before. `groups` are already connected.
+    pub fn choose(
+        &mut self,
+        connected: &HashSet<SocketAddr>,
+        groups: &HashSet<Group>,
+        now_ms: u64,
+    ) -> Option<SocketAddr> {
+        self.draw(|node, entry| {
+            let is_new = group(node.ip()).is_none_or(|group| !groups.contains(&group));
+            let fits = !connected.contains(node) && entry.next_try_ms <= now_ms;
+            (fits && (entry.kept || is_new)).then_some((!entry.kept, !entry.worked))
+        })
+    }
+
+    /// Whether the owner asked for this node.
+    pub fn is_kept(&self, node: SocketAddr) -> bool {
+        self.entries.get(&canonical(node)).is_some_and(|entry| entry.kept)
+    }
+
+    /// Picks a node that was never reached, to find out if it exists.
+    pub fn choose_untested(
+        &mut self,
+        connected: &HashSet<SocketAddr>,
+        now_ms: u64,
+    ) -> Option<SocketAddr> {
+        self.draw(|node, entry| {
+            let fits = !connected.contains(node) && entry.next_try_ms <= now_ms;
+            (fits && !entry.worked).then_some(())
+        })
+    }
+
+    /// Picks from those with the lowest rank, at random.
+    fn draw<R: Ord>(
+        &mut self,
+        rank: impl Fn(&SocketAddr, &Entry) -> Option<R>,
+    ) -> Option<SocketAddr> {
+        self.draws += 1;
+        self.entries
+            .iter()
+            .filter_map(|(node, entry)| {
+                Some((rank(node, entry)?, self.random.hash_one((self.draws, node)), *node))
+            })
+            .min()
+            .map(|(.., node)| node)
+    }
+
+    /// Up to `count` nodes that have been reached, to tell others about.
+    pub fn sample(&mut self, count: usize) -> Vec<SocketAddr> {
+        self.draws += 1;
+        let is_public = |node: &SocketAddr| self.private || group(node.ip()).is_some();
+        let mut nodes: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|(node, entry)| entry.worked && is_public(node))
+            .map(|(node, _)| (self.random.hash_one((self.draws, node)), *node))
+            .collect();
+        nodes.sort_unstable();
+        nodes.into_iter().take(count).map(|(_, node)| node).collect()
+    }
+
+    /// One node per line, to be kept in a file.
+    pub fn to_text(&self) -> String {
+        let mut nodes: Vec<_> = self.entries.iter().collect();
+        nodes.sort_unstable_by_key(|(node, _)| **node);
+        nodes.into_iter().fold(String::new(), |mut text, (node, entry)| {
+            let worked = if entry.worked { " worked" } else { "" };
+            writeln!(text, "{node}{worked}").expect("writing to a string cannot fail");
+            text
+        })
+    }
+
+    /// Reads what [`Book::to_text`] wrote. Lines that make no sense are skipped.
+    pub fn read_text(&mut self, text: &str) {
+        for line in text.lines() {
+            let mut words = line.split_whitespace();
+            let Some(Ok(node)) = words.next().map(str::parse) else { continue };
+            self.suggest(node);
+            if let Some(entry) = self.entries.get_mut(&canonical(node)) {
+                entry.worked |= words.next() == Some("worked");
+            }
+        }
+    }
+}
+
+/// The same address can be written in two ways.
+pub fn canonical(node: SocketAddr) -> SocketAddr {
+    SocketAddr::new(node.ip().to_canonical(), node.port())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(text: &str) -> SocketAddr {
+        text.parse().unwrap()
+    }
+
+    fn choose(book: &mut Book, now_ms: u64) -> Option<SocketAddr> {
+        book.choose(&HashSet::new(), &HashSet::new(), now_ms)
+    }
+
+    #[test]
+    fn one_group_gets_little_room() {
+        let mut book = Book::new(false);
+        for number in 0..5_000u32 {
+            let [.., a, b] = number.to_be_bytes();
+            book.suggest(SocketAddr::from(([9, 9, a, b], 1)));
+        }
+        assert_eq!(book.len(), MAX_IN_GROUP);
+        for number in 0..5_000u32 {
+            let [.., a, b] = number.to_be_bytes();
+            book.suggest(SocketAddr::from(([20 + a, b, 1, 1], 1)));
+        }
+        assert_eq!(book.len(), MAX_ENTRIES);
+        // The owner's choice always fits.
+        book.keep(node("9.9.1.1:2"));
+        assert_eq!(choose(&mut book, 0), Some(node("9.9.1.1:2")));
+    }
+
+    #[test]
+    fn useless_addresses_are_refused() {
+        let mut book = Book::new(false);
+        for text in ["1.2.3.4:0", "0.0.0.0:1", "224.0.0.1:1", "255.255.255.255:1", "[::]:1"] {
+            book.suggest(node(text));
+        }
+        for text in ["127.0.0.1:1", "10.0.0.1:1", "[::1]:1", "[fd00::1]:1", "[::ffff:10.0.0.1]:1"] {
+            book.suggest(node(text));
+        }
+        assert!(book.is_empty());
+        let mut home = Book::new(true);
+        home.suggest(node("127.0.0.1:1"));
+        home.suggest(node("[::ffff:127.0.0.1]:1"));
+        assert_eq!(home.len(), 1);
+    }
+
+    #[test]
+    fn failures_make_it_wait_longer() {
+        let mut book = Book::new(false);
+        let (named, kept) = (node("1.1.1.1:1"), node("2.2.2.2:1"));
+        book.suggest(named);
+        assert_eq!(choose(&mut book, 0), Some(named));
+        book.failed(named, 0);
+        assert_eq!(choose(&mut book, FIRST_PAUSE_MS - 1), None);
+        assert_eq!(choose(&mut book, FIRST_PAUSE_MS), Some(named));
+        book.failed(named, 0);
+        assert_eq!(choose(&mut book, 2 * FIRST_PAUSE_MS - 1), None);
+        for _ in 2..MAX_FAILURES {
+            book.failed(named, 0);
+        }
+        assert!(book.is_empty());
+
+        book.keep(kept);
+        for _ in 0..100 {
+            book.failed(kept, 0);
+        }
+        assert_eq!(choose(&mut book, LONGEST_KEPT_PAUSE_MS), Some(kept));
+    }
+
+    #[test]
+    fn choices_spread_over_groups() {
+        let mut book = Book::new(false);
+        for text in ["1.1.1.1:1", "1.1.2.2:1", "2.2.2.2:1"] {
+            book.suggest(node(text));
+        }
+        let groups = HashSet::from([group(node("1.1.9.9:1").ip()).unwrap()]);
+        assert_eq!(book.choose(&HashSet::new(), &groups, 0), Some(node("2.2.2.2:1")));
+        let connected = HashSet::from([node("2.2.2.2:1")]);
+        assert_eq!(book.choose(&connected, &groups, 0), None);
+    }
+
+    #[test]
+    fn only_nodes_that_were_reached_are_passed_on() {
+        let mut book = Book::new(false);
+        let (good, unknown, home) = (node("1.1.1.1:1"), node("2.2.2.2:1"), node("10.0.0.1:1"));
+        book.suggest(good);
+        book.suggest(unknown);
+        book.keep(home);
+        book.worked(good, 0);
+        book.worked(home, 0);
+        assert_eq!(book.sample(10), [good]);
+        assert_eq!(book.choose_untested(&HashSet::new(), 0), Some(unknown));
+
+        let mut copy = Book::new(false);
+        copy.read_text(&book.to_text());
+        copy.read_text("nonsense\n\n1.1.1.1 worked\n");
+        assert_eq!(copy.len(), 2);
+        assert_eq!(copy.sample(10), [good]);
+    }
+}

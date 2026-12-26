@@ -1,0 +1,713 @@
+//! The running node.
+//!
+//! One thread owns the [`Hub`] and does everything in turn. Each connection has
+//! two more, which only read and write. A node that sends a lot cannot fill the
+//! memory: its next message is read only once the last one is dealt with, and
+//! its questions wait while much is still on the way to it.
+
+use std::{
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    fs, io,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream},
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc::{self, Receiver, RecvTimeoutError, Sender},
+    },
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use thiserror::Error;
+use zero1_consensus::genesis::Genesis;
+use zero1_core::{
+    address::Address,
+    block::{Coinbase, MAX_EXTRA_BYTES},
+    encoding::Encode,
+    hash::Hash256,
+    network::Network,
+    pow::key_position,
+};
+use zero1_pool::{Limits, Pool};
+use zero1_storage::{AddError, Chain, StorageError};
+
+use crate::{
+    book::{Book, Group, canonical, group},
+    control::{self, PeerStatus, Reply, Request, Status, Template, from_text, to_reply},
+    hub::{Action, Hub, PeerId},
+    keys::Pow,
+    message::Message,
+    peer::{Connection, Flow, Greeting, MAX_NODES, greet, lock},
+};
+
+/// How many connections a node starts itself. It relies on these the most,
+/// because nobody else chose them.
+const MAX_OUTGOING: usize = 8;
+const MAX_INCOMING: usize = 32;
+/// How many incoming connections may come from addresses near each other.
+const MAX_INCOMING_IN_GROUP: usize = 4;
+const CONNECT_TIME: Duration = Duration::from_secs(5);
+
+const TICK: Duration = Duration::from_millis(100);
+/// How often to look for nodes to connect to, and for the next mining key.
+const LOOK: Duration = Duration::from_secs(1);
+/// How often to test an unknown address and to save the address book.
+const EXPLORE: Duration = Duration::from_secs(60);
+/// How often to print where the node stands.
+const REPORT: Duration = Duration::from_secs(60);
+
+/// While this many bytes are on their way to a node, its questions wait.
+const MAX_WAITING_BYTES: usize = 4_000_000;
+/// A node that lets even more pile up is disconnected. What it did not ask for
+/// is small, so this takes long.
+const MAX_QUEUE_BYTES: usize = 16_000_000;
+/// Honest nodes never have more open questions than this.
+const MAX_QUESTIONS: usize = 2_000;
+
+/// How long before a mining key takes effect to get it ready, in blocks.
+const KEY_LEAD: u64 = 600;
+
+const NODES_FILE: &str = "nodes.txt";
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    /// Everything the node saves goes here.
+    pub folder: PathBuf,
+    pub genesis: Genesis,
+    /// Where other nodes can connect, if anywhere.
+    pub listen: Option<SocketAddr>,
+    /// The port for wallets and miners on this computer. With 0, the system
+    /// picks one.
+    pub control_port: u16,
+    /// Nodes to stay connected to.
+    pub connect: Vec<SocketAddr>,
+    /// Whether to print what happens.
+    pub verbose: bool,
+}
+
+#[derive(Debug, Error)]
+pub enum NodeError {
+    #[error("cannot use the folder {0}: {1}")]
+    Folder(PathBuf, io::Error),
+    #[error("cannot listen on {0}: {1}")]
+    Listen(SocketAddr, io::Error),
+    #[error("cannot open the control interface: {0}")]
+    Control(io::Error),
+    #[error("cannot choose random numbers")]
+    Randomness,
+    #[error("the stored chain cannot be used: {0}")]
+    Storage(#[from] StorageError),
+}
+
+enum Event {
+    Connected {
+        node: SocketAddr,
+        we_called: bool,
+        greeting: Greeting,
+        flow: Arc<Flow>,
+        id: PeerId,
+    },
+    /// Trying to reach a node has ended. `None` if it did not answer.
+    Tried {
+        node: SocketAddr,
+        name: Option<u64>,
+    },
+    Message(PeerId, Vec<u8>),
+    Ended(PeerId),
+    Control(Request, Sender<Reply>),
+}
+
+/// What the threads of the program share.
+struct Shared {
+    genesis: Hash256,
+    name: u64,
+    port: u16,
+    next_id: AtomicU64,
+    stopped: Arc<AtomicBool>,
+    book: Mutex<Book>,
+    /// Incoming connections by group.
+    incoming: Mutex<HashMap<Option<Group>, usize>>,
+    events: Sender<Event>,
+}
+
+struct Peer {
+    /// Where it can be reached, if it takes connections, or else where it
+    /// called from.
+    node: SocketAddr,
+    we_called: bool,
+    name: u64,
+    flow: Arc<Flow>,
+    questions: VecDeque<Message>,
+}
+
+pub struct Node<P> {
+    config: Config,
+    listen: Option<SocketAddr>,
+    control: SocketAddr,
+    shared: Arc<Shared>,
+    events: Receiver<Event>,
+    hub: Hub<Arc<P>>,
+    pow: Arc<P>,
+    peers: BTreeMap<PeerId, Peer>,
+    /// Nodes that are being called right now.
+    calling: HashSet<SocketAddr>,
+    stop: bool,
+}
+
+impl<P: Pow> Node<P> {
+    /// Opens the stored chain and starts to listen. Nothing is answered before
+    /// [`Node::run`].
+    pub fn start(config: Config, pow: P) -> Result<Self, NodeError> {
+        let folder_error = |error| NodeError::Folder(config.folder.clone(), error);
+        fs::create_dir_all(&config.folder).map_err(folder_error)?;
+        // This also makes sure that no other node uses the folder.
+        let chain = Chain::open(config.folder.join("chain.redb"), config.genesis.clone())?;
+
+        let mut book = Book::new(config.genesis.network() == Network::Local);
+        match fs::read_to_string(config.folder.join(NODES_FILE)) {
+            Ok(text) => book.read_text(&text),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(folder_error(error)),
+        }
+        config.connect.iter().for_each(|node| book.keep(*node));
+
+        let bind = |at: SocketAddr| {
+            let listener = TcpListener::bind(at)?;
+            let at = listener.local_addr()?;
+            Ok((listener, at))
+        };
+        let listener = match config.listen {
+            Some(at) => Some(bind(at).map_err(|error| NodeError::Listen(at, error))?),
+            None => None,
+        };
+        let listen = listener.as_ref().map(|(_, at)| *at);
+
+        let mut name = [0; 8];
+        getrandom::fill(&mut name).map_err(|_| NodeError::Randomness)?;
+        let (sender, events) = mpsc::channel();
+        let shared = Arc::new(Shared {
+            genesis: config.genesis.id(),
+            name: u64::from_le_bytes(name),
+            port: listen.map_or(0, |at| at.port()),
+            next_id: AtomicU64::new(0),
+            stopped: Arc::default(),
+            book: Mutex::new(book),
+            incoming: Mutex::default(),
+            events: sender,
+        });
+
+        let control = (Ipv4Addr::LOCALHOST, config.control_port).into();
+        let (control, control_at) = bind(control).map_err(NodeError::Control)?;
+        let ask = shared.events.clone();
+        let ask = move |request| {
+            let (sender, reply) = mpsc::channel();
+            // Both fail only if the node has stopped.
+            let _ = ask.send(Event::Control(request, sender));
+            reply.recv().unwrap_or_else(|_| Err("the node is stopping".into()))
+        };
+        control::serve(control, &config.folder, shared.stopped.clone(), ask)
+            .map_err(NodeError::Control)?;
+        if let Some((listener, _)) = listener {
+            let shared = shared.clone();
+            thread::spawn(move || shared.listen(&listener));
+        }
+
+        let pow = Arc::new(pow);
+        let hub = Hub::new(chain, Pool::new(Limits::default()), pow.clone());
+        let (peers, calling) = (BTreeMap::new(), HashSet::new());
+        Ok(Self {
+            config,
+            listen,
+            control: control_at,
+            shared,
+            events,
+            hub,
+            pow,
+            peers,
+            calling,
+            stop: false,
+        })
+    }
+
+    /// Where other nodes can connect.
+    pub fn listen(&self) -> Option<SocketAddr> {
+        self.listen
+    }
+
+    /// Runs until someone asks the node to stop, or until saving fails.
+    pub fn run(mut self) -> Result<(), StorageError> {
+        let result = self.work();
+        self.peers.values().for_each(|peer| peer.flow.close());
+        self.save_book();
+        result
+    }
+
+    fn work(&mut self) -> Result<(), StorageError> {
+        let mut tick = Timer::new(TICK);
+        let mut look = Timer::new(LOOK);
+        let mut explore = Timer::new(EXPLORE);
+        let mut report = Timer::new(REPORT);
+        while !self.stop {
+            match self.events.recv_timeout(tick.left()) {
+                Ok(event) => self.handle(event)?,
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => unreachable!("we hold a sender"),
+            }
+            if tick.is_due() {
+                self.hub.tick(now_ms())?;
+                self.carry_out();
+                self.answer_questions()?;
+            }
+            if look.is_due() {
+                self.call_nodes();
+                self.prepare_key();
+            }
+            if explore.is_due() {
+                self.explore();
+                self.save_book();
+            }
+            if report.is_due() {
+                let blocks = self.hub.chain().headers().dag().len() - 1;
+                self.say(&format!("{blocks} blocks, {} connections", self.peers.len()));
+            }
+        }
+        Ok(())
+    }
+
+    fn say(&self, text: &str) {
+        if self.config.verbose {
+            println!("{text}");
+        }
+    }
+
+    fn handle(&mut self, event: Event) -> Result<(), StorageError> {
+        match event {
+            Event::Connected { node, we_called, greeting, flow, id } => {
+                self.calling.remove(&node);
+                self.welcome(node, we_called, greeting, flow, id)?;
+            }
+            Event::Tried { node, name } => {
+                self.calling.remove(&node);
+                let mut book = lock(&self.shared.book);
+                match name {
+                    Some(name) if name == self.shared.name => book.forget(node),
+                    Some(_) => book.worked(node, now_ms()),
+                    None => book.failed(node, now_ms()),
+                }
+            }
+            Event::Message(id, data) => {
+                let Some(peer) = self.peers.get_mut(&id) else { return Ok(()) };
+                match Message::split_question(&data) {
+                    Some(questions) => {
+                        peer.questions.extend(questions);
+                        if peer.questions.len() > MAX_QUESTIONS {
+                            self.end(id, "it asked for too much")?;
+                        } else {
+                            self.answer(id)?;
+                        }
+                    }
+                    None => {
+                        self.hub.receive(id, &data, now_ms())?;
+                        self.carry_out();
+                    }
+                }
+                if let Some(peer) = self.peers.get(&id) {
+                    peer.flow.set_handled();
+                }
+            }
+            Event::Ended(id) => self.end(id, "the connection ended")?,
+            Event::Control(request, reply) => {
+                let answer = self.obey(request)?;
+                self.carry_out();
+                // The client may have gone away.
+                let _ = reply.send(answer);
+            }
+        }
+        Ok(())
+    }
+
+    // Connections.
+
+    fn welcome(
+        &mut self,
+        node: SocketAddr,
+        we_called: bool,
+        greeting: Greeting,
+        flow: Arc<Flow>,
+        id: PeerId,
+    ) -> Result<(), StorageError> {
+        let node = if we_called || greeting.port == 0 {
+            node
+        } else {
+            SocketAddr::new(node.ip(), greeting.port)
+        };
+        {
+            let mut book = lock(&self.shared.book);
+            if greeting.name == self.shared.name {
+                book.forget(node);
+                flow.close();
+                return Ok(());
+            }
+            if we_called {
+                book.worked(node, now_ms());
+            } else if greeting.port != 0 {
+                book.suggest(node);
+            }
+            greeting.nodes.iter().for_each(|node| book.suggest(*node));
+        }
+
+        // Two nodes may call each other at the same time. Both keep the call of
+        // the one with the lower name.
+        let is_same = |peer: &Peer| peer.name == greeting.name && peer.node.ip() == node.ip();
+        let twin = self.peers.iter().find(|(_, peer)| is_same(peer));
+        if let Some((twin, peer)) = twin.map(|(id, peer)| (*id, peer)) {
+            let ours_wins = self.shared.name < greeting.name;
+            if peer.we_called == we_called || we_called != ours_wins {
+                flow.close();
+                return Ok(());
+            }
+            self.end(twin, "it is connected twice")?;
+        }
+
+        self.say(&format!("connected to {node}"));
+        let questions = VecDeque::new();
+        let peer = Peer { node, we_called, name: greeting.name, flow, questions };
+        // From now on, its messages can be read.
+        peer.flow.set_handled();
+        self.peers.insert(id, peer);
+        self.hub.connect(id, now_ms());
+        self.carry_out();
+        Ok(())
+    }
+
+    /// Ends a connection, unless that has happened already.
+    fn end(&mut self, id: PeerId, reason: &str) -> Result<(), StorageError> {
+        if self.drop_peer(id, reason) {
+            self.hub.disconnect(id, now_ms())?;
+            self.carry_out();
+        }
+        Ok(())
+    }
+
+    fn drop_peer(&mut self, id: PeerId, reason: &str) -> bool {
+        let Some(peer) = self.peers.remove(&id) else { return false };
+        peer.flow.close();
+        self.say(&format!("disconnected from {}: {reason}", peer.node));
+        true
+    }
+
+    /// Does what the hub has decided.
+    fn carry_out(&mut self) {
+        for action in self.hub.take_actions() {
+            match action {
+                Action::Send(id, message) => {
+                    if let Some(peer) = self.peers.get(&id) {
+                        peer.flow.push(message);
+                    }
+                }
+                Action::Disconnect(id, reason) => {
+                    self.drop_peer(id, reason.as_str());
+                }
+            }
+        }
+    }
+
+    /// Answers the questions of all nodes that have taken enough of what was
+    /// sent before.
+    fn answer_questions(&mut self) -> Result<(), StorageError> {
+        for id in self.peers.keys().copied().collect::<Vec<_>>() {
+            if self.peers[&id].flow.waiting() > MAX_QUEUE_BYTES {
+                self.end(id, "it does not take what it is sent")?;
+            } else {
+                self.answer(id)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn answer(&mut self, id: PeerId) -> Result<(), StorageError> {
+        while let Some(peer) = self.peers.get_mut(&id)
+            && peer.flow.waiting() < MAX_WAITING_BYTES
+            && let Some(question) = peer.questions.pop_front()
+        {
+            self.hub.receive(id, &question.to_bytes(), now_ms())?;
+            self.carry_out();
+        }
+        Ok(())
+    }
+
+    fn call_nodes(&mut self) {
+        let mut busy = self.busy_nodes();
+        let called = self.peers.values().filter(|peer| peer.we_called);
+        let mut groups: HashSet<Group> =
+            called.clone().filter_map(|peer| group(peer.node.ip())).collect();
+        groups.extend(self.calling.iter().filter_map(|node| group(node.ip())));
+        let mut count = called.count() + self.calling.len();
+        while count < MAX_OUTGOING {
+            let node = lock(&self.shared.book).choose(&busy, &groups, now_ms());
+            let Some(node) = node else { break };
+            groups.extend(group(node.ip()));
+            busy.insert(node);
+            count += 1;
+            self.call(node, false);
+        }
+    }
+
+    /// Tries an address that nobody here has reached yet. Only those that work
+    /// are passed on, and are known to be good when a connection is needed.
+    fn explore(&mut self) {
+        let busy = self.busy_nodes();
+        let node = lock(&self.shared.book).choose_untested(&busy, now_ms());
+        if let Some(node) = node {
+            self.call(node, true);
+        }
+    }
+
+    fn busy_nodes(&self) -> HashSet<SocketAddr> {
+        self.peers.values().map(|peer| peer.node).chain(self.calling.iter().copied()).collect()
+    }
+
+    fn call(&mut self, node: SocketAddr, just_test: bool) {
+        self.calling.insert(node);
+        let shared = self.shared.clone();
+        thread::spawn(move || {
+            let stream = TcpStream::connect_timeout(&node, CONNECT_TIME);
+            let connection = stream
+                .map_err(Into::into)
+                .and_then(|stream| greet(stream, true, &shared.genesis, &shared.greeting()));
+            match connection {
+                Ok(connection) if just_test => {
+                    connection.flow.close();
+                    shared.tell(Event::Tried { node, name: Some(connection.greeting.name) });
+                }
+                Ok(connection) => shared.converse(node, true, connection),
+                Err(_) => shared.tell(Event::Tried { node, name: None }),
+            }
+        });
+    }
+
+    fn save_book(&self) {
+        let text = lock(&self.shared.book).to_text();
+        // Without the file, the node only has to find others again.
+        if let Err(error) = fs::write(self.config.folder.join(NODES_FILE), text) {
+            self.say(&format!("cannot save the list of nodes: {error}"));
+        }
+    }
+
+    /// Gets the next mining key ready before the first block needs it.
+    fn prepare_key(&self) {
+        let dag = self.hub.chain().headers().dag();
+        let tip = dag.selected_tip();
+        let position = dag.placement(&tip).map_or(0, |place| place.blue_score);
+        if let Some(key) = dag.chain_block_at(&tip, key_position(position + KEY_LEAD)) {
+            self.pow.clone().prepare(key);
+        }
+    }
+
+    // Control.
+
+    /// The outer error is the node's own and ends it.
+    fn obey(&mut self, request: Request) -> Result<Reply, StorageError> {
+        Ok(match request {
+            Request::Status => to_reply(&self.status()),
+            Request::Template { address, extra } => match self.coinbase(&address, &extra) {
+                Ok(coinbase) => {
+                    let block = self.hub.next_block(coinbase, now_ms())?;
+                    let headers = self.hub.chain().headers();
+                    let required = headers.requirements(&block.header.parents);
+                    let key = required.expect("these parents were just chosen").pow_key;
+                    Template { block, key, caught_up: self.hub.is_caught_up() }.to_reply()
+                }
+                Err(error) => Err(error),
+            },
+            Request::SubmitBlock { block } => match from_text(&block, "block") {
+                Ok(block) => self.submit_block(block)?,
+                Err(error) => Err(error),
+            },
+            Request::SubmitPayment { payment } => match from_text(&payment, "payment") {
+                Ok(payment) => match self.hub.submit_payment(payment)? {
+                    Ok(txid) => to_reply(&txid.to_string()),
+                    Err(error) => Err(error.to_string()),
+                },
+                Err(error) => Err(error),
+            },
+            Request::Connect { node } => {
+                lock(&self.shared.book).keep(node);
+                to_reply(&())
+            }
+            Request::Stop => {
+                self.stop = true;
+                to_reply(&())
+            }
+        })
+    }
+
+    fn submit_block(&mut self, block: zero1_core::block::Block) -> Result<Reply, StorageError> {
+        let id = block.header.id();
+        match self.hub.submit_block(block, now_ms()) {
+            Ok(()) => Ok(to_reply(&id.to_string())),
+            Err(AddError::Storage(error)) => Err(error),
+            Err(error) => Ok(Err(error.to_string())),
+        }
+    }
+
+    fn coinbase(&self, address: &str, extra: &str) -> Result<Coinbase, String> {
+        let network = self.config.genesis.network();
+        let address = Address::from_text(address, network).map_err(|error| error.to_string())?;
+        let extra = hex::decode(extra).map_err(|_| "the extra bytes are not in hexadecimal")?;
+        if extra.len() > MAX_EXTRA_BYTES {
+            return Err(format!("there can be at most {MAX_EXTRA_BYTES} extra bytes"));
+        }
+        Ok(Coinbase { address, extra })
+    }
+
+    fn status(&self) -> Status {
+        let headers = self.hub.chain().headers();
+        let next = headers.requirements(&headers.dag().parents_for_new_block());
+        let work = next.expect("these parents fit together").target.work();
+        Status {
+            version: env!("CARGO_PKG_VERSION").into(),
+            network: self.config.genesis.network().name().into(),
+            start_ms: self.config.genesis.block().header.timestamp_ms,
+            genesis: self.shared.genesis.to_string(),
+            tip: headers.dag().selected_tip().to_string(),
+            blocks: headers.dag().len() as u64 - 1,
+            caught_up: self.hub.is_caught_up(),
+            hashes_per_block: work.expect("the target is valid").to_string(),
+            waiting_payments: self.hub.pool().len() as u64,
+            listen: self.listen,
+            peers: self
+                .peers
+                .values()
+                .map(|peer| PeerStatus { node: peer.node, outgoing: peer.we_called })
+                .collect(),
+            known_nodes: lock(&self.shared.book).len() as u64,
+        }
+    }
+}
+
+impl<P> Drop for Node<P> {
+    fn drop(&mut self) {
+        self.shared.stopped.store(true, Ordering::Relaxed);
+        // The file is useless now. If it cannot be removed, that is no problem.
+        let _ = fs::remove_file(self.config.folder.join(control::FILE_NAME));
+        // Wakes the threads that listen, so that they give up their ports.
+        for mut at in self.listen.into_iter().chain([self.control]) {
+            if at.ip().is_unspecified() {
+                at.set_ip(match at.ip() {
+                    IpAddr::V4(_) => Ipv4Addr::LOCALHOST.into(),
+                    IpAddr::V6(_) => Ipv6Addr::LOCALHOST.into(),
+                });
+            }
+            let _ = TcpStream::connect_timeout(&at, Duration::from_secs(1));
+        }
+    }
+}
+
+impl Shared {
+    /// Fails only when the node has stopped. Then nobody needs to know.
+    fn tell(&self, event: Event) {
+        let _ = self.events.send(event);
+    }
+
+    fn greeting(&self) -> Greeting {
+        let nodes = lock(&self.book).sample(MAX_NODES);
+        Greeting { name: self.name, port: self.port, nodes }
+    }
+
+    fn listen(self: &Arc<Self>, listener: &TcpListener) {
+        loop {
+            let accepted = listener.accept();
+            if self.stopped.load(Ordering::Relaxed) {
+                return;
+            }
+            let Ok((stream, from)) = accepted else {
+                // For example, if too many files are open.
+                thread::sleep(Duration::from_millis(100));
+                continue;
+            };
+            let from = canonical(from);
+            let Some(place) = Place::take(self, group(from.ip())) else { continue };
+            let shared = self.clone();
+            thread::spawn(move || {
+                if let Ok(connection) = greet(stream, false, &shared.genesis, &shared.greeting()) {
+                    shared.converse(from, false, connection);
+                }
+                drop(place);
+            });
+        }
+    }
+
+    /// Reads what a node says until the connection ends.
+    fn converse(&self, node: SocketAddr, we_called: bool, connection: Connection) {
+        let Connection { greeting, flow, mut incoming, outgoing } = connection;
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let writer = thread::spawn(move || outgoing.run());
+        self.tell(Event::Connected { node, we_called, greeting, flow: flow.clone(), id });
+        while !self.stopped.load(Ordering::Relaxed) && flow.wait_handled() {
+            let Ok(message) = incoming.next() else { break };
+            self.tell(Event::Message(id, message));
+        }
+        flow.close();
+        self.tell(Event::Ended(id));
+        // The place of this connection is free only when all of it is gone.
+        let _ = writer.join();
+    }
+}
+
+/// One of the limited places for incoming connections.
+struct Place(Arc<Shared>, Option<Group>);
+
+impl Place {
+    fn take(shared: &Arc<Shared>, group: Option<Group>) -> Option<Self> {
+        let mut incoming = lock(&shared.incoming);
+        let total: usize = incoming.values().sum();
+        let count = incoming.entry(group).or_default();
+        if total >= MAX_INCOMING || group.is_some() && *count >= MAX_INCOMING_IN_GROUP {
+            return None;
+        }
+        *count += 1;
+        Some(Self(shared.clone(), group))
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let mut incoming = lock(&self.0.incoming);
+        if let Some(count) = incoming.get_mut(&self.1) {
+            *count -= 1;
+            if *count == 0 {
+                incoming.remove(&self.1);
+            }
+        }
+    }
+}
+
+struct Timer {
+    every: Duration,
+    next: Instant,
+}
+
+impl Timer {
+    fn new(every: Duration) -> Self {
+        Self { every, next: Instant::now() }
+    }
+
+    fn left(&self) -> Duration {
+        self.next.saturating_duration_since(Instant::now())
+    }
+
+    fn is_due(&mut self) -> bool {
+        let is_due = self.left().is_zero();
+        if is_due {
+            self.next = Instant::now() + self.every;
+        }
+        is_due
+    }
+}
+
+fn now_ms() -> u64 {
+    let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+}
