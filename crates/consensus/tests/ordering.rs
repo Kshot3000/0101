@@ -139,6 +139,19 @@ fn check_against_reference(graph: &Graph) {
         }
         check_order(&dag, &place);
     }
+
+    let current: Set =
+        std::iter::successors((0..graph.len()).find(|&n| id(n) == dag.selected_tip()), |&n| {
+            (n > 0).then(|| reference.selected_parent[n])
+        })
+        .collect();
+    for n in 0..graph.len() {
+        let mut fork = n;
+        while !current.contains(&fork) {
+            fork = reference.selected_parent[fork];
+        }
+        assert_eq!(dag.fork_of(&id(n)), Some(id(fork)));
+    }
 }
 
 /// Within a merge set, nothing may come before a block it builds on.

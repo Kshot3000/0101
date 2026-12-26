@@ -375,7 +375,7 @@ impl<P: Pow> Node<P> {
         // From now on, its messages can be read.
         peer.flow.set_handled();
         self.peers.insert(id, peer);
-        self.hub.connect(id, now_ms())?;
+        self.hub.connect(id, we_called, now_ms())?;
         self.carry_out();
         Ok(())
     }
@@ -662,11 +662,11 @@ impl Place {
     fn take(shared: &Arc<Shared>, group: Option<Group>) -> Option<Self> {
         let mut incoming = lock(&shared.incoming);
         let total: usize = incoming.values().sum();
-        let count = incoming.entry(group).or_default();
-        if total >= MAX_INCOMING || group.is_some() && *count >= MAX_INCOMING_IN_GROUP {
+        let count = incoming.get(&group).copied().unwrap_or(0);
+        if total >= MAX_INCOMING || group.is_some() && count >= MAX_INCOMING_IN_GROUP {
             return None;
         }
-        *count += 1;
+        incoming.insert(group, count + 1);
         Some(Self(shared.clone(), group))
     }
 }

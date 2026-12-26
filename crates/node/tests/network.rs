@@ -116,7 +116,7 @@ impl Net {
         self.links.insert(ends[0], ends[1]);
         self.links.insert(ends[1], ends[0]);
         for (node, name) in ends {
-            self.nodes[node].connect(name, self.now).unwrap();
+            self.nodes[node].connect(name, node == a, self.now).unwrap();
             self.collect(node);
         }
     }
@@ -349,7 +349,7 @@ fn nodes_help_others_with_old_history() {
     // To someone far behind, a node also names old blocks. Otherwise it would
     // be told everything since genesis.
     let (now, node) = (net.now, &mut net.nodes[0]);
-    node.connect(1_000, now).unwrap();
+    node.connect(1_000, true, now).unwrap();
     let [Action::Send(1_000, question)] = &node.take_actions()[..] else { panic!() };
     let Ok(Message::GetIds { known }) = Message::from_bytes(question) else { panic!() };
     let dag = node.chain().headers().dag();
@@ -512,7 +512,7 @@ impl Lab {
             lab.hub.submit_block(Block::clone(block), lab.now).unwrap();
         }
         for id in 1..=peers {
-            lab.hub.connect(id, lab.now).unwrap();
+            lab.hub.connect(id, true, lab.now).unwrap();
             lab.tell(id, Message::Ids { ids: vec![], more: false });
         }
         assert_eq!(lab.hub.is_caught_up(), peers > 0);
@@ -657,7 +657,7 @@ fn whoever_does_not_deliver_is_replaced() {
     // Both offer the same blocks, but the first one never sends any.
     let mut lab = Lab::new(&[], 0);
     for id in [1, 2] {
-        lab.hub.connect(id, lab.now).unwrap();
+        lab.hub.connect(id, true, lab.now).unwrap();
         lab.tell(id, Message::Ids { ids: ids(&blocks), more: false });
     }
     let mut expelled = None;
@@ -721,7 +721,7 @@ fn whoever_does_not_deliver_is_replaced() {
 fn a_list_that_leaves_out_blocks_leads_nowhere() {
     let blocks = chain(6);
     let mut lab = Lab::new(&[], 0);
-    lab.hub.connect(1, lab.now).unwrap();
+    lab.hub.connect(1, true, lab.now).unwrap();
     let gap = [&ids(&blocks[..2])[..], &ids(&blocks[3..])].concat();
     lab.tell(1, Message::Ids { ids: gap, more: false });
     for block in [&blocks[..2], &blocks[3..]].concat() {
@@ -736,7 +736,7 @@ fn a_list_that_leaves_out_blocks_leads_nowhere() {
 fn nothing_is_missed_while_catching_up() {
     let blocks = chain(3);
     let mut lab = Lab::new(&[], 0);
-    lab.hub.connect(1, lab.now).unwrap();
+    lab.hub.connect(1, true, lab.now).unwrap();
     lab.said();
     lab.tell(1, announcement(&blocks[2]));
     assert_eq!(lab.said(), []);
@@ -765,6 +765,74 @@ fn a_forged_payment_costs_the_connection() {
     lab.tell(1, Message::Payment(payment));
     assert!(lab.said().contains(&(1, Err(Reason::BadPayment))));
     assert!(lab.hub.pool().is_empty());
+}
+
+/// Whoever is quick to send a forged copy must not keep the real one away.
+#[test]
+fn a_forged_payment_does_not_displace_the_real_one() {
+    let rewards = chain(COINBASE_MATURITY + 5);
+    let mut lab = Lab::new(&rewards, 2);
+    let payment = pay(rewards[0].header.id());
+    let mut forged = payment.clone();
+    let Witness::Primary { signature, .. } = &mut forged.witnesses[0] else { unreachable!() };
+    signature[0] ^= 1;
+    for id in [1, 2] {
+        lab.tell(id, Message::HavePayments(vec![payment.txid()]));
+    }
+    lab.tell(1, Message::Payment(forged));
+    lab.said();
+    lab.wait(200);
+    assert_eq!(lab.said(), [(2, Ok(Message::GetPayments(vec![payment.txid()])))]);
+    lab.tell(2, Message::Payment(payment));
+    assert_eq!(lab.hub.pool().len(), 1);
+}
+
+/// New blocks that miss payments wait in memory. Their headers are cheap to make
+/// up, because only the slow mining hash shows that they are false.
+#[test]
+fn few_unfinished_blocks_are_kept() {
+    let blocks = chain(1);
+    let mut lab = Lab::new(&blocks, 1);
+    for number in 0..100 {
+        let mut message = announcement(&mine(&lab.hub, number, lab.now));
+        let Message::NewBlock { payments, .. } = &mut message else { unreachable!() };
+        payments.push(Hash256([5; 32]));
+        lab.tell(1, message);
+    }
+    let said = lab.said();
+    let unfinished =
+        said.iter().filter(|(_, what)| matches!(what, Ok(Message::GetBlockPayments { .. })));
+    assert_eq!(unfinished.count(), 8);
+    // The others are fetched whole, which has a limit of its own.
+    let whole = said.iter().filter(|(_, what)| matches!(what, Ok(Message::GetBlocks(_))));
+    assert_eq!(whole.count(), 92);
+}
+
+/// Others choose whether to call us. By never finishing, they could otherwise
+/// stop us from mining and from forgetting old headers.
+#[test]
+fn callers_cannot_make_a_node_look_behind() {
+    let mut lab = Lab::new(&chain(3), 0);
+    for id in 1..=20 {
+        lab.hub.connect(id, id == 1, lab.now).unwrap();
+    }
+    assert!(!lab.hub.is_caught_up());
+    lab.tell(1, Message::Ids { ids: vec![], more: false });
+    assert!(lab.hub.is_caught_up());
+    // Without nodes that we chose, most of the others have to do.
+    lab.hub.disconnect(1, lab.now).unwrap();
+    assert!(!lab.hub.is_caught_up());
+    for id in 2..=12 {
+        lab.tell(id, Message::Ids { ids: vec![], more: false });
+    }
+    assert!(lab.hub.is_caught_up());
+}
+
+/// Questions can wait in memory, so they must be short.
+#[test]
+fn questions_are_short() {
+    let long = Message::GetIds { known: vec![Hash256::default(); 101] };
+    assert!(Message::from_bytes(&long.to_bytes()).is_err());
 }
 
 /// A payment can be signed in many ways. If ours differs from the one in a
@@ -939,7 +1007,7 @@ fn liars_cannot_hold_up_a_new_node() {
     let mut lab = Lab::new(&[], 0);
     const HONEST: PeerId = 9;
     for id in 1..=HONEST {
-        lab.hub.connect(id, lab.now).unwrap();
+        lab.hub.connect(id, true, lab.now).unwrap();
         let list = match id {
             HONEST => ids(&blocks[..2_000]),
             _ => made_up(&mut random, 1_000),
@@ -1002,7 +1070,7 @@ fn floods_of_junk_do_not_stop_the_network() {
         while attackers.len() < 25 {
             next_name += 1;
             let node = attackers.len() % 5;
-            net.nodes[node].connect(next_name, net.now).unwrap();
+            net.nodes[node].connect(next_name, false, net.now).unwrap();
             let nothing = Message::Ids { ids: vec![], more: false };
             net.nodes[node].receive(next_name, &nothing.to_bytes(), net.now).unwrap();
             attackers.push((node, next_name));

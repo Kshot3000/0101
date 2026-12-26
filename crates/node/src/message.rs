@@ -12,6 +12,9 @@ use zero1_core::{
 
 /// How many ids fit in a message.
 pub const MAX_IDS: usize = 2_500;
+/// How many blocks a node names to find out what it is missing. Honest nodes need
+/// fewer than 70. Many such questions can wait in memory at once.
+const MAX_LANDMARKS: usize = 100;
 /// Each payment has at least one input and one output.
 const MAX_PAYMENTS: usize = MAX_BLOCK_COINS / 2;
 
@@ -124,7 +127,7 @@ impl Decode for Message {
     fn decode(input: &mut Reader<'_>) -> Result<Self, DecodeError> {
         Ok(match u8::decode(input)? {
             0 => Self::Ping,
-            1 => Self::GetIds { known: input.list(MAX_IDS)? },
+            1 => Self::GetIds { known: input.list(MAX_LANDMARKS)? },
             2 => Self::Ids {
                 ids: input.list(MAX_IDS)?,
                 more: match u8::decode(input)? {
