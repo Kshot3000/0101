@@ -202,7 +202,9 @@ fn a_new_node_needs_only_the_recent_blocks() {
                 error => error,
             };
             assert!(matches!(result, Err(FirstSyncError::WrongCoins)), "{pages}");
-            assert!(sync.next_coins().unwrap() <= from);
+            // Good parts before the mistake may stay.
+            let last = state_key(&page.coins.last().unwrap().0);
+            assert!(sync.next_coins().unwrap() <= last);
         }
         let from = sync.next_coins().unwrap();
         sync.add_coins(&source.snapshot_coins(&start, &from, 5_000).unwrap().unwrap()).unwrap();
