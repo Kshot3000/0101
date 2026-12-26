@@ -18,7 +18,7 @@ Items are built in order. Each one is finished when its tests pass in CI and it 
 - [x] Block and state storage on disk that survives a crash, updating the hash of the unspent coins without rereading them all
 - [x] Limit how many new coins a block can create, so that a flood of tiny payments cannot overwhelm home computers
 - [x] Pool of waiting payments, with fee rules
-- [ ] Encrypted connections between nodes using ML-KEM-1024
+- [x] Encrypted connections between nodes using ML-KEM-1024
 - [ ] Sharing blocks and payments, and catching up after being offline
 - [ ] Node program with a local control interface
 - [ ] Keep only recent block headers in memory, so that memory use does not grow with the chain

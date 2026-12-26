@@ -39,6 +39,7 @@ pub enum Domain {
     StateKey,
     StateLeaf,
     StateNode,
+    LinkKeys,
 }
 
 impl Domain {
@@ -59,6 +60,7 @@ impl Domain {
             Self::StateKey => b"0101/state-key",
             Self::StateLeaf => b"0101/state-leaf",
             Self::StateNode => b"0101/state-node",
+            Self::LinkKeys => b"0101/link-keys",
         }
     }
 }
