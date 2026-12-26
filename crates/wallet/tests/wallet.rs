@@ -326,6 +326,26 @@ fn refused_payments_leave_no_trace() {
 /// A node forgets waiting payments when it stops, and a payment can be undone
 /// when another chain wins. The wallet sends it again both times.
 #[test]
+fn a_payment_that_could_not_be_saved_is_never_sent() {
+    let files = Files::new();
+    let (mut wallet, mut node, shop) = rich(&files);
+    let view = wallet.update(&mut node).unwrap();
+    let plan = wallet.plan(&view, Target::Pay(read(&shop), units(COIN)), 1).unwrap();
+    // Stands for a full disk.
+    let obstacle = files.path("rich.json.new");
+    fs::create_dir(&obstacle).unwrap();
+    assert!(matches!(wallet.pay(&mut node, plan, read(&shop)), Err(Error::File(_))));
+    fs::remove_dir(&obstacle).unwrap();
+
+    // Its owner heard that it did not work, so it must not happen later.
+    let after = wallet.update(&mut node).unwrap();
+    assert!(wallet.sent().is_empty() && node.hub.pool().is_empty());
+    assert_eq!(after.balance(), view.balance());
+    let id = pay(&mut wallet, &mut node, &shop, 1).unwrap();
+    assert_eq!(state(&wallet, &id), State::Waiting);
+}
+
+#[test]
 fn forgotten_and_undone_payments_are_sent_again() {
     let files = Files::new();
     let (mut wallet, mut node, nobody) = rich(&files);
