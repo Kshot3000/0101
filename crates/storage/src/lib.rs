@@ -11,9 +11,11 @@ mod state;
 mod tables;
 #[cfg(test)]
 mod tests;
+
+pub use state::DiskView;
 mod tree;
 
-use std::{path::Path, sync::Arc};
+use std::{collections::HashSet, path::Path, sync::Arc};
 
 use redb::{Builder, Database, ReadableDatabase, ReadableTable, StorageBackend, WriteTransaction};
 use thiserror::Error;
@@ -26,14 +28,14 @@ use zero1_core::{
     block::{Block, BlockError, BlockHeader},
     encoding::{Decode, DecodeError, Encode},
     hash::Hash256,
-    state_root::state_key,
-    transaction::OutPoint,
-    utxo::UtxoEntry,
+    transaction::{OutPoint, Transaction},
+    utxo::{UtxoEntry, UtxoView},
+    validation::SpendContext,
 };
 
 use crate::{
     state::{DiskBlocks, DiskState, Failure},
-    tables::{BLOCKS, FORMAT, HEADERS, META, ROOTS, UTXOS, decode_utxo, get_meta, set_meta},
+    tables::{BLOCKS, FORMAT, HEADERS, META, ROOTS, UTXOS, get_meta, set_meta},
 };
 
 #[derive(Debug, Error)]
@@ -208,9 +210,46 @@ impl Chain {
 
     /// An unspent output, as seen from the tip.
     pub fn utxo(&self, outpoint: &OutPoint) -> Result<Option<UtxoEntry>, StorageError> {
-        let table = self.db.begin_read()?.open_table(UTXOS)?;
-        let Some(bytes) = table.get(state_key(outpoint).0)? else { return Ok(None) };
-        Ok(Some(decode_utxo(bytes.value())?.1))
+        self.with_utxos(|utxos| utxos.get(outpoint))
+    }
+
+    /// Runs `action` on the unspent outputs as seen from the tip.
+    pub fn with_utxos<T>(&self, action: impl FnOnce(&DiskView) -> T) -> Result<T, StorageError> {
+        let view = DiskView::new(self.db.begin_read()?.open_table(UTXOS)?);
+        let result = action(&view);
+        view.check()?;
+        Ok(result)
+    }
+
+    /// What the next payments are checked against, apart from the unspent
+    /// outputs.
+    pub fn next_context(&self) -> SpendContext {
+        let dag = self.headers.dag();
+        let position = dag.placement(&dag.selected_tip()).map_or(0, |place| place.blue_score);
+        SpendContext {
+            network: self.genesis.network(),
+            position: position + 1,
+            primary_keys_enabled: true,
+        }
+    }
+
+    /// The payments that `change` undid, in the order in which they had taken
+    /// effect. Some may have taken effect again since.
+    pub fn undone_payments(&self, change: &Change) -> Result<Vec<Transaction>, StorageError> {
+        let missing = StorageError::Damaged("a block is missing");
+        let mut payments = Vec::new();
+        for step in change.undone.iter().rev() {
+            let ids: HashSet<_> = step.payments.iter().collect();
+            let Some(placement) = self.headers.dag().placement(&step.block) else {
+                return Err(missing);
+            };
+            for id in placement.order.iter().filter(|id| **id != self.genesis.id()) {
+                let Some(block) = self.block(id)? else { return Err(missing) };
+                payments
+                    .extend(block.payments.iter().filter(|tx| ids.contains(&tx.txid())).cloned());
+            }
+        }
+        Ok(payments)
     }
 
     /// See [`ChainState::root_at`].

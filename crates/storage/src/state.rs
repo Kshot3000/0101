@@ -2,7 +2,7 @@
 
 use std::{cell::RefCell, collections::BTreeSet, sync::Arc};
 
-use redb::{ReadableTable, Table, WriteTransaction};
+use redb::{ReadOnlyTable, ReadableTable, Table, WriteTransaction};
 use zero1_consensus::state::{Applied, BlockSource, StateStore};
 use zero1_core::{
     block::Block,
@@ -67,6 +67,38 @@ impl BlockSource for DiskBlocks<'_> {
     }
 }
 
+/// The unspent outputs as they were at one moment, while the chain moves on.
+pub struct DiskView {
+    utxos: ReadOnlyTable<[u8; 32], &'static [u8]>,
+    failure: Failure,
+}
+
+impl DiskView {
+    pub(crate) fn new(utxos: ReadOnlyTable<[u8; 32], &'static [u8]>) -> Self {
+        Self { utxos, failure: Failure::default() }
+    }
+
+    pub(crate) fn check(self) -> Result<(), StorageError> {
+        self.failure.check()
+    }
+}
+
+impl UtxoView for DiskView {
+    fn get(&self, outpoint: &OutPoint) -> Option<UtxoEntry> {
+        self.failure.catch(read_utxo(&self.utxos, outpoint))?
+    }
+}
+
+fn read_utxo(
+    utxos: &impl ReadableTable<[u8; 32], &'static [u8]>,
+    outpoint: &OutPoint,
+) -> Result<Option<UtxoEntry>, StorageError> {
+    match utxos.get(state_key(outpoint).0)? {
+        Some(bytes) => Ok(Some(decode_utxo(bytes.value())?.1)),
+        None => Ok(None),
+    }
+}
+
 pub struct DiskState<'t> {
     meta: Table<'t, &'static str, &'static [u8]>,
     utxos: Bytes<'t>,
@@ -113,11 +145,7 @@ impl<'t> DiskState<'t> {
 
 impl UtxoView for DiskState<'_> {
     fn get(&self, outpoint: &OutPoint) -> Option<UtxoEntry> {
-        let read = || match self.utxos.get(state_key(outpoint).0)? {
-            Some(bytes) => Ok(Some(decode_utxo(bytes.value())?.1)),
-            None => Ok(None),
-        };
-        self.failure.catch(read())?
+        self.failure.catch(read_utxo(&self.utxos, outpoint))?
     }
 }
 

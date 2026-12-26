@@ -100,6 +100,8 @@ The reward starts at 84 coins per block and halves every 125 million rewarded bl
 - **The cap holds.** With 8 decimal places, rounding leaves the final total at 20,999,999,981.25 coins, just under 21 billion.
 - **No premine.** Every coin is mined, which fits the goal that anyone can take part. The alternative is to send about 5% of rewards to a public development fund. That would pay for audits, but it adds a trusted party.
 - **Fees matter later.** As rewards shrink, miners depend on fees, as on Bitcoin.
+- **A small minimum fee.** Nodes pass on an ordinary payment only if it pays at least about 0.0015 coins. Filling every block for a day would cost about 17,000 coins, or 0.24% of what is mined in a day at first. This is a default of the node software, not a rule of the chain, so it can change with the value of a coin.
+- **Miners choose at random.** Payments with higher fees are more likely to be picked first, but not certain to be. Otherwise blocks mined at the same moment would contain the same payments and waste their room.
 
 ## Risks
 

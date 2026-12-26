@@ -1,0 +1,22 @@
+[package]
+name = "zero1-pool"
+description = "Payments that wait to be mined into 0101 blocks, with fee rules"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+thiserror = "2.0.24"
+zero1-consensus = { version = "0.1.0", path = "../consensus" }
+zero1-core = { version = "0.1.0", path = "../core" }
+
+[dev-dependencies]
+proptest = "1.12.0"
+tempfile = "3.27.0"
+zero1-storage = { version = "0.1.0", path = "../storage" }
