@@ -1,6 +1,13 @@
 //! Every engine, mode and platform must compute exactly the same hashes.
 
-use std::{fs, sync::Arc, thread};
+use std::{
+    fs,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    thread,
+};
 
 use zero1_core::{
     block::{BLOCK_VERSION, BlockError, BlockHeader},
@@ -43,7 +50,10 @@ fn light_portable() {
 #[test]
 fn fast_native() {
     let threads = thread::available_parallelism().map_or(1, usize::from);
-    let dataset = Arc::new(Dataset::new(&cache(Engine::Native), threads).unwrap());
+    let begun = AtomicUsize::new(0);
+    let begin = || _ = begun.fetch_add(1, Ordering::Relaxed);
+    let dataset = Arc::new(Dataset::new(&cache(Engine::Native), threads, begin).unwrap());
+    assert_eq!(begun.into_inner(), threads);
     thread::scope(|scope| {
         for _ in 0..2 {
             scope.spawn(|| check(&mut Vm::fast(dataset.clone()).unwrap()));

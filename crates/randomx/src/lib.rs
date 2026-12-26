@@ -95,8 +95,9 @@ unsafe impl Sync for Dataset {}
 
 impl Dataset {
     /// Expands a cache with the given number of threads. The cache is no
-    /// longer needed afterwards.
-    pub fn new(cache: &Cache, threads: usize) -> Result<Self, Error> {
+    /// longer needed afterwards. Each thread first calls `begin`, for example
+    /// to change its priority, which not every system passes on to new threads.
+    pub fn new(cache: &Cache, threads: usize, begin: impl Fn() + Sync) -> Result<Self, Error> {
         // SAFETY: failure is reported as null.
         let raw = unsafe { ffi::randomx_alloc_dataset(0) };
         let dataset =
@@ -110,8 +111,9 @@ impl Dataset {
         let share = items.div_ceil(threads);
         thread::scope(|scope| {
             for start in (0..items).step_by(share as usize) {
-                let (dataset, count) = (&dataset, share.min(items - start));
+                let (dataset, begin, count) = (&dataset, &begin, share.min(items - start));
                 scope.spawn(move || {
+                    begin();
                     // SAFETY: both pointers are live, the cache is only read,
                     // and each thread writes its own range within bounds.
                     unsafe {

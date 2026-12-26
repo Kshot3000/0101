@@ -559,6 +559,10 @@ impl<P: Pow> Node<P> {
 
     fn submit_block(&mut self, block: zero1_core::block::Block) -> Result<Reply, StorageError> {
         let id = block.header.id();
+        // A miner whose connection broke cannot know whether the block arrived.
+        if self.hub.chain().contains(&id)? {
+            return Ok(to_reply(&id.to_string()));
+        }
         match self.hub.submit_block(block, now_ms()) {
             Ok(()) => Ok(to_reply(&id.to_string())),
             Err(AddError::Storage(error)) => Err(error),

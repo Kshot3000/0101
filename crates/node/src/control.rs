@@ -370,7 +370,8 @@ impl Client {
                 io::ErrorKind::NotFound => ClientError::NotRunning,
                 _ => error.into(),
             })?;
-        let file: ControlFile = serde_json::from_str(&text).map_err(|_| ClientError::Unreadable)?;
+        // A node that is just starting may not have written all of it yet.
+        let file: ControlFile = serde_json::from_str(&text).map_err(|_| ClientError::NotRunning)?;
         // A node that was stopped by force leaves the file behind.
         let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, file.port))
             .map_err(|_| ClientError::NotRunning)?;

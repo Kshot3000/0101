@@ -13,6 +13,7 @@ use std::{
 use tempfile::TempDir;
 use zero1_consensus::genesis::Genesis;
 use zero1_core::{keys::Seed, network::Network};
+use zero1_miner::{Event, Miner, Mode, Settings};
 use zero1_node::{Config, MiningKeys, Node, control::Client};
 use zero1_storage::StorageError;
 
@@ -140,6 +141,34 @@ fn the_program_mines_for_a_node() {
     drop(miners);
     a.stop();
     b.stop();
+}
+
+#[test]
+fn a_lost_connection_is_no_reason_to_worry() {
+    let folder = TempDir::new().unwrap();
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis();
+    let node = Running::start(folder.path(), now as u64, &[]);
+    let mut miner = Miner::new(Settings {
+        node: folder.path().to_owned(),
+        address: Seed::from_bytes([1; 32]).derive(0).address().to_text(Network::Local),
+        threads: 1,
+        mode: Mode::Light,
+        alone: false,
+    })
+    .unwrap();
+    let mut events = Vec::new();
+    let mut steps = |miner: &mut Miner, count| {
+        (0..count).for_each(|_| miner.step(&mut |event| events.push(event)).unwrap());
+        std::mem::take(&mut events)
+    };
+    let waiting = Event::Behind { has_connections: false };
+    assert_eq!(steps(&mut miner, 2), [waiting]);
+    // The node is back before anyone could notice.
+    node.stop();
+    let node = Running::start(folder.path(), now as u64, &[]);
+    assert_eq!(steps(&mut miner, 3), []);
+    node.stop();
+    assert_eq!(steps(&mut miner, 3), [Event::NoNode]);
 }
 
 #[test]
