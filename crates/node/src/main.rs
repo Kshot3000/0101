@@ -28,10 +28,19 @@ Options:
                       connections.
   --connect <node>    Stay connected to this node, such as 192.168.1.5:10101.
                       Can be given more than once.
+  --keep-signatures <days>
+                      Discard the signatures of payments that are older than
+                      this. They take up most of the disk space, but new nodes
+                      still need them, and can then not get old blocks from
+                      this one. The file does not shrink, but the space is used
+                      again. Default: keep all.
   --control-port <n>  The port for wallets and miners on this computer.
                       By default, the system picks a free one.
 
 Pressing Ctrl+C is safe too. The node continues from its last saved block.";
+
+/// The network aims for one block per second.
+const BLOCKS_PER_DAY: u64 = 24 * 60 * 60;
 
 fn main() -> ExitCode {
     match run(env::args().skip(1)) {
@@ -49,7 +58,7 @@ fn run(mut arguments: impl Iterator<Item = String>) -> Result<(), Error> {
     let mut words = Vec::new();
     let (mut folder, mut start, mut connect) = (None, None, Vec::new());
     let mut listen: Option<SocketAddr> = Some(([127, 0, 0, 1], 10_101).into());
-    let mut control_port = 0;
+    let (mut control_port, mut keep_signatures) = (0, None);
     while let Some(argument) = arguments.next() {
         let mut value = || arguments.next().ok_or(format!("{argument} needs a value"));
         match argument.as_str() {
@@ -68,6 +77,13 @@ fn run(mut arguments: impl Iterator<Item = String>) -> Result<(), Error> {
                 listen = if value == "none" { None } else { Some(parse(&value, "address")?) };
             }
             "--connect" => connect.push(parse(&value()?, "node")?),
+            "--keep-signatures" => {
+                let days: u64 = parse(&value()?, "number of days")?;
+                if days == 0 {
+                    return Err("signatures have to be kept for at least one day".into());
+                }
+                keep_signatures = Some(days.saturating_mul(BLOCKS_PER_DAY));
+            }
             "--control-port" => control_port = parse(&value()?, "port")?,
             option if option.starts_with('-') => {
                 return Err(format!("unknown option {option}. Try --help").into());
@@ -86,7 +102,15 @@ fn run(mut arguments: impl Iterator<Item = String>) -> Result<(), Error> {
         [] | ["run"] => {
             let start_ms = start_time(&folder, start)?;
             let genesis = Genesis::new(Network::Local, start_ms, "")?;
-            let config = Config { folder, genesis, listen, control_port, connect, verbose: true };
+            let config = Config {
+                folder,
+                genesis,
+                listen,
+                control_port,
+                connect,
+                keep_signatures,
+                verbose: true,
+            };
             let folder = config.folder.clone();
             let node = Node::start(config, MiningKeys::default())?;
             println!("0101 node on the local network that started at {start_ms}");

@@ -56,6 +56,9 @@ pub enum Message {
     HavePayments(Vec<Hash256>),
     GetPayments(Vec<Hash256>),
     Payment(Transaction),
+    /// Answers `GetBlocks` for a block that the node does not have, usually
+    /// because it has discarded the signatures.
+    NoBlock(Hash256),
 }
 
 impl Message {
@@ -92,6 +95,7 @@ impl Encode for Message {
             Self::HavePayments(_) => 9,
             Self::GetPayments(_) => 10,
             Self::Payment(_) => 11,
+            Self::NoBlock(_) => 12,
         };
         tag.encode(out);
         match self {
@@ -119,6 +123,7 @@ impl Encode for Message {
                 encode_list(payments, out);
             }
             Self::Payment(payment) => payment.encode(out),
+            Self::NoBlock(id) => id.encode(out),
         }
     }
 }
@@ -155,6 +160,7 @@ impl Decode for Message {
             9 => Self::HavePayments(input.list(MAX_IDS)?),
             10 => Self::GetPayments(input.list(MAX_IDS)?),
             11 => Self::Payment(Transaction::decode(input)?),
+            12 => Self::NoBlock(Hash256::decode(input)?),
             _ => return Err(DecodeError::Invalid("message kind")),
         })
     }

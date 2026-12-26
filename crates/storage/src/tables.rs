@@ -4,15 +4,16 @@
 use redb::{ReadableTable, Table, TableDefinition};
 use zero1_core::{
     address::Address,
-    encoding::{Decode, DecodeError, Encode},
-    transaction::OutPoint,
+    block::{Block, MAX_BLOCK_COINS},
+    encoding::{Decode, DecodeError, Encode, Reader, encode_list},
+    transaction::{MAX_WITNESSES, OutPoint, Transaction, Witness},
     utxo::UtxoEntry,
 };
 
 use crate::StorageError;
 
 /// Goes up whenever the tables change.
-pub const FORMAT: u32 = 3;
+pub const FORMAT: u32 = 4;
 
 type Id = [u8; 32];
 /// An encoded address.
@@ -31,8 +32,14 @@ pub const HISTORY: TableDefinition<u64, Id> = TableDefinition::new("history");
 pub const CHAIN: TableDefinition<u64, u64> = TableDefinition::new("chain");
 /// The positions of the blocks in [`CHAIN`], by id.
 pub const POSITIONS: TableDefinition<Id, u64> = TableDefinition::new("positions");
-/// Whole blocks by id.
+/// Blocks without their signatures, by id.
 pub const BLOCKS: TableDefinition<Id, &[u8]> = TableDefinition::new("blocks");
+/// The signatures of all payments in a block, by its id. Blocks without payments
+/// have no entry, and neither have those whose signatures were discarded.
+pub const SIGNATURES: TableDefinition<Id, &[u8]> = TableDefinition::new("signatures");
+/// The blocks in [`SIGNATURES`], numbered in the order in which they arrived,
+/// and their positions. Unlike [`HISTORY`], this has those that were never merged.
+pub const SIGNED: TableDefinition<u64, (Id, u64)> = TableDefinition::new("signed");
 /// Unspent outputs, each with its [`OutPoint`], by
 /// [`zero1_core::state_root::state_key`]. So each branch of the state tree is one
 /// range of keys.
@@ -70,4 +77,74 @@ pub fn owner(address: &Address) -> Owner {
 
 pub fn decode_utxo(bytes: &[u8]) -> Result<(OutPoint, UtxoEntry), DecodeError> {
     Decode::from_bytes(bytes)
+}
+
+/// Those of one payment.
+struct Signatures(Vec<Witness>);
+
+/// Those of all payments in a block.
+struct BlockSignatures(Vec<Signatures>);
+
+impl Encode for Signatures {
+    fn encode(&self, out: &mut Vec<u8>) {
+        encode_list(&self.0, out);
+    }
+}
+
+impl Decode for Signatures {
+    fn decode(input: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        Ok(Self(input.list(MAX_WITNESSES)?))
+    }
+}
+
+impl Encode for BlockSignatures {
+    fn encode(&self, out: &mut Vec<u8>) {
+        encode_list(&self.0, out);
+    }
+}
+
+impl Decode for BlockSignatures {
+    fn decode(input: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        Ok(Self(input.list(MAX_BLOCK_COINS)?))
+    }
+}
+
+/// Stores a block, with its signatures apart. Returns whether it has any.
+pub fn put_block(
+    blocks: &mut Table<Id, &'static [u8]>,
+    signatures: &mut Table<Id, &'static [u8]>,
+    id: &Id,
+    block: &Block,
+) -> Result<bool, StorageError> {
+    let mut block = block.clone();
+    let take = |payment: &mut Transaction| Signatures(std::mem::take(&mut payment.witnesses));
+    let taken = BlockSignatures(block.payments.iter_mut().map(take).collect());
+    blocks.insert(id, block.to_bytes().as_slice())?;
+    if taken.0.is_empty() {
+        return Ok(false);
+    }
+    signatures.insert(id, taken.to_bytes().as_slice())?;
+    Ok(true)
+}
+
+/// A block with its signatures. `None` if it or they are not there.
+pub fn get_block(
+    blocks: &impl ReadableTable<Id, &'static [u8]>,
+    signatures: &impl ReadableTable<Id, &'static [u8]>,
+    id: &Id,
+) -> Result<Option<Block>, StorageError> {
+    let Some(bytes) = blocks.get(id)? else { return Ok(None) };
+    let mut block = Block::from_bytes(bytes.value())?;
+    if block.payments.is_empty() {
+        return Ok(Some(block));
+    }
+    let Some(bytes) = signatures.get(id)? else { return Ok(None) };
+    let found = BlockSignatures::from_bytes(bytes.value())?.0;
+    if found.len() != block.payments.len() {
+        return Err(StorageError::Damaged("signatures do not fit their block"));
+    }
+    for (payment, Signatures(witnesses)) in block.payments.iter_mut().zip(found) {
+        payment.witnesses = witnesses;
+    }
+    Ok(Some(block))
 }

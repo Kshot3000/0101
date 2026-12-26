@@ -85,6 +85,9 @@ pub struct Config {
     pub control_port: u16,
     /// Nodes to stay connected to.
     pub connect: Vec<SocketAddr>,
+    /// Discards signatures of blocks that are more than this many positions, so
+    /// about this many seconds, behind the tip. `None` keeps all.
+    pub keep_signatures: Option<u64>,
     /// Whether to print what happens.
     pub verbose: bool,
 }
@@ -189,7 +192,8 @@ impl<P: Pow> Node<P> {
         let folder_error = |error| NodeError::Folder(config.folder.clone(), error);
         fs::create_dir_all(&config.folder).map_err(folder_error)?;
         // This also makes sure that no other node uses the folder.
-        let chain = Chain::open(config.folder.join("chain.redb"), config.genesis.clone())?;
+        let mut chain = Chain::open(config.folder.join("chain.redb"), config.genesis.clone())?;
+        chain.keep_signatures(config.keep_signatures);
 
         let mut book = Book::new(config.genesis.network() == Network::Local);
         match fs::read_to_string(config.folder.join(NODES_FILE)) {

@@ -367,6 +367,7 @@ fn run_node(folder: &Path, state: &Shared, stop: &Arc<AtomicBool>, wake: &Wake) 
                 listen: None,
                 control_port: 0,
                 connect: Vec::new(),
+                keep_signatures: None,
                 verbose: false,
             };
             Node::start(config, MiningKeys::default()).map_err(|error| error.to_string())
