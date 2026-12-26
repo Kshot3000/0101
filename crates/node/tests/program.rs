@@ -258,7 +258,9 @@ fn a_greedy_node_cannot_stop_the_others() {
         while sender.send(&question).is_ok() {}
         start.elapsed()
     });
-    for number in 1..200 {
+    // The others are still served. Only a few blocks, because saving them on a
+    // slow disk would hold up the greedy node too.
+    for number in 1..10 {
         mine(&mut node.client, &address, number, &FreePow);
     }
     wait_for(&mut node.client, "the greedy node to be dropped", |s| s.peers.is_empty());
