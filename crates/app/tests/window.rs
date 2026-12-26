@@ -195,7 +195,8 @@ fn people_can_do_everything() {
     let friend = Seed::from_bytes([9; 32]).derive(0).address().to_text(Network::Local);
     mine(&mut client, &friend, COINBASE_MATURITY);
     window.wait_to_see("252 coins");
-    assert!(window.sees("1,003 blocks"));
+    // This comes from another thread than the coins.
+    window.wait_to_see("1,003 blocks");
 
     // Mistakes are explained, and nothing is sent.
     window.press("Send");
