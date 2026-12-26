@@ -254,14 +254,16 @@ fn a_greedy_node_cannot_stop_the_others() {
     wait_for(&mut node.client, "the greedy node", |s| s.peers.len() == 1);
     let question = Message::GetBlocks(vec![block.header.id(); 16]).to_bytes();
     let start = Instant::now();
-    let greedy = thread::spawn(move || while sender.send(&question).is_ok() {});
+    let greedy = thread::spawn(move || {
+        while sender.send(&question).is_ok() {}
+        start.elapsed()
+    });
     for number in 1..200 {
         mine(&mut node.client, &address, number, &FreePow);
     }
     wait_for(&mut node.client, "the greedy node to be dropped", |s| s.peers.is_empty());
     // Not only because it never answers, which takes 20 seconds.
-    assert!(start.elapsed() < Duration::from_secs(15));
-    greedy.join().unwrap();
+    assert!(greedy.join().unwrap() < Duration::from_secs(15));
     node.stop();
 }
 
