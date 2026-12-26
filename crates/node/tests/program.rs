@@ -78,15 +78,20 @@ impl Running {
     }
 }
 
+/// Slow disks may take minutes for a thousand blocks, so this gives up only when
+/// no block has arrived for a long time.
 fn wait_for(client: &mut Client, what: &str, is_done: impl Fn(&Status) -> bool) -> Status {
-    let start = Instant::now();
+    let (mut last_change, mut blocks) = (Instant::now(), 0);
     loop {
         let status = client.status().unwrap();
         if is_done(&status) {
             return status;
         }
+        if status.blocks != blocks {
+            (last_change, blocks) = (Instant::now(), status.blocks);
+        }
         assert!(
-            start.elapsed() < Duration::from_secs(60),
+            last_change.elapsed() < Duration::from_secs(60),
             "waited too long for {what}: {status:?}"
         );
         thread::sleep(Duration::from_millis(20));
