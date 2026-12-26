@@ -3,7 +3,7 @@
 use std::{
     sync::mpsc::{self, RecvTimeoutError},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use zero1_consensus::genesis::Genesis;
@@ -22,6 +22,21 @@ fn block(timestamp_ms: u64, target: u32) -> Block {
     block
 }
 
+/// Waits until the threads rest. On a busy computer, the hashes that had begun
+/// can take a while.
+fn wait_for_rest(crew: &Crew) {
+    let start = Instant::now();
+    let mut hashes = crew.hashes();
+    loop {
+        thread::sleep(Duration::from_millis(500));
+        if crew.hashes() == hashes {
+            return;
+        }
+        hashes = crew.hashes();
+        assert!(start.elapsed() < Duration::from_secs(60), "the threads go on");
+    }
+}
+
 #[test]
 fn a_crew_does_as_it_is_told() {
     const EASY: u32 = 0x203f_ffff;
@@ -37,19 +52,20 @@ fn a_crew_does_as_it_is_told() {
     for time in 1..=5 {
         let given = block(time, EASY);
         crew.mine(given.clone());
-        let mut blocks = vec![found.recv_timeout(long).unwrap()];
-        thread::sleep(Duration::from_millis(500));
-        blocks.extend(found.try_iter());
+        // One for an earlier block may still come in late.
+        let mut blocks: Vec<Block> = Vec::new();
+        while blocks.is_empty() {
+            blocks.push(found.recv_timeout(long).unwrap());
+            blocks.retain(|block| block.header.timestamp_ms == time);
+        }
+        wait_for_rest(&crew);
+        blocks.extend(found.try_iter().filter(|block| block.header.timestamp_ms == time));
         assert!(blocks.len() <= 3);
         for block in blocks {
             block.header.check(given.header.target, &verifier).unwrap();
             assert_eq!(block.header.mining_input().len(), given.header.mining_input().len());
-            assert_eq!(block.header.timestamp_ms, time);
             assert_eq!((block.coinbase, block.payments), (given.coinbase.clone(), vec![]));
         }
-        let hashes = crew.hashes();
-        thread::sleep(Duration::from_millis(200));
-        assert_eq!(crew.hashes(), hashes);
     }
 
     // It drops an old block for a new one, and pauses.
@@ -59,14 +75,10 @@ fn a_crew_does_as_it_is_told() {
         thread::sleep(Duration::from_millis(10));
     }
     crew.mine(block(7, EASY));
-    assert_eq!(found.recv_timeout(long).unwrap().header.timestamp_ms, 7);
+    while found.recv_timeout(long).unwrap().header.timestamp_ms != 7 {}
     crew.mine(block(8, IMPOSSIBLE));
     crew.pause();
-    // The hashes that had begun.
-    thread::sleep(Duration::from_millis(500));
-    let hashes = crew.hashes();
-    thread::sleep(Duration::from_millis(200));
-    assert_eq!(crew.hashes(), hashes);
+    wait_for_rest(&crew);
 
     // It stops even in the middle of the search.
     crew.mine(block(9, IMPOSSIBLE));

@@ -110,7 +110,10 @@ fn mine(client: &mut Client, address: &str, number: u64, pow: &impl KeyedPow) ->
     loop {
         block.header.mining_hash = pow.pow_hash(&template.key, &block.header.mining_input());
         if block.header.check_quickly(block.header.target).is_ok() {
-            assert_eq!(client.submit_block(&block).unwrap(), block.header.id());
+            // The second time stands for a miner that never got the first answer.
+            for _ in 0..2 {
+                assert_eq!(client.submit_block(&block).unwrap(), block.header.id());
+            }
             return block;
         }
         block.header.nonce += 1;
@@ -327,6 +330,15 @@ fn a_greedy_node_cannot_stop_the_others() {
     // Not only because it never answers, which takes 20 seconds.
     assert!(greedy.join().unwrap() < Duration::from_secs(15));
     node.stop();
+}
+
+#[test]
+fn an_unfinished_control_file_means_no_node() {
+    let folder = TempDir::new().unwrap();
+    for text in ["", "{\"port\":1"] {
+        fs::write(folder.path().join(FILE_NAME), text).unwrap();
+        assert!(matches!(Client::open(folder.path()), Err(ClientError::NotRunning)));
+    }
 }
 
 #[test]

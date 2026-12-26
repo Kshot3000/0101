@@ -25,7 +25,7 @@ Usage: zero1-miner --address <address> [options]
        zero1-miner test [options]
 
 The first form mines for as long as it runs and needs a running node on this
-computer. \"zero1-wallet address\" shows an address of your wallet. The second
+computer. \"zero1-wallet receive\" shows an address of your wallet. The second
 form only measures how fast this computer can mine.
 
 Options:
@@ -123,12 +123,15 @@ fn mine(settings: Settings) -> Result<(), Error> {
             Event::NoNode => {
                 println!("Waiting for the node. Start zero1-node if it is not running.")
             }
-            Event::Behind { connections: 0 } => {
+            Event::Behind { has_connections: false } => {
                 println!("Waiting, because the node has no connections to other nodes.");
                 println!("If it is the first of a new network, start the miner with --alone.");
             }
             Event::Behind { .. } => println!("Waiting for the node to fetch all blocks."),
             Event::Preparing => println!("Preparing the memory. This can take a minute."),
+            Event::NoMemory => {
+                println!("Not enough memory is free to go on. Trying again every few seconds.")
+            }
             Event::Mining => {
                 println!("Mining.");
                 is_new = true;

@@ -46,7 +46,7 @@ pub enum Memory {
 
 impl Memory {
     /// Takes about ten seconds with four threads in fast mode, and less than a
-    /// second in light mode.
+    /// second in light mode. Other programs go first.
     pub fn new(key: &Hash256, mode: Mode, threads: usize) -> Result<Self, Error> {
         let cache = Arc::new(Cache::new(key, Engine::Native)?);
         // Some systems do not allow programs to generate machine code.
@@ -58,7 +58,7 @@ impl Memory {
             }
         };
         Ok(match mode {
-            Mode::Fast => Self::Fast(Arc::new(Dataset::new(&cache, threads)?)),
+            Mode::Fast => Self::Fast(Arc::new(Dataset::new(&cache, threads, step_back)?)),
             Mode::Light => Self::Light(cache),
         })
     }
