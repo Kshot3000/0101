@@ -71,6 +71,9 @@ impl Witness {
     }
 }
 
+/// How many bytes each [`Witness::Primary`] takes up in a payment.
+pub const PRIMARY_WITNESS_BYTES: usize = 1 + PRIMARY_KEY_LEN + 32 + PRIMARY_SIGNATURE_LEN;
+
 /// Which of an address's keys to sign with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyChoice {

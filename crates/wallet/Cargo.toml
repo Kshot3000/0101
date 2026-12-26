@@ -1,0 +1,33 @@
+[package]
+name = "zero1-wallet"
+description = "Keeps the keys to 0101 coins, and sends and receives them"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+argon2 = { version = "0.6.0", features = ["zeroize"] }
+chacha20poly1305 = { version = "0.11.0", features = ["zeroize"] }
+getrandom = "0.4.4"
+hex = "0.4.3"
+rpassword = "8.0.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+thiserror = "2.0.24"
+zero1-core = { version = "0.1.0", path = "../core" }
+zero1-node = { version = "0.1.0", path = "../node" }
+zero1-pool = { version = "0.1.0", path = "../pool" }
+zeroize = { version = "1.9.2", features = ["serde"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+zero1-consensus = { version = "0.1.0", path = "../consensus" }
+redb = "5.0.1"
+zero1-storage = { version = "0.1.0", path = "../storage" }

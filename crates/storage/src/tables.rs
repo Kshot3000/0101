@@ -3,6 +3,7 @@
 
 use redb::{ReadableTable, Table, TableDefinition};
 use zero1_core::{
+    address::Address,
     encoding::{Decode, DecodeError, Encode},
     transaction::OutPoint,
     utxo::UtxoEntry,
@@ -11,9 +12,11 @@ use zero1_core::{
 use crate::StorageError;
 
 /// Goes up whenever the tables change.
-pub const FORMAT: u32 = 2;
+pub const FORMAT: u32 = 3;
 
 type Id = [u8; 32];
+/// An encoded address.
+pub type Owner = [u8; 33];
 
 /// `format`, `genesis`, `tip`, `base`, `final` and `root`, which is the hash of
 /// the unspent outputs.
@@ -34,6 +37,9 @@ pub const BLOCKS: TableDefinition<Id, &[u8]> = TableDefinition::new("blocks");
 /// [`zero1_core::state_root::state_key`]. So each branch of the state tree is one
 /// range of keys.
 pub const UTXOS: TableDefinition<Id, &[u8]> = TableDefinition::new("utxos");
+/// Which unspent outputs belong to which address, by the same keys as [`UTXOS`].
+/// Only wallets need this.
+pub const OWNERS: TableDefinition<(Owner, Id), ()> = TableDefinition::new("owners");
 /// The hashes of the state tree, see [`crate::tree`].
 pub const TREE: TableDefinition<(u8, Id), &[u8]> = TableDefinition::new("tree");
 /// How to undo each block that is not final.
@@ -56,6 +62,10 @@ pub fn set_meta(
 ) -> Result<(), StorageError> {
     table.insert(name, value.to_bytes().as_slice())?;
     Ok(())
+}
+
+pub fn owner(address: &Address) -> Owner {
+    address.to_bytes().try_into().expect("a version and a hash")
 }
 
 pub fn decode_utxo(bytes: &[u8]) -> Result<(OutPoint, UtxoEntry), DecodeError> {
