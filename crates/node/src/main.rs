@@ -63,6 +63,10 @@ fn run(mut arguments: impl Iterator<Item = String>) -> Result<(), Error> {
                 println!("{HELP}");
                 return Ok(());
             }
+            "--version" => {
+                println!("zero1-node {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
             "--folder" => folder = Some(PathBuf::from(value()?)),
             "--start" => start = Some(parse(&value()?, "time")?),
             "--listen" => {

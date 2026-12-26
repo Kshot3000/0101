@@ -1,0 +1,65 @@
+# Builds the programs for people to download and tries them out on every system.
+#
+# Nothing is published by itself. Pushing a tag such as v0.1.0 also prepares a
+# release with the packages as a draft, which only the owner of the repository
+# can see until they publish it.
+name: Packages
+
+on:
+  pull_request:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: packages-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        # The programs also run on newer systems than those they were built on,
+        # but on Linux not on older ones.
+        os: [windows-latest, macos-latest, macos-26-intel, ubuntu-22.04, ubuntu-22.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 scripts/package.py
+        shell: bash
+      - if: github.ref_type == 'tag'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.os }}
+          path: |
+            target/packages/*.zip
+            target/packages/*.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  draft:
+    if: github.ref_type == 'tag'
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - uses: actions/download-artifact@v4
+        with:
+          path: packages
+          merge-multiple: true
+      - run: sha256sum -- * | tee SHA256SUMS.txt
+        working-directory: packages
+      - run: gh release create "$GITHUB_REF_NAME" packages/* --draft --verify-tag --title "0101 ${GITHUB_REF_NAME#v}"
+        env:
+          GH_TOKEN: ${{ github.token }}

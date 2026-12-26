@@ -1,0 +1,231 @@
+#!/usr/bin/env python3
+"""Builds the programs, puts them in an archive for people to download, and
+tries out what is in it. The result is for the system that this runs on.
+
+    python3 scripts/package.py          the archive goes to target/packages
+
+Needs only Python 3.9 and what is needed to build 0101.
+"""
+
+import hashlib
+import json
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import zipfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+PROGRAMS = ["zero1-node", "zero1-wallet", "zero1-miner"]
+OUTPUT = ROOT / "target" / "packages"
+NAMES = {
+    "x86_64-pc-windows-msvc": "windows-x64",
+    "aarch64-apple-darwin": "macos-apple-silicon",
+    "x86_64-apple-darwin": "macos-intel",
+    "x86_64-unknown-linux-gnu": "linux-x64",
+    "aarch64-unknown-linux-gnu": "linux-arm64",
+}
+# What a system without any extra software has.
+LINUX_LIBRARIES = r"linux-vdso|ld-linux|lib(c|m|dl|rt|pthread|gcc_s|stdc\+\+)\.so"
+MAC_LIBRARIES = r"/usr/lib/|/System/Library/"
+LICENSE_FILE = re.compile(r"(licen[cs]e|copying|copyright|notice|unlicense)", re.IGNORECASE)
+
+
+def output_of(*command):
+    return subprocess.run(command, cwd=ROOT, check=True, stdout=subprocess.PIPE).stdout.decode()
+
+
+def build(target):
+    environment = dict(os.environ)
+    if "windows" in target:
+        # Otherwise people first have to install Microsoft's runtime library.
+        environment["RUSTFLAGS"] = "-C target-feature=+crt-static"
+    if "apple" in target:
+        environment["MACOSX_DEPLOYMENT_TARGET"] = "11.0"
+    packages = [word for program in PROGRAMS for word in ("-p", program)]
+    # Naming the target keeps these files apart from those of other builds.
+    command = ["cargo", "build", "--release", "--locked", "--target", target, *packages]
+    subprocess.run(command, cwd=ROOT, env=environment, check=True)
+    ending = ".exe" if "windows" in target else ""
+    folder = ROOT / "target" / target / "release"
+    return [folder / (program + ending) for program in PROGRAMS]
+
+
+def licenses(target):
+    """The licenses of everything that ends up in the programs."""
+    metadata = json.loads(
+        output_of("cargo", "metadata", "--format-version=1", "--locked", "--filter-platform", target)
+    )
+    packages = {package["id"]: package for package in metadata["packages"]}
+    needs = {
+        node["id"]: [
+            dependency["pkg"]
+            for dependency in node["deps"]
+            if any(kind["kind"] is None for kind in dependency["dep_kinds"])
+        ]
+        for node in metadata["resolve"]["nodes"]
+    }
+    waiting = [id for id, package in packages.items() if package["name"] in PROGRAMS]
+    included = set()
+    while waiting:
+        id = waiting.pop()
+        if id not in included:
+            included.add(id)
+            waiting.extend(needs[id])
+
+    def read(path):
+        return path.read_text(encoding="utf-8", errors="replace").strip()
+
+    apache = read(ROOT / "LICENSE-APACHE")
+    parts = [
+        ("0101 (MIT or Apache-2.0, whichever you prefer)", [read(ROOT / "LICENSE-MIT"), apache]),
+        ("RandomX (BSD-3-Clause)", [read(ROOT / "crates/randomx/vendor/RandomX/LICENSE")]),
+        (
+            "The words of the backup phrase, from BIP 39 (MIT)",
+            ["https://github.com/bitcoin/bips/blob/master/bip-0039.mediawiki"],
+        ),
+        (
+            "The Rust standard library (MIT or Apache-2.0)",
+            ["Copyright (c) The Rust Project Contributors. See https://www.rust-lang.org"],
+        ),
+    ]
+    others = [packages[id] for id in included if packages[id]["source"]]
+    for package in sorted(others, key=lambda package: (package["name"], package["version"])):
+        folder = Path(package["manifest_path"]).parent
+        files = sorted(path for path in folder.iterdir() if LICENSE_FILE.match(path.name))
+        texts = [read(path) for path in files if path.is_file()]
+        if not texts:
+            # Some leave the text out. All of those can be used under this one.
+            if "Apache-2.0" not in package["license"]:
+                sys.exit(f"{package['name']} comes without its license")
+            texts = [
+                "By " + (", ".join(package["authors"]) or "its contributors") + ". "
+                "Used under the Apache License 2.0, which is at the top of this file."
+            ]
+        title = f"{package['name']} {package['version']} ({package['license']})"
+        parts.append((title, texts))
+    line = "=" * 78
+    return "\n\n".join(
+        f"{line}\n{title}\n{line}\n\n" + "\n\n".join(texts) for title, texts in parts
+    )
+
+
+def check_libraries(target, program):
+    """People should not have to install anything else."""
+    if "linux" in target:
+        found = [line.strip() for line in output_of("ldd", program).splitlines()]
+        extra = [line for line in found if not re.search(LINUX_LIBRARIES, line)]
+    elif "apple" in target:
+        found = [line.strip() for line in output_of("otool", "-L", program).splitlines()[1:]]
+        extra = [line for line in found if not re.match(MAC_LIBRARIES, line)]
+    else:
+        contents = program.read_bytes().lower()
+        found = [contents]
+        extra = [name for name in (b"vcruntime140", b"msvcp140", b"ucrtbase") if name in contents]
+    if not found or extra:
+        sys.exit(f"{program.name} needs more than the system has: {extra}")
+
+
+def pack(target, version, programs):
+    name = f"0101-{version}-{NAMES[target]}"
+    folder = OUTPUT / name
+    shutil.rmtree(folder, ignore_errors=True)
+    folder.mkdir(parents=True)
+    is_windows = "windows" in target
+    for program in programs:
+        check_libraries(target, program)
+        shutil.copy2(program, folder)
+    readme = (ROOT / "scripts/README.txt").read_text(encoding="utf-8")
+    readme = readme.replace("@VERSION@", version).replace("@RUN@", ".\\" if is_windows else "./")
+    # Old text editors on Windows need its own line ends.
+    newline = "\r\n" if is_windows else "\n"
+    for file, text in [("README.txt", readme), ("LICENSES.txt", licenses(target) + "\n")]:
+        with open(folder / file, "w", encoding="utf-8", newline=newline) as out:
+            out.write(text)
+    kind = "zip" if is_windows else "gztar"
+    archive = shutil.make_archive(str(folder), kind, root_dir=OUTPUT, base_dir=name)
+    shutil.rmtree(folder)
+    return Path(archive)
+
+
+def try_out(archive, version):
+    """Unpacks the archive elsewhere, and creates a wallet and mines with it."""
+    with tempfile.TemporaryDirectory() as place:
+        place = Path(place)
+        if archive.suffix == ".zip":
+            with zipfile.ZipFile(archive) as file:
+                file.extractall(place)
+        else:
+            with tarfile.open(archive) as file:
+                file.extractall(place)
+        [folder] = place.iterdir()
+        names = {path.stem for path in folder.iterdir()}
+        assert names == {*PROGRAMS, "README", "LICENSES"}, names
+
+        def run(program, *arguments, answers=""):
+            result = subprocess.run(
+                [folder / program, *arguments],
+                input=answers.encode(),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                timeout=300,
+            )
+            said = result.stdout.decode()
+            assert result.returncode == 0, f"{program} {arguments}: {said}"
+            return said
+
+        for program in PROGRAMS:
+            assert run(program, "--version").strip() == f"{program} {version}"
+        print(run("zero1-miner", "test"))
+
+        files, wallet = str(place / "node"), str(place / "wallet")
+        said = run("zero1-wallet", "create", "--wallet", wallet, "--node", files, answers="\n\n")
+        address = re.search(r"first address: (\S+)", said).group(1)
+        log = open(place / "log", "wb")
+        running = []
+        try:
+            node = [folder / "zero1-node", "--folder", files, "--listen", "none"]
+            running.append(subprocess.Popen(node, stdout=log, stderr=log))
+            miner = [folder / "zero1-miner", "--light", "--alone", "--node", files]
+            miner += ["--address", address]
+            running.append(subprocess.Popen(miner, stdout=log, stderr=log))
+            end = time.monotonic() + 300
+            while True:
+                said = (place / "log").read_text(errors="replace")
+                if said.count("Found block") >= 3:
+                    break
+                assert time.monotonic() < end, f"no blocks: {said}"
+                assert all(program.poll() is None for program in running), said
+                time.sleep(0.5)
+            print(run("zero1-wallet", "balance", "--wallet", wallet, "--node", files))
+            run("zero1-node", "stop", "--folder", files)
+            assert running[0].wait(60) == 0
+        finally:
+            for program in running:
+                program.kill()
+                program.wait()
+            log.close()
+
+
+def main():
+    if platform.system() == "Windows":
+        sys.stdout.reconfigure(encoding="utf-8")
+    target = re.search(r"^host: (\S+)$", output_of("rustc", "-vV"), re.MULTILINE).group(1)
+    if target not in NAMES:
+        sys.exit(f"there are no packages for {target}")
+    manifest = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
+    version = re.search(r'^version = "(.+)"$', manifest, re.MULTILINE).group(1)
+    archive = pack(target, version, build(target))
+    try_out(archive, version)
+    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    print(f"{digest}  {archive.name}  {archive.stat().st_size / 1e6:.1f} MB")
+
+
+if __name__ == "__main__":
+    main()

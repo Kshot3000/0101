@@ -25,6 +25,14 @@ cargo test --workspace
 
 The tests need about 3 GB of free memory, because they include the full mining mode.
 
+To make a package like those that people will download, with the node, the wallet and the miner for your system:
+
+```sh
+python3 scripts/package.py
+```
+
+It also unpacks the package, creates a wallet and mines a few blocks with it. CI does the same on Windows, macOS and Linux. No packages are published yet.
+
 ## Run a local network
 
 There is no public network yet. You can run a private one to try things out:
