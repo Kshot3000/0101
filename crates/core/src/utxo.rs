@@ -60,6 +60,13 @@ pub struct Undo {
     created: Vec<OutPoint>,
 }
 
+impl Undo {
+    /// The outputs that were spent.
+    pub fn spent(&self) -> impl Iterator<Item = OutPoint> {
+        self.spent.iter().map(|(outpoint, _)| *outpoint)
+    }
+}
+
 /// A set of unspent outputs that can change, whatever stores it.
 pub trait UtxoStore: UtxoView {
     fn insert(&mut self, outpoint: OutPoint, entry: UtxoEntry);

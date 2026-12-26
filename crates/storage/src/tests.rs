@@ -15,7 +15,7 @@ use zero1_core::{
     keys::{KeySet, Seed},
     network::Network,
     pow::CompactTarget,
-    state_root::{STATE_INTERVAL, StateBranch, state_root},
+    state_root::{STATE_INTERVAL, StateBranch, state_key, state_root},
     transaction::{KeyChoice, Transaction, TxOutput},
     utxo::UtxoView,
     validation::COINBASE_MATURITY,

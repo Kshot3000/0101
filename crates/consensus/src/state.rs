@@ -84,6 +84,8 @@ pub struct ChainStep {
     pub block: Hash256,
     /// The ids of the payments that took effect, in order.
     pub payments: Vec<Hash256>,
+    /// Everything that those payments spent.
+    pub spent: Vec<OutPoint>,
 }
 
 /// How the state got from one block to another. Undo comes first.
@@ -336,12 +338,13 @@ impl<S: StateStore> ChainState<S> {
     fn undo_tip(&mut self) -> Result<ChainStep, StateError> {
         let block = self.store.tip();
         let applied = self.store.take_applied(&block).ok_or(StateError::Damaged)?;
+        let spent = applied.undo.iter().flat_map(Undo::spent).collect();
         for undo in applied.undo.into_iter().rev() {
             self.store.revert(undo);
         }
         self.store.set_tip(applied.parent);
         self.store.remove_root(&applied.parent);
-        Ok(ChainStep { block, payments: applied.payments })
+        Ok(ChainStep { block, payments: applied.payments, spent })
     }
 
     /// Applies the next block on the selected chain.
@@ -424,9 +427,10 @@ impl<S: StateStore> ChainState<S> {
         }
         credit(id, RED_FEES_INDEX, &own, red_fees);
 
+        let spent = undo.iter().flat_map(Undo::spent).collect();
         self.store.insert_applied(id, Applied { parent, payments: payments.clone(), undo });
         self.store.set_tip(id);
-        Ok(ChainStep { block: id, payments })
+        Ok(ChainStep { block: id, payments, spent })
     }
 }
 

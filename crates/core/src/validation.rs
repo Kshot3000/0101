@@ -96,6 +96,18 @@ pub fn check_spend(
     utxos: &impl UtxoView,
     context: &SpendContext,
 ) -> Result<Amount, TxError> {
+    let (fee, spent) = check_without_signatures(tx, utxos, context)?;
+    check_signatures(tx, context.network, &spent)?;
+    Ok(fee)
+}
+
+/// Does all of [`check_spend`] except for the signatures, which take most of the
+/// time. Returns the fee and the outputs that the payment spends.
+pub fn check_without_signatures(
+    tx: &Transaction,
+    utxos: &impl UtxoView,
+    context: &SpendContext,
+) -> Result<(Amount, Vec<TxOutput>), TxError> {
     check_payment(tx)?;
 
     let mut spent: Vec<TxOutput> = Vec::with_capacity(tx.inputs.len());
@@ -122,9 +134,18 @@ pub fn check_spend(
     if !tx.witnesses.iter().map(Witness::address).eq(distinct_addresses(&spent)) {
         return Err(TxError::WrongSigners);
     }
-    let message = tx.signing_message(context.network, &spent);
+    Ok((fee, spent))
+}
+
+/// `spent` has the outputs that the payment spends, in the order of its inputs.
+pub fn check_signatures(
+    tx: &Transaction,
+    network: Network,
+    spent: &[TxOutput],
+) -> Result<(), TxError> {
+    let message = tx.signing_message(network, spent);
     if !tx.witnesses.iter().all(|witness| witness.verify(&message)) {
         return Err(TxError::BadSignature);
     }
-    Ok(fee)
+    Ok(())
 }

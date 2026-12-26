@@ -955,6 +955,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "zero1-pool"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "tempfile",
+ "thiserror",
+ "zero1-consensus",
+ "zero1-core",
+ "zero1-storage",
+]
+
+[[package]]
 name = "zero1-randomx"
 version = "0.1.0"
 dependencies = [
