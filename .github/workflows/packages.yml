@@ -32,6 +32,9 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
+      # Every Linux desktop has this, but not a server.
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-x11-0
       - run: python3 scripts/package.py
         shell: bash
       - if: github.ref_type == 'tag'

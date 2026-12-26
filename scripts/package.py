@@ -7,6 +7,7 @@ tries out what is in it. The result is for the system that this runs on.
 Needs only Python 3.9 and what is needed to build 0101.
 """
 
+import contextlib
 import hashlib
 import html
 import json
@@ -143,6 +144,24 @@ def rust_licenses():
     return re.sub(r"\n{3,}", "\n\n", text).strip()
 
 
+def without_license_file(package, permission):
+    """What to say about a package that names its license but leaves the text out."""
+    name, license = package["name"], package["license"]
+    authors = ", ".join(package["authors"]) or f"the contributors of {package['repository']}"
+    if " AND " in license:
+        sys.exit(f"{name} comes without its license")
+    if "Apache-2.0" in license:
+        note = "Used under the Apache License 2.0, which is at the top of this file."
+    elif license == "MIT":
+        note = "\n\n" + permission
+    elif license == "BSL-1.0":
+        # It asks for its text only next to source code.
+        note = "The license is at https://www.boost.org/LICENSE_1_0.txt"
+    else:
+        sys.exit(f"{name} comes without its license")
+    return f"By {authors}. {note}"
+
+
 def licenses(target):
     """The licenses of everything that ends up in the programs."""
     metadata = json.loads(
@@ -192,13 +211,7 @@ def licenses(target):
         files = sorted(path for path in folder.iterdir() if LICENSE_FILE.match(path.name))
         texts = [read(path) for path in files if path.is_file()]
         if not texts:
-            # Some leave the text out. All of those can be used under this one.
-            if "Apache-2.0" not in package["license"] or " AND " in package["license"]:
-                sys.exit(f"{package['name']} comes without its license")
-            texts = [
-                "By " + (", ".join(package["authors"]) or "its contributors") + ". "
-                "Used under the Apache License 2.0, which is at the top of this file."
-            ]
+            texts = [without_license_file(package, permission)]
         title = f"{package['name']} {package['version']} ({package['license']})"
         parts.append((title, texts))
     # Last, because it is longer than all others together.
@@ -272,7 +285,9 @@ def open_window(app, files):
         if platform.system() == "Windows":
             program.kill()
         else:
-            os.killpg(program.pid, signal.SIGKILL)
+            # Nothing is left of the group if the window did not open.
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(program.pid, signal.SIGKILL)
         program.wait()
 
 

@@ -271,6 +271,8 @@ fn people_can_do_everything() {
     window.wait_to_see("There are no coins to combine.");
     window.press("Close");
     window.press("Show the words");
+    window.wait_to_see("This needs the password of the wallet.");
+    assert!(!window.sees("That was not the right password."));
     window.enter("This needs the password of the wallet.", "horse");
     window.press_in_dialog("Continue");
     window.wait_to_see("Your backup words");
