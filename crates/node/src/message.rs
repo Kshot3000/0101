@@ -1,0 +1,138 @@
+//! What nodes say to each other.
+
+use std::sync::Arc;
+
+use zero1_core::{
+    block::{Block, BlockHeader, Coinbase, MAX_BLOCK_COINS},
+    encoding::{Decode, DecodeError, Encode, Reader, encode_list},
+    hash::Hash256,
+    transaction::Transaction,
+};
+
+/// How many ids fit in a message.
+pub const MAX_IDS: usize = 2_500;
+/// Each payment has at least one input and one output.
+const MAX_PAYMENTS: usize = MAX_BLOCK_COINS / 2;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Message {
+    /// Shows that the connection still works.
+    Ping,
+    /// Asks which blocks come after the first of these that the other node has
+    /// on its selected chain.
+    GetIds {
+        known: Vec<Hash256>,
+    },
+    /// Answers `GetIds`. Every block comes after those it builds on. If there
+    /// are `more`, the last one is where to continue.
+    Ids {
+        ids: Vec<Hash256>,
+        more: bool,
+    },
+    GetBlocks(Vec<Hash256>),
+    Block(Arc<Block>),
+    /// A new block without its payments, since most nodes have those already.
+    NewBlock {
+        header: BlockHeader,
+        coinbase: Coinbase,
+        payments: Vec<Hash256>,
+    },
+    /// Asks for some payments of a block by their number in it.
+    GetBlockPayments {
+        block: Hash256,
+        numbers: Vec<u32>,
+    },
+    BlockPayments {
+        block: Hash256,
+        payments: Vec<Transaction>,
+    },
+    /// Asks for the ids of all waiting payments.
+    GetPool,
+    /// Offers waiting payments.
+    HavePayments(Vec<Hash256>),
+    GetPayments(Vec<Hash256>),
+    Payment(Transaction),
+}
+
+impl Encode for Message {
+    fn encode(&self, out: &mut Vec<u8>) {
+        let tag: u8 = match self {
+            Self::Ping => 0,
+            Self::GetIds { .. } => 1,
+            Self::Ids { .. } => 2,
+            Self::GetBlocks(_) => 3,
+            Self::Block(_) => 4,
+            Self::NewBlock { .. } => 5,
+            Self::GetBlockPayments { .. } => 6,
+            Self::BlockPayments { .. } => 7,
+            Self::GetPool => 8,
+            Self::HavePayments(_) => 9,
+            Self::GetPayments(_) => 10,
+            Self::Payment(_) => 11,
+        };
+        tag.encode(out);
+        match self {
+            Self::Ping | Self::GetPool => {}
+            Self::GetIds { known: ids }
+            | Self::GetBlocks(ids)
+            | Self::HavePayments(ids)
+            | Self::GetPayments(ids) => encode_list(ids, out),
+            Self::Ids { ids, more } => {
+                encode_list(ids, out);
+                u8::from(*more).encode(out);
+            }
+            Self::Block(block) => block.encode(out),
+            Self::NewBlock { header, coinbase, payments } => {
+                header.encode(out);
+                coinbase.encode(out);
+                encode_list(payments, out);
+            }
+            Self::GetBlockPayments { block, numbers } => {
+                block.encode(out);
+                encode_list(numbers, out);
+            }
+            Self::BlockPayments { block, payments } => {
+                block.encode(out);
+                encode_list(payments, out);
+            }
+            Self::Payment(payment) => payment.encode(out),
+        }
+    }
+}
+
+impl Decode for Message {
+    fn decode(input: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        Ok(match u8::decode(input)? {
+            0 => Self::Ping,
+            1 => Self::GetIds { known: input.list(MAX_IDS)? },
+            2 => Self::Ids {
+                ids: input.list(MAX_IDS)?,
+                more: match u8::decode(input)? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(DecodeError::Invalid("mark for more ids")),
+                },
+            },
+            3 => Self::GetBlocks(input.list(MAX_IDS)?),
+            4 => Self::Block(Arc::new(Block::decode(input)?)),
+            5 => Self::NewBlock {
+                header: BlockHeader::decode(input)?,
+                coinbase: Coinbase::decode(input)?,
+                payments: input.list(MAX_PAYMENTS)?,
+            },
+            6 => Self::GetBlockPayments {
+                block: Hash256::decode(input)?,
+                numbers: input.list(MAX_PAYMENTS)?,
+            },
+            7 => Self::BlockPayments {
+                block: Hash256::decode(input)?,
+                payments: input.list(MAX_PAYMENTS)?,
+            },
+            8 => Self::GetPool,
+            9 => Self::HavePayments(input.list(MAX_IDS)?),
+            10 => Self::GetPayments(input.list(MAX_IDS)?),
+            11 => Self::Payment(Transaction::decode(input)?),
+            _ => return Err(DecodeError::Invalid("message kind")),
+        })
+    }
+}

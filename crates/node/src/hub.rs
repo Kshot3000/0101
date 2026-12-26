@@ -1,0 +1,863 @@
+//! Shares blocks and payments with other nodes and catches up with them.
+//!
+//! [`Hub`] does no input or output of its own. It is told what arrives and what
+//! time it is, and returns what to send. So tests can run a whole network of
+//! them in one thread, always in the same way.
+//!
+//! - **New blocks** go to everyone at once, with ids in place of payments. A node
+//!   asks for the few that it does not have yet.
+//! - **Catching up.** A node names some blocks on its selected chain, close
+//!   together near the tip and further apart behind it. The other one answers
+//!   with the ids of what comes after the newest that they share. Every node
+//!   does this with each new connection, and when a new block builds on one that
+//!   it does not know. Blocks are then fetched from all that have them.
+//! - **Payments** are offered by id and fetched from one node, then from another
+//!   if the first does not deliver.
+//!
+//! Nodes pass on only what they have checked. So whoever sends something that
+//! can never be valid is disconnected, and so is whoever does not answer.
+
+use std::{
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    sync::Arc,
+};
+
+use zero1_consensus::{
+    dag::DagError,
+    headers::{HeaderError, KeyedPow},
+    state::Change,
+};
+use zero1_core::{
+    block::{BLOCK_VERSION, Block, BlockHeader, Coinbase, tx_root, witness_root},
+    encoding::{Decode, Encode},
+    hash::Hash256,
+    transaction::Transaction,
+    validation::TxError,
+};
+use zero1_pool::{Pool, PoolError};
+use zero1_storage::{AddError, Chain, StorageError};
+
+use crate::message::{MAX_IDS, Message};
+
+/// How many blocks one answer lists, or somewhat more: it never stops within
+/// what a chain block merges.
+const PAGE: usize = 2_000;
+/// How many blocks one node is asked for at a time. If this were lower, a slow
+/// answer over a long distance would hold up a new node, which has millions of
+/// small blocks to fetch.
+const MAX_ASKED: usize = 128;
+/// How many blocks fit in one request. This bounds what the answer takes up in
+/// memory.
+const MAX_REQUEST: usize = 16;
+/// How many blocks can be on their way or wait for earlier ones. They stay in
+/// memory, up to 1 MB each.
+const MAX_AHEAD: usize = 256;
+/// How many payments one node is asked for at a time.
+const MAX_ASKED_PAYMENTS: usize = 2_000;
+/// After this time without an answer, another node is asked.
+const RETRY_MS: u64 = 3_000;
+/// After this time without any answer, a node is disconnected.
+const STALL_MS: u64 = 20_000;
+const PING_MS: u64 = 30_000;
+const SILENCE_MS: u64 = 90_000;
+/// Blocks that were refused get another chance after this time, because the
+/// reason may have been this computer's clock.
+const FORGET_MS: u64 = 60_000;
+/// How many ids to remember of what a node has. Forgetting them only means that
+/// it may be told again.
+const MAX_KNOWN: usize = 50_000;
+
+/// Names a connection. Each needs a new one.
+pub type PeerId = u64;
+
+/// Why a node was disconnected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reason {
+    /// It sent what does not follow the protocol.
+    Unreadable,
+    BadBlock,
+    BadPayment,
+    NoAnswer,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Action {
+    /// Sends an encoded [`Message`].
+    Send(PeerId, Vec<u8>),
+    Disconnect(PeerId, Reason),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CatchUp {
+    Done,
+    /// Waits for ids since this time.
+    Asked(u64),
+    /// Fetches the listed blocks. If there are more, this is where to go on.
+    Fetching(Option<Hash256>),
+}
+
+struct Peer {
+    /// Blocks and payments that it has.
+    knows: HashSet<Hash256>,
+    catch_up: CatchUp,
+    /// Whether it has told us everything once.
+    compared: bool,
+    /// Whether to catch up once more after this time.
+    again: bool,
+    /// Whether blocks were added while catching up.
+    gained: bool,
+    /// Blocks that it has and we may not, each after those it builds on.
+    listed: VecDeque<Hash256>,
+    /// Blocks that it was asked for, and since when it has delivered none.
+    owes: HashSet<Hash256>,
+    owes_since: u64,
+    /// Payments that it was asked for.
+    owes_payments: HashSet<Hash256>,
+    /// Payments to offer to it.
+    offers: Vec<Hash256>,
+    got_pool: bool,
+    last_sent: u64,
+    last_heard: u64,
+}
+
+/// A new block of which some payments are still missing.
+struct Partial {
+    header: BlockHeader,
+    coinbase: Coinbase,
+    payments: Vec<Option<Transaction>>,
+}
+
+/// A payment that was offered.
+struct Wanted {
+    asked: PeerId,
+    since: u64,
+    others: Vec<PeerId>,
+}
+
+pub struct Hub<P> {
+    chain: Chain,
+    pool: Pool,
+    pow: P,
+    peers: BTreeMap<PeerId, Peer>,
+    actions: Vec<Action>,
+    /// Who was last asked for a block, and when.
+    asked: HashMap<Hash256, (PeerId, u64)>,
+    partial: HashMap<Hash256, Partial>,
+    /// Blocks that arrived before those they build on.
+    early: HashMap<Hash256, (PeerId, Arc<Block>)>,
+    /// Blocks not to ask for again.
+    refused: HashSet<Hash256>,
+    refused_since: u64,
+    wanted: HashMap<Hash256, Wanted>,
+}
+
+impl<P: KeyedPow> Hub<P> {
+    pub fn new(chain: Chain, pool: Pool, pow: P) -> Self {
+        Self {
+            chain,
+            pool,
+            pow,
+            peers: BTreeMap::new(),
+            actions: Vec::new(),
+            asked: HashMap::new(),
+            partial: HashMap::new(),
+            early: HashMap::new(),
+            refused: HashSet::new(),
+            refused_since: 0,
+            wanted: HashMap::new(),
+        }
+    }
+
+    pub fn chain(&self) -> &Chain {
+        &self.chain
+    }
+
+    pub fn pool(&self) -> &Pool {
+        &self.pool
+    }
+
+    /// Whether most connected nodes have nothing more to offer. Before that,
+    /// mining would be a waste.
+    pub fn is_caught_up(&self) -> bool {
+        let compared = self.peers.values().filter(|peer| peer.compared).count();
+        compared * 2 > self.peers.len()
+    }
+
+    /// What to do now, in this order. Call this after every other call.
+    ///
+    /// While a lot waits to be sent to a node, nothing more should be read from
+    /// it. Otherwise it could ask for blocks without end and fill the memory.
+    pub fn take_actions(&mut self) -> Vec<Action> {
+        std::mem::take(&mut self.actions)
+    }
+
+    pub fn connect(&mut self, id: PeerId, now_ms: u64) {
+        let peer = Peer {
+            knows: HashSet::new(),
+            catch_up: CatchUp::Done,
+            compared: false,
+            again: false,
+            gained: false,
+            listed: VecDeque::new(),
+            owes: HashSet::new(),
+            owes_since: now_ms,
+            owes_payments: HashSet::new(),
+            offers: Vec::new(),
+            got_pool: false,
+            last_sent: now_ms,
+            last_heard: now_ms,
+        };
+        self.peers.insert(id, peer);
+        self.start_catching_up(id, None, now_ms);
+    }
+
+    /// Call this when a connection has ended, unless the hub ended it.
+    pub fn disconnect(&mut self, id: PeerId, now_ms: u64) -> Result<(), StorageError> {
+        self.forget(id);
+        self.go_on(now_ms)
+    }
+
+    /// Handles a message. After an error the hub cannot be used any more.
+    pub fn receive(&mut self, id: PeerId, data: &[u8], now_ms: u64) -> Result<(), StorageError> {
+        let Some(peer) = self.peers.get_mut(&id) else { return Ok(()) };
+        peer.last_heard = now_ms;
+        match Message::from_bytes(data) {
+            Ok(message) => self.handle(id, message, now_ms)?,
+            Err(_) => self.expel(id, Reason::Unreadable),
+        }
+        self.go_on(now_ms)
+    }
+
+    /// Call this about ten times a second.
+    pub fn tick(&mut self, now_ms: u64) -> Result<(), StorageError> {
+        let late = |since: u64, limit: u64| now_ms.saturating_sub(since) > limit;
+        let silent: Vec<PeerId> = self
+            .peers
+            .iter()
+            .filter(|(_, peer)| {
+                late(peer.last_heard, SILENCE_MS)
+                    || !peer.owes.is_empty() && late(peer.owes_since, STALL_MS)
+                    || matches!(peer.catch_up, CatchUp::Asked(since) if late(since, STALL_MS))
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in silent {
+            self.expel(id, Reason::NoAnswer);
+        }
+        if late(self.refused_since, FORGET_MS) {
+            self.refused.clear();
+            self.refused_since = now_ms;
+        }
+        self.retry_payments(now_ms);
+        for id in self.peer_ids() {
+            let peer = self.peers.get_mut(&id).expect("the id was just listed");
+            let offers = std::mem::take(&mut peer.offers);
+            let new: Vec<_> = offers.into_iter().filter(|txid| peer.learn(*txid)).collect();
+            let quiet = late(peer.last_sent, PING_MS);
+            for part in new.chunks(MAX_IDS) {
+                self.send(id, Message::HavePayments(part.to_vec()), now_ms);
+            }
+            if new.is_empty() && quiet {
+                self.send(id, Message::Ping, now_ms);
+            }
+        }
+        self.go_on(now_ms)
+    }
+
+    /// Prepares a block to mine. Only the nonce and the mining hash are missing.
+    pub fn next_block(&self, coinbase: Coinbase, now_ms: u64) -> Result<Block, StorageError> {
+        let headers = self.chain.headers();
+        let parents = headers.dag().parents_for_new_block();
+        let required = headers.requirements(&parents).expect("these parents fit together");
+        let ahead: Vec<Arc<Block>> = required
+            .placement
+            .order
+            .iter()
+            .filter_map(|id| self.chain.block(id).transpose())
+            .collect::<Result<_, _>>()?;
+        let payments = self.pool.choose(ahead.iter().flat_map(|block| &block.payments));
+        let header = BlockHeader {
+            version: BLOCK_VERSION,
+            tx_root: tx_root(&coinbase, &payments),
+            witness_root: witness_root(&payments),
+            // Right after genesis, the hash of nothing is not stored yet.
+            state_root: self.chain.root_at(&required.state_block)?.unwrap_or_default(),
+            timestamp_ms: required.timestamp(now_ms),
+            target: required.target,
+            parents,
+            nonce: 0,
+            mining_hash: Hash256::default(),
+        };
+        Ok(Block { header, coinbase, payments })
+    }
+
+    /// Adds a block that was mined here and tells everyone.
+    pub fn submit_block(&mut self, block: Block, now_ms: u64) -> Result<(), AddError> {
+        let block = Arc::new(block);
+        let change = self.chain.add(&block, now_ms, &self.pow)?;
+        self.follow(&change)?;
+        self.announce(&block, now_ms);
+        Ok(self.go_on(now_ms)?)
+    }
+
+    /// Adds a payment that was made here and offers it to everyone.
+    pub fn submit_payment(
+        &mut self,
+        payment: Transaction,
+    ) -> Result<Result<Hash256, PoolError>, StorageError> {
+        let context = self.chain.next_context();
+        let pool = &mut self.pool;
+        let result = self.chain.with_utxos(|utxos| pool.add(payment, utxos, &context))?;
+        if let Ok(txid) = result {
+            self.wanted.remove(&txid);
+            for peer in self.peers.values_mut() {
+                peer.offers.push(txid);
+            }
+        }
+        Ok(result)
+    }
+
+    fn handle(&mut self, id: PeerId, message: Message, now_ms: u64) -> Result<(), StorageError> {
+        let peer = self.peers.get_mut(&id).expect("the caller has checked this");
+        match message {
+            Message::Ping => {}
+            Message::GetIds { known } => {
+                let (ids, more) = self.ids_after(&known);
+                self.send(id, Message::Ids { ids, more }, now_ms);
+            }
+            Message::Ids { ids, more } => {
+                if !matches!(peer.catch_up, CatchUp::Asked(_)) || more && ids.is_empty() {
+                    self.expel(id, Reason::Unreadable);
+                    return Ok(());
+                }
+                peer.catch_up = CatchUp::Fetching(ids.last().copied().filter(|_| more));
+                for block in ids {
+                    peer.learn(block);
+                    peer.listed.push_back(block);
+                }
+            }
+            Message::GetBlocks(ids) => {
+                if ids.len() > MAX_REQUEST {
+                    self.expel(id, Reason::Unreadable);
+                    return Ok(());
+                }
+                for block in ids {
+                    if let Some(block) = self.chain.block(&block)? {
+                        self.send(id, Message::Block(block), now_ms);
+                    }
+                }
+            }
+            Message::Block(block) => {
+                // Anything that was not asked for is ignored.
+                if peer.delivered(&block.header.id(), now_ms) {
+                    self.take_block(id, block, now_ms)?;
+                }
+            }
+            Message::NewBlock { header, coinbase, payments } => {
+                self.take_new_block(id, header, coinbase, payments, now_ms)?;
+            }
+            Message::GetBlockPayments { block, numbers } => {
+                let Some(contents) = self.chain.block(&block)? else { return Ok(()) };
+                let pick = |number: &u32| contents.payments.get(*number as usize).cloned();
+                match numbers.iter().map(pick).collect() {
+                    Some(payments) => {
+                        self.send(id, Message::BlockPayments { block, payments }, now_ms);
+                    }
+                    None => self.expel(id, Reason::Unreadable),
+                }
+            }
+            Message::BlockPayments { block, payments } => {
+                if peer.delivered(&block, now_ms) {
+                    self.complete(id, block, payments, now_ms)?;
+                }
+            }
+            Message::GetPool => {
+                if std::mem::replace(&mut peer.got_pool, true) {
+                    self.expel(id, Reason::Unreadable);
+                    return Ok(());
+                }
+                peer.offers.extend(self.pool.iter().map(|(txid, _)| *txid));
+            }
+            Message::HavePayments(ids) => self.take_offer(id, ids, now_ms),
+            Message::GetPayments(ids) => {
+                for txid in ids {
+                    if let Some(payment) = self.pool.get(&txid).cloned() {
+                        self.send(id, Message::Payment(payment), now_ms);
+                    }
+                }
+            }
+            Message::Payment(payment) => {
+                let txid = payment.txid();
+                if peer.owes_payments.remove(&txid) && self.pool.get(&txid).is_none() {
+                    self.wanted.remove(&txid);
+                    match self.submit_payment(payment)? {
+                        // The other node may know a newer block, or have other
+                        // fee rules.
+                        Ok(_)
+                        | Err(PoolError::Known | PoolError::FeeTooLow { .. })
+                        | Err(PoolError::Invalid(
+                            TxError::MissingInput | TxError::ImmatureCoinbase,
+                        )) => {}
+                        Err(PoolError::Invalid(_)) => self.expel(id, Reason::BadPayment),
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // Blocks.
+
+    fn is_known(&self, block: &Hash256) -> bool {
+        self.chain.headers().dag().contains(block)
+    }
+
+    /// Whether there is nothing left to do about a block.
+    fn is_settled(&self, block: &Hash256) -> bool {
+        self.is_known(block) || self.refused.contains(block)
+    }
+
+    /// Handles a block that was announced without its payments.
+    fn take_new_block(
+        &mut self,
+        id: PeerId,
+        header: BlockHeader,
+        coinbase: Coinbase,
+        payments: Vec<Hash256>,
+        now_ms: u64,
+    ) -> Result<(), StorageError> {
+        let block = header.id();
+        let peer = self.peers.get_mut(&id).expect("the caller has checked this");
+        peer.learn(block);
+        if self.is_settled(&block) || self.early.contains_key(&block) {
+            return Ok(());
+        }
+        if !header.parents.iter().all(|parent| self.is_known(parent)) {
+            if self.peers[&id].catch_up == CatchUp::Done {
+                self.start_catching_up(id, None, now_ms);
+            } else if let Some(peer) = self.peers.get_mut(&id) {
+                peer.again = true;
+            }
+            return Ok(());
+        }
+        // Without this, anyone could make up blocks at no cost.
+        let headers = self.chain.headers();
+        let required = headers.requirements(&header.parents);
+        let checked = required.map(|required| header.check_quickly(required.target));
+        match checked {
+            Ok(Ok(())) => {}
+            Err(HeaderError::Dag(DagError::AgainstFinality)) => return Ok(()),
+            _ => {
+                self.expel(id, Reason::BadBlock);
+                return Ok(());
+            }
+        }
+
+        // If this one does not deliver, others that have the block are asked.
+        let peer = self.peers.get_mut(&id).expect("nothing has removed it");
+        peer.listed.push_back(block);
+        if self.asked.contains_key(&block) {
+            return Ok(());
+        }
+        let payments: Vec<_> = payments.iter().map(|txid| self.pool.get(txid).cloned()).collect();
+        let missing: Vec<u32> =
+            (0..).zip(&payments).filter(|(_, tx)| tx.is_none()).map(|(number, _)| number).collect();
+        self.partial.insert(block, Partial { header, coinbase, payments });
+        if missing.is_empty() {
+            return self.complete(id, block, Vec::new(), now_ms);
+        }
+        self.ask(id, block, now_ms);
+        self.send(id, Message::GetBlockPayments { block, numbers: missing }, now_ms);
+        Ok(())
+    }
+
+    /// Puts together a new block from its parts.
+    fn complete(
+        &mut self,
+        id: PeerId,
+        block: Hash256,
+        rest: Vec<Transaction>,
+        now_ms: u64,
+    ) -> Result<(), StorageError> {
+        let Some(partial) = self.partial.remove(&block) else { return Ok(()) };
+        let mut rest = rest.into_iter();
+        let payments: Option<Vec<_>> =
+            partial.payments.into_iter().map(|payment| payment.or_else(|| rest.next())).collect();
+        let whole = payments
+            .map(|payments| Block { header: partial.header, coinbase: partial.coinbase, payments })
+            .filter(|whole| whole.check_contents().is_ok());
+        if let Some(whole) = whole {
+            return self.take_block(id, Arc::new(whole), now_ms);
+        }
+        // Someone may have signed the same payment twice, so that ours differs
+        // from the one in the block. The whole block settles it.
+        self.ask(id, block, now_ms);
+        self.send(id, Message::GetBlocks(vec![block]), now_ms);
+        Ok(())
+    }
+
+    fn take_block(
+        &mut self,
+        from: PeerId,
+        block: Arc<Block>,
+        now_ms: u64,
+    ) -> Result<(), StorageError> {
+        let id = block.header.id();
+        self.asked.remove(&id);
+        self.partial.remove(&id);
+        if self.is_settled(&id) {
+            return Ok(());
+        }
+        let parents = &block.header.parents;
+        if parents.iter().any(|parent| self.refused.contains(parent)) {
+            self.refused.insert(id);
+            return Ok(());
+        }
+        if !parents.iter().all(|parent| self.is_known(parent)) {
+            self.early.insert(id, (from, block));
+            return Ok(());
+        }
+
+        match self.chain.add(&block, now_ms, &self.pow) {
+            Ok(change) => {
+                self.follow(&change)?;
+                // While catching up, nobody needs to hear of every old block.
+                match self.peers.get_mut(&from) {
+                    Some(peer) if peer.catch_up != CatchUp::Done => peer.gained = true,
+                    _ => self.announce(&block, now_ms),
+                }
+            }
+            Err(AddError::Storage(error)) => return Err(error),
+            // Others may have the right contents.
+            Err(AddError::Contents(_)) => self.expel(from, Reason::BadBlock),
+            Err(AddError::Header(error)) => {
+                self.refused.insert(id);
+                let is_innocent = matches!(
+                    error,
+                    HeaderError::TooNew | HeaderError::Dag(DagError::AgainstFinality)
+                );
+                if !is_innocent {
+                    self.expel(from, Reason::BadBlock);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Brings everything in line with a new tip.
+    fn follow(&mut self, change: &Change) -> Result<(), StorageError> {
+        let undone = self.chain.undone_payments(change)?;
+        let context = self.chain.next_context();
+        let pool = &mut self.pool;
+        self.chain.with_utxos(|utxos| pool.update(change, undone, utxos, &context))?;
+        self.finalize()
+    }
+
+    fn finalize(&mut self) -> Result<(), StorageError> {
+        if self.is_caught_up() {
+            self.chain.finalize()?;
+        }
+        Ok(())
+    }
+
+    fn announce(&mut self, block: &Block, now_ms: u64) {
+        let id = block.header.id();
+        for peer in self.peer_ids() {
+            if self.peers.get_mut(&peer).is_some_and(|peer| peer.learn(id)) {
+                let message = Message::NewBlock {
+                    header: block.header.clone(),
+                    coinbase: block.coinbase.clone(),
+                    payments: block.payments.iter().map(Transaction::txid).collect(),
+                };
+                self.send(peer, message, now_ms);
+            }
+        }
+    }
+
+    fn ask(&mut self, id: PeerId, block: Hash256, now_ms: u64) {
+        self.asked.insert(block, (id, now_ms));
+        if let Some(peer) = self.peers.get_mut(&id) {
+            if peer.owes.is_empty() {
+                peer.owes_since = now_ms;
+            }
+            peer.owes.insert(block);
+        }
+    }
+
+    /// Does what has become possible: adds blocks that waited for others, asks
+    /// for more, and ends catching up where nothing is left.
+    fn go_on(&mut self, now_ms: u64) -> Result<(), StorageError> {
+        loop {
+            while let Some(id) = self.next_early() {
+                let (from, block) = self.early.remove(&id).expect("it was just found");
+                self.take_block(from, block, now_ms)?;
+            }
+            self.request_blocks(now_ms);
+            // If nothing is on its way, what these wait for will never come.
+            // Whoever sent them left out the blocks they build on.
+            if self.early.is_empty() || !self.asked.is_empty() {
+                break;
+            }
+            for (id, (from, _)) in std::mem::take(&mut self.early) {
+                self.refused.insert(id);
+                self.expel(from, Reason::BadBlock);
+            }
+        }
+        for id in self.peer_ids() {
+            let peer = &self.peers[&id];
+            match peer.catch_up {
+                CatchUp::Fetching(next) if peer.listed.is_empty() => match next {
+                    Some(_) => self.start_catching_up(id, next, now_ms),
+                    None => self.end_catching_up(id, now_ms)?,
+                },
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn next_early(&self) -> Option<Hash256> {
+        let is_ready = |block: &Block| {
+            let parents = &block.header.parents;
+            parents.iter().all(|parent| self.is_known(parent))
+                || parents.iter().any(|parent| self.refused.contains(parent))
+        };
+        self.early.iter().find(|(_, (_, block))| is_ready(block)).map(|(id, _)| *id)
+    }
+
+    fn request_blocks(&mut self, now_ms: u64) {
+        for id in self.peer_ids() {
+            let mut listed = std::mem::take(&mut self.peers.get_mut(&id).expect("listed").listed);
+            while listed.front().is_some_and(|block| self.is_settled(block)) {
+                listed.pop_front();
+            }
+            let owes = &self.peers[&id].owes;
+            let mut room = MAX_ASKED.saturating_sub(owes.len());
+            let mut ahead = self.early.len() + self.asked.len();
+            let mut chosen = Vec::new();
+            for (place, block) in listed.iter().take(2 * MAX_AHEAD).enumerate() {
+                // The first one is always allowed, since all others may wait
+                // for it.
+                if room == 0 || place > 0 && ahead >= MAX_AHEAD {
+                    break;
+                }
+                if self.is_settled(block) || self.early.contains_key(block) || owes.contains(block)
+                {
+                    continue;
+                }
+                match self.asked.get(block) {
+                    Some((other, since)) if !self.is_late(*other, *since, now_ms) => continue,
+                    Some(_) => {}
+                    None => ahead += 1,
+                }
+                chosen.push(*block);
+                room -= 1;
+            }
+            self.peers.get_mut(&id).expect("listed").listed = listed;
+            for part in chosen.chunks(MAX_REQUEST) {
+                for block in part {
+                    self.ask(id, *block, now_ms);
+                }
+                self.send(id, Message::GetBlocks(part.to_vec()), now_ms);
+            }
+        }
+    }
+
+    /// Whether to ask another node for a block. One that still delivers others
+    /// gets more time.
+    fn is_late(&self, asked: PeerId, since: u64, now_ms: u64) -> bool {
+        let late = |since: u64, limit: u64| now_ms.saturating_sub(since) > limit;
+        let is_idle = self.peers.get(&asked).is_none_or(|peer| late(peer.owes_since, RETRY_MS));
+        late(since, RETRY_MS) && is_idle || late(since, STALL_MS)
+    }
+
+    // Catching up.
+
+    /// `next` is where an earlier answer ended.
+    fn start_catching_up(&mut self, id: PeerId, next: Option<Hash256>, now_ms: u64) {
+        let known = next.into_iter().chain(self.landmarks()).collect();
+        if let Some(peer) = self.peers.get_mut(&id) {
+            peer.catch_up = CatchUp::Asked(now_ms);
+        }
+        self.send(id, Message::GetIds { known }, now_ms);
+    }
+
+    fn end_catching_up(&mut self, id: PeerId, now_ms: u64) -> Result<(), StorageError> {
+        let Some(peer) = self.peers.get_mut(&id) else { return Ok(()) };
+        peer.catch_up = CatchUp::Done;
+        if std::mem::take(&mut peer.again) {
+            self.start_catching_up(id, None, now_ms);
+            return Ok(());
+        }
+        let gained = std::mem::take(&mut peer.gained);
+        if !std::mem::replace(&mut peer.compared, true) {
+            self.send(id, Message::GetPool, now_ms);
+        }
+        self.finalize()?;
+        if gained {
+            // The others can catch up from here.
+            for tip in self.chain.headers().dag().parents_for_new_block() {
+                if let Some(block) = self.chain.block(&tip)? {
+                    self.announce(&block, now_ms);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Blocks on the selected chain: the tip, those 1, 2, 4, 8 and so on
+    /// positions behind it, and genesis.
+    fn landmarks(&self) -> Vec<Hash256> {
+        let dag = self.chain.headers().dag();
+        let tip = dag.selected_tip();
+        let position = dag.placement(&tip).map_or(0, |place| place.blue_score);
+        let steps = (0..u64::BITS).map(|bit| 1u64 << bit).take_while(|step| *step < position);
+        let mut landmarks = vec![tip];
+        landmarks.extend(steps.filter_map(|step| dag.chain_block_at(&tip, position - step)));
+        landmarks.push(self.chain.genesis().id());
+        landmarks.dedup();
+        landmarks
+    }
+
+    /// Lists what comes after the first of `known` that is on the selected
+    /// chain, in the agreed order. The last page ends with everything that the
+    /// next block would merge.
+    fn ids_after(&self, known: &[Hash256]) -> (Vec<Hash256>, bool) {
+        let dag = self.chain.headers().dag();
+        let genesis = self.chain.genesis().id();
+        let tip = dag.selected_tip();
+        let position = |id: &Hash256| dag.placement(id).map(|place| place.blue_score);
+        let shared = known.iter().find_map(|id| {
+            let at = position(id)?;
+            (dag.chain_block_at(&tip, at)? == *id).then_some((*id, at))
+        });
+        let (start, at) = shared.unwrap_or((genesis, 0));
+
+        // Every chain block is at least one position after the one before it.
+        let end = dag.chain_block_at(&tip, at + PAGE as u64).unwrap_or(tip);
+        let mut chain: Vec<_> = dag.selected_chain(&end).take_while(|id| *id != start).collect();
+        chain.reverse();
+        let mut ids = Vec::new();
+        for id in &chain {
+            let order = dag.placement(id).map_or(Vec::new(), |place| place.order);
+            // The first one is the chain block before, which is listed already.
+            ids.extend(order.into_iter().skip(1));
+            ids.push(*id);
+            if ids.len() >= PAGE {
+                break;
+            }
+        }
+        let more = ids.last().copied().unwrap_or(start) != tip;
+        if !more {
+            let next = dag.place(&dag.parents_for_new_block()).expect("these fit together");
+            ids.extend(next.order.into_iter().skip(1));
+        }
+        (ids, more)
+    }
+
+    // Payments.
+
+    fn take_offer(&mut self, id: PeerId, ids: Vec<Hash256>, now_ms: u64) {
+        let Some(peer) = self.peers.get_mut(&id) else { return };
+        // They may spend what is created in blocks that are still missing. The
+        // other node is asked for all of its payments afterwards.
+        if !peer.compared {
+            return;
+        }
+        let mut chosen = Vec::new();
+        for txid in ids {
+            peer.learn(txid);
+            if self.pool.get(&txid).is_some() {
+                continue;
+            }
+            if let Some(wanted) = self.wanted.get_mut(&txid) {
+                if !wanted.others.contains(&id) {
+                    wanted.others.push(id);
+                }
+            } else if peer.owes_payments.len() < MAX_ASKED_PAYMENTS {
+                peer.owes_payments.insert(txid);
+                self.wanted.insert(txid, Wanted { asked: id, since: now_ms, others: vec![] });
+                chosen.push(txid);
+            }
+        }
+        if !chosen.is_empty() {
+            self.send(id, Message::GetPayments(chosen), now_ms);
+        }
+    }
+
+    /// Asks someone else for payments that were not delivered.
+    fn retry_payments(&mut self, now_ms: u64) {
+        let mut requests: BTreeMap<PeerId, Vec<Hash256>> = BTreeMap::new();
+        self.wanted.retain(|txid, wanted| {
+            if now_ms.saturating_sub(wanted.since) <= RETRY_MS {
+                return true;
+            }
+            if let Some(peer) = self.peers.get_mut(&wanted.asked) {
+                peer.owes_payments.remove(txid);
+            }
+            while let Some(next) = wanted.others.pop() {
+                let Some(peer) = self.peers.get_mut(&next) else { continue };
+                if peer.owes_payments.len() < MAX_ASKED_PAYMENTS {
+                    peer.owes_payments.insert(*txid);
+                    (wanted.asked, wanted.since) = (next, now_ms);
+                    requests.entry(next).or_default().push(*txid);
+                    return true;
+                }
+            }
+            false
+        });
+        for (id, ids) in requests {
+            for part in ids.chunks(MAX_IDS) {
+                self.send(id, Message::GetPayments(part.to_vec()), now_ms);
+            }
+        }
+    }
+
+    // Connections.
+
+    fn peer_ids(&self) -> Vec<PeerId> {
+        self.peers.keys().copied().collect()
+    }
+
+    fn send(&mut self, id: PeerId, message: Message, now_ms: u64) {
+        if let Some(peer) = self.peers.get_mut(&id) {
+            peer.last_sent = now_ms;
+            self.actions.push(Action::Send(id, message.to_bytes()));
+        }
+    }
+
+    fn expel(&mut self, id: PeerId, reason: Reason) {
+        if self.forget(id) {
+            self.actions.push(Action::Disconnect(id, reason));
+        }
+    }
+
+    fn forget(&mut self, id: PeerId) -> bool {
+        // Others can now be asked for what this one still owed.
+        self.asked.retain(|_, (asked, _)| *asked != id);
+        self.early.retain(|_, (from, _)| *from != id);
+        for wanted in self.wanted.values_mut().filter(|wanted| wanted.asked == id) {
+            wanted.since = 0;
+        }
+        self.peers.remove(&id).is_some()
+    }
+}
+
+impl Peer {
+    /// Remembers that it has a block or payment. Returns whether that is news.
+    fn learn(&mut self, id: Hash256) -> bool {
+        if self.knows.len() >= MAX_KNOWN {
+            self.knows.clear();
+        }
+        self.knows.insert(id)
+    }
+
+    /// Notes that a block has arrived. Returns whether it was asked for.
+    fn delivered(&mut self, block: &Hash256, now_ms: u64) -> bool {
+        let was_asked = self.owes.remove(block);
+        if was_asked {
+            self.owes_since = now_ms;
+        }
+        was_asked
+    }
+}
