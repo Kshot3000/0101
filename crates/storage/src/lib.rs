@@ -61,6 +61,9 @@ use crate::{
 /// How many blocks can lose their signatures at a time. When a node
 /// starts to discard them, it may have a lot to catch up on.
 const DISCARD_AT_ONCE: u64 = 100;
+/// It stops earlier after this many bytes. The database reads what it removes,
+/// so 100 full blocks would keep a hard disk busy for about a second.
+const DISCARD_BYTES_AT_ONCE: usize = 10_000_000;
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -492,7 +495,11 @@ fn discard_signatures(
     let tip = dag.position(&dag.selected_tip()).unwrap_or(0);
     let mut signed = transaction.open_table(SIGNED)?;
     let mut signatures = transaction.open_table(SIGNATURES)?;
+    let mut bytes = 0;
     for _ in 0..DISCARD_AT_ONCE {
+        if bytes >= DISCARD_BYTES_AT_ONCE {
+            break;
+        }
         let Some((number, id)) = signed.first()?.and_then(|(number, block)| {
             let (id, position) = block.value();
             let is_old = position < tip.saturating_sub(kept) && !dag.contains(&Hash256(id));
@@ -500,7 +507,7 @@ fn discard_signatures(
         }) else {
             break;
         };
-        signatures.remove(id)?;
+        bytes += signatures.remove(id)?.map_or(0, |removed| removed.value().len());
         signed.remove(number)?;
     }
     Ok(())
