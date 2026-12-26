@@ -12,11 +12,18 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+getrandom = "0.4.4"
+hex = "0.4.3"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.24"
 zero1-consensus = { version = "0.1.0", path = "../consensus" }
 zero1-core = { version = "0.1.0", path = "../core" }
+zero1-net = { version = "0.1.0", path = "../net" }
 zero1-pool = { version = "0.1.0", path = "../pool" }
+zero1-randomx = { version = "0.1.0", path = "../randomx" }
 zero1-storage = { version = "0.1.0", path = "../storage" }
 
 [dev-dependencies]
 redb = "5.0.1"
-zero1-net = { version = "0.1.0", path = "../net" }
+tempfile = "3.27.0"

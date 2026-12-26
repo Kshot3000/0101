@@ -20,7 +20,7 @@ Items are built in order. Each one is finished when its tests pass in CI and it 
 - [x] Pool of waiting payments, with fee rules
 - [x] Encrypted connections between nodes using ML-KEM-1024
 - [x] Sharing blocks and payments, and catching up after being offline
-- [ ] Node program with a local control interface
+- [x] Node program with a local control interface
 - [ ] Keep only recent block headers in memory, so that memory use does not grow with the chain
 - [ ] Simulated attacks: withheld blocks, network splits, floods of junk, false difficulty
 

@@ -1,6 +1,6 @@
 //! Checks block headers against the headers before them.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 use primitive_types::U256;
 use thiserror::Error;
@@ -27,6 +27,12 @@ pub const MEDIAN_BLOCKS: usize = 61;
 /// The mining hash for any key. A node keeps the most recent keys ready.
 pub trait KeyedPow {
     fn pow_hash(&self, key: &Hash256, header: &[u8]) -> Hash256;
+}
+
+impl<P: KeyedPow + ?Sized> KeyedPow for Arc<P> {
+    fn pow_hash(&self, key: &Hash256, header: &[u8]) -> Hash256 {
+        (**self).pow_hash(key, header)
+    }
 }
 
 /// A [`KeyedPow`] with its key filled in.

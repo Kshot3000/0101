@@ -80,6 +80,17 @@ pub enum Reason {
     NoAnswer,
 }
 
+impl Reason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unreadable => "it does not follow the protocol",
+            Self::BadBlock => "it sent a block that breaks the rules",
+            Self::BadPayment => "it sent a payment that breaks the rules",
+            Self::NoAnswer => "it does not answer",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
     /// Sends an encoded [`Message`].
@@ -357,6 +368,11 @@ impl<P: KeyedPow> Hub<P> {
                 self.take_new_block(id, header, coinbase, payments, now_ms)?;
             }
             Message::GetBlockPayments { block, numbers } => {
+                // Naming one twice would make the answer larger than a block.
+                if !numbers.is_sorted_by(|a, b| a < b) {
+                    self.expel(id, Reason::Unreadable);
+                    return Ok(());
+                }
                 let Some(contents) = self.chain.block(&block)? else { return Ok(()) };
                 let pick = |number: &u32| contents.payments.get(*number as usize).cloned();
                 match numbers.iter().map(pick).collect() {

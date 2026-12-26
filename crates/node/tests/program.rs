@@ -1,0 +1,455 @@
+//! Runs real nodes on this computer, connected through real sockets.
+
+use std::{
+    fs,
+    io::{BufRead, BufReader, Read, Write},
+    net::{SocketAddr, TcpListener, TcpStream},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    thread::{self, JoinHandle},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use tempfile::TempDir;
+use zero1_consensus::{genesis::Genesis, headers::KeyedPow, state::REWARD_INDEX};
+use zero1_core::{
+    amount::{Amount, COIN},
+    block::Block,
+    encoding::{Decode, Encode},
+    hash::Hash256,
+    keys::{KeySet, Seed},
+    network::Network,
+    transaction::{KeyChoice, OutPoint, Transaction, TxOutput},
+    validation::COINBASE_MATURITY,
+};
+use zero1_net::{accept, connect};
+use zero1_node::{
+    Config, Message, MiningKeys, Node, Pow,
+    control::{Client, ClientError, FILE_NAME, Status},
+};
+use zero1_storage::StorageError;
+
+/// A mining hash that costs nothing.
+struct FreePow;
+
+impl KeyedPow for FreePow {
+    fn pow_hash(&self, _key: &Hash256, _header: &[u8]) -> Hash256 {
+        Hash256::default()
+    }
+}
+
+impl Pow for FreePow {}
+
+/// Long enough ago that mining is as easy as it gets.
+fn old_start() -> u64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis();
+    now as u64 - 6 * 60 * 60 * 1_000
+}
+
+struct Running {
+    folder: PathBuf,
+    listen: SocketAddr,
+    thread: JoinHandle<Result<(), StorageError>>,
+    client: Client,
+}
+
+impl Running {
+    fn start(folder: &Path, start_ms: u64, connect: &[SocketAddr]) -> Self {
+        let config = Config {
+            folder: folder.to_owned(),
+            genesis: Genesis::new(Network::Local, start_ms, "").unwrap(),
+            listen: Some(([127, 0, 0, 1], 0).into()),
+            control_port: 0,
+            connect: connect.to_vec(),
+            verbose: false,
+        };
+        let node = Node::start(config, FreePow).unwrap();
+        let listen = node.listen().unwrap();
+        let thread = thread::spawn(move || node.run());
+        let client = Client::open(folder).unwrap();
+        Self { folder: folder.to_owned(), listen, thread, client }
+    }
+
+    fn stop(mut self) {
+        self.client.stop().unwrap();
+        self.thread.join().unwrap().unwrap();
+        assert!(matches!(Client::open(&self.folder), Err(ClientError::NotRunning)));
+    }
+}
+
+fn wait_for(client: &mut Client, what: &str, is_done: impl Fn(&Status) -> bool) -> Status {
+    let start = Instant::now();
+    loop {
+        let status = client.status().unwrap();
+        if is_done(&status) {
+            return status;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "waited too long for {what}: {status:?}"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn keys() -> KeySet {
+    Seed::from_bytes([1; 32]).derive(0)
+}
+
+fn mine(client: &mut Client, address: &str, number: u64, pow: &impl KeyedPow) -> Block {
+    let template = client.template(address, &number.to_bytes()).unwrap();
+    let mut block = template.block;
+    loop {
+        block.header.mining_hash = pow.pow_hash(&template.key, &block.header.mining_input());
+        if block.header.check_quickly(block.header.target).is_ok() {
+            assert_eq!(client.submit_block(&block).unwrap(), block.header.id());
+            return block;
+        }
+        block.header.nonce += 1;
+    }
+}
+
+/// Spends the reward of a block and pays the lowest fee.
+fn pay(keys: &KeySet, reward: &Block) -> Transaction {
+    let output =
+        |units| TxOutput { amount: Amount::from_units(units).unwrap(), address: keys.address() };
+    let input = OutPoint { source: reward.header.id(), index: REWARD_INDEX };
+    let mut tx = Transaction::payment(vec![input], vec![output(84 * COIN - 200_000)]);
+    tx.sign(Network::Local, &[output(84 * COIN)], &[keys], KeyChoice::Primary).unwrap();
+    tx
+}
+
+#[test]
+fn nodes_find_each_other_and_agree() {
+    let folders: Vec<_> = (0..3).map(|_| TempDir::new().unwrap()).collect();
+    let start_ms = old_start();
+    let keys = keys();
+    let address = keys.address().to_text(Network::Local);
+
+    // The first two mine apart, so they have something to settle.
+    let mut a = Running::start(folders[0].path(), start_ms, &[]);
+    let mut b = Running::start(folders[1].path(), start_ms, &[]);
+    let rewards: Vec<_> =
+        (0..COINBASE_MATURITY + 50).map(|n| mine(&mut a.client, &address, n, &FreePow)).collect();
+    for number in 0..40 {
+        mine(&mut b.client, &address, 10_000 + number, &FreePow);
+    }
+    assert_ne!(a.client.status().unwrap().tip, b.client.status().unwrap().tip);
+    a.client.connect(b.listen).unwrap();
+    let blocks = COINBASE_MATURITY + 90;
+    let status = wait_for(&mut a.client, "the blocks of B", |s| s.blocks == blocks);
+    assert!(status.caught_up);
+    wait_for(&mut b.client, "the blocks of A", |s| s.blocks == blocks && s.tip == status.tip);
+
+    // C knows only B, and hears of A from it.
+    let a_listen = a.listen;
+    let mut c = Running::start(folders[2].path(), start_ms, &[b.listen]);
+    wait_for(&mut c.client, "all blocks", |s| s.blocks == blocks && s.tip == status.tip);
+    // B was called by A, so it has to test A's address before passing it on.
+    wait_for(&mut c.client, "more nodes", |s| s.known_nodes >= 1);
+    c.client.connect(a_listen).unwrap();
+    wait_for(&mut c.client, "both nodes", |s| s.peers.len() == 2);
+
+    // A payment handed to C is mined by A.
+    let payment = pay(&keys, &rewards[0]);
+    let txid = c.client.submit_payment(&payment).unwrap();
+    assert_eq!(txid, payment.txid());
+    wait_for(&mut a.client, "the payment", |s| s.waiting_payments == 1);
+    let block = mine(&mut a.client, &address, 20_000, &FreePow);
+    assert_eq!(block.payments, std::slice::from_ref(&payment));
+    // It takes effect with the next block.
+    let block = mine(&mut a.client, &address, 20_001, &FreePow);
+    assert!(block.payments.is_empty());
+    for client in [&mut a.client, &mut b.client, &mut c.client] {
+        let id = block.header.id().to_string();
+        wait_for(client, "the block", |s| s.tip == id && s.waiting_payments == 0);
+    }
+    let again = c.client.submit_payment(&payment);
+    assert!(matches!(again, Err(ClientError::Refused(_))));
+
+    // B misses some blocks and catches up. It remembers the others by itself.
+    b.stop();
+    wait_for(&mut a.client, "B to leave", |s| s.peers.len() == 1);
+    for number in 0..20 {
+        mine(&mut c.client, &address, 30_000 + number, &FreePow);
+    }
+    let tip = c.client.status().unwrap().tip;
+    let mut b = Running::start(folders[1].path(), start_ms, &[]);
+    wait_for(&mut b.client, "the missed blocks", |s| s.tip == tip);
+    [a, b, c].into_iter().for_each(Running::stop);
+}
+
+#[test]
+fn a_node_never_talks_to_itself_or_twice_to_another() {
+    let folders: Vec<_> = (0..2).map(|_| TempDir::new().unwrap()).collect();
+    let start_ms = old_start();
+    let mut a = Running::start(folders[0].path(), start_ms, &[]);
+    let mut b = Running::start(folders[1].path(), start_ms, &[a.listen]);
+    a.client.connect(a.listen).unwrap();
+    a.client.connect(b.listen).unwrap();
+    for client in [&mut a.client, &mut b.client] {
+        wait_for(client, "the other node", |s| s.peers.len() == 1);
+    }
+    let end = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < end {
+        assert!(a.client.status().unwrap().peers.len() <= 1);
+        assert!(b.client.status().unwrap().peers.len() <= 1);
+        thread::sleep(Duration::from_millis(50));
+    }
+    wait_for(&mut a.client, "a steady connection", |s| s.peers.len() == 1);
+    a.stop();
+    b.stop();
+}
+
+/// Two nodes call each other at the same moment. Both must keep the same call,
+/// or none would be left.
+#[test]
+fn the_lower_name_decides_which_call_stays() {
+    let folder = TempDir::new().unwrap();
+    let start_ms = old_start();
+    let genesis = Genesis::new(Network::Local, start_ms, "").unwrap().id();
+    let mut node = Running::start(folder.path(), start_ms, &[]);
+    for (name, node_wins) in [(u64::MAX, true), (0, false)] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut greeting = name.to_bytes();
+        greeting.extend(listener.local_addr().unwrap().port().to_bytes());
+        greeting.extend([0; 4]);
+
+        node.client.connect(listener.local_addr().unwrap()).unwrap();
+        let stream = listener.accept().unwrap().0;
+        let (mut called, receiver_of_call) =
+            accept(stream.try_clone().unwrap(), stream, &genesis).unwrap();
+        called.send(&greeting).unwrap();
+        wait_for(&mut node.client, "its call", |s| s.peers.iter().any(|peer| peer.outgoing));
+
+        let stream = TcpStream::connect(node.listen).unwrap();
+        let (mut sender, mut receiver) =
+            connect(stream.try_clone().unwrap(), stream, &genesis).unwrap();
+        sender.send(&greeting).unwrap();
+        receiver.receive().unwrap();
+        // Whoever stays connected is asked for blocks.
+        assert_eq!(receiver.receive().is_err(), node_wins);
+        let peers = node.client.status().unwrap().peers;
+        assert_eq!(peers.iter().map(|peer| peer.outgoing).collect::<Vec<_>>(), [node_wins]);
+        drop((called, receiver_of_call, sender, receiver, listener));
+        wait_for(&mut node.client, "the end", |s| s.peers.is_empty());
+    }
+    node.stop();
+}
+
+/// Someone asks for blocks without end and never takes them.
+#[test]
+fn a_greedy_node_cannot_stop_the_others() {
+    let folder = TempDir::new().unwrap();
+    let start_ms = old_start();
+    let address = keys().address().to_text(Network::Local);
+    let mut node = Running::start(folder.path(), start_ms, &[]);
+    let block = mine(&mut node.client, &address, 0, &FreePow);
+
+    let genesis = Genesis::new(Network::Local, start_ms, "").unwrap().id();
+    let stream = TcpStream::connect(node.listen).unwrap();
+    let (mut sender, _receiver) = connect(stream.try_clone().unwrap(), stream, &genesis).unwrap();
+    // A greeting: name, no port, no other nodes.
+    sender.send(&[7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap();
+    wait_for(&mut node.client, "the greedy node", |s| s.peers.len() == 1);
+    let question = Message::GetBlocks(vec![block.header.id(); 16]).to_bytes();
+    let start = Instant::now();
+    let greedy = thread::spawn(move || while sender.send(&question).is_ok() {});
+    for number in 1..200 {
+        mine(&mut node.client, &address, number, &FreePow);
+    }
+    wait_for(&mut node.client, "the greedy node to be dropped", |s| s.peers.is_empty());
+    // Not only because it never answers, which takes 20 seconds.
+    assert!(start.elapsed() < Duration::from_secs(15));
+    greedy.join().unwrap();
+    node.stop();
+}
+
+#[test]
+fn strangers_cannot_give_orders() {
+    let folder = TempDir::new().unwrap();
+    let mut node = Running::start(folder.path(), old_start(), &[]);
+    let file = fs::read_to_string(folder.path().join(FILE_NAME)).unwrap();
+    let file: serde_json::Value = serde_json::from_str(&file).unwrap();
+    let port = u16::try_from(file["port"].as_u64().unwrap()).unwrap();
+    let say = |text: &str| {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream.write_all(text.as_bytes()).unwrap();
+        stream.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut answer = String::new();
+        // The node may hang up before it has read everything.
+        let _ = stream.read_to_string(&mut answer);
+        answer
+    };
+
+    let stop = r#"{"secret":"SECRET","method":"stop"}"#;
+    assert!(say(&format!("{stop}\n")).contains("the secret is wrong"));
+    assert!(say("{\"method\":\"stop\"}\n").contains("the secret is wrong"));
+    // What a web page could send, even if it knew the secret.
+    let stop = stop.replace("SECRET", file["secret"].as_str().unwrap());
+    assert_eq!(say(&format!("POST / HTTP/1.1\r\nHost: x\r\n\r\n{stop}\n")), "");
+    // Without the end of the line, the request may be cut short.
+    assert_eq!(say(&stop), "");
+    let status = stop.replace("stop", "status");
+    let answer = say(&format!("{status}\n{}\n", status.replace("status", "nonsense")));
+    let answers: Vec<_> = answer.lines().collect();
+    assert!(answers[0].starts_with(r#"{"ok":"#) && answers[1].starts_with(r#"{"error":"#));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(folder.path().join(FILE_NAME)).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    let refused = |result: Result<_, ClientError>| match result {
+        Err(ClientError::Refused(error)) => error,
+        other => panic!("{:?}", other.map(|_: zero1_node::control::Template| ())),
+    };
+    refused(node.client.template("nonsense", &[]));
+    let main = keys().address().to_text(Network::Main);
+    refused(node.client.template(&main, &[]));
+    let address = keys().address().to_text(Network::Local);
+    refused(node.client.template(&address, &[0; 200]));
+    let mut block = node.client.template(&address, &[]).unwrap().block;
+    block.header.timestamp_ms += 1_000_000;
+    assert!(matches!(node.client.submit_block(&block), Err(ClientError::Refused(_))));
+    assert_eq!(node.client.status().unwrap().blocks, 0);
+    node.stop();
+}
+
+/// The program itself, with the real mining hash.
+struct Program {
+    child: Child,
+    client: Client,
+    listen: SocketAddr,
+}
+
+impl Program {
+    fn start(folder: &Path, start_ms: u64, connect: Option<SocketAddr>) -> Self {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_zero1-node"));
+        command.arg("--folder").arg(folder).args(["--listen", "127.0.0.1:0"]);
+        command.args(["--start", &start_ms.to_string()]);
+        if let Some(node) = connect {
+            command.args(["--connect", &node.to_string()]);
+        }
+        let mut child = command.stdout(Stdio::piped()).spawn().unwrap();
+        // It prints this once it is ready.
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let ready = lines.find(|line| line.as_ref().unwrap().starts_with("others can join"));
+        ready.expect("the program has started").unwrap();
+        thread::spawn(move || lines.for_each(drop));
+        let mut client = Client::open(folder).unwrap();
+        let listen = client.status().unwrap().listen.unwrap();
+        Self { child, client, listen }
+    }
+}
+
+impl Drop for Program {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn the_program_survives_being_killed() {
+    let folders: Vec<_> = (0..2).map(|_| TempDir::new().unwrap()).collect();
+    let start_ms = old_start();
+    let address = keys().address().to_text(Network::Local);
+    let pow = MiningKeys::default();
+
+    let mut a = Program::start(folders[0].path(), start_ms, None);
+    let mut b = Program::start(folders[1].path(), start_ms, Some(a.listen));
+    for number in 0..10 {
+        mine(&mut a.client, &address, number, &pow);
+    }
+    let tip = a.client.status().unwrap().tip;
+    wait_for(&mut b.client, "the blocks", |s| s.tip == tip);
+
+    drop(b);
+    for number in 10..15 {
+        mine(&mut a.client, &address, number, &pow);
+    }
+    let tip = a.client.status().unwrap().tip;
+    let mut b = Program::start(folders[1].path(), start_ms, None);
+    assert!(b.client.status().unwrap().blocks >= 10);
+    // It remembers where A is.
+    wait_for(&mut b.client, "the missed blocks", |s| s.tip == tip);
+
+    let run = |arguments: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_zero1-node"));
+        command.arg("--folder").arg(folders[1].path()).args(arguments).output().unwrap()
+    };
+    let output = run(&["status"]);
+    assert!(output.status.success());
+    let status: Status = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!((status.tip, status.blocks), (tip, 15));
+    // One folder belongs to one node and one network.
+    assert!(!run(&["--listen", "none"]).status.success());
+    assert!(!run(&["--start", "5"]).status.success());
+    assert!(!run(&["--nonsense"]).status.success());
+    assert!(run(&["stop"]).status.success());
+    assert!(b.child.wait().unwrap().success());
+    assert!(!run(&["status"]).status.success());
+}
+
+/// Connections that say nothing must not take up all places for long.
+#[test]
+fn silent_connections_are_dropped() {
+    let folder = TempDir::new().unwrap();
+    let start_ms = old_start();
+    let node = Running::start(folder.path(), start_ms, &[]);
+    let start = Instant::now();
+    let silent: Vec<_> = (0..40)
+        .map(|_| {
+            let mut stream = TcpStream::connect(node.listen).unwrap();
+            thread::spawn(move || {
+                // Ends when the node hangs up.
+                let _ = stream.read_to_end(&mut Vec::new());
+                Instant::now()
+            })
+        })
+        .collect();
+    let ends: Vec<_> =
+        silent.into_iter().map(|thread| thread.join().unwrap().duration_since(start)).collect();
+    let refused = ends.iter().filter(|end| **end < Duration::from_secs(8)).count();
+    assert_eq!(refused, 8);
+    assert!(ends.iter().all(|end| *end < Duration::from_secs(30)));
+    // Now there is room again.
+    let folder = TempDir::new().unwrap();
+    let mut other = Running::start(folder.path(), start_ms, &[node.listen]);
+    wait_for(&mut other.client, "a place", |s| s.peers.len() == 1);
+    other.stop();
+    let listen = node.listen;
+    node.stop();
+    // The port is free again.
+    let start = Instant::now();
+    while TcpListener::bind(listen).is_err() {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn large_answers_are_split() {
+    let ids = vec![Hash256::default(); 25];
+    let split = |message: Message| Message::split_question(&message.to_bytes());
+    let blocks = split(Message::GetBlocks(ids.clone())).unwrap();
+    assert_eq!(blocks, vec![Message::GetBlocks(vec![ids[0]]); 25]);
+    let payments = split(Message::GetPayments(ids.clone())).unwrap();
+    let sizes: Vec<_> = payments
+        .iter()
+        .map(|part| match part {
+            Message::GetPayments(ids) => ids.len(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(sizes, [10, 10, 5]);
+    let known = Message::GetIds { known: ids };
+    assert_eq!(split(known.clone()), Some(vec![known]));
+    assert_eq!(split(Message::Ping), None);
+    // The hub deals with what cannot be read.
+    assert_eq!(Message::split_question(&[3, 9]), None);
+    assert!(Message::from_bytes(&[3, 9]).is_err());
+}

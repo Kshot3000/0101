@@ -1,7 +1,22 @@
-//! What a node does with what it hears from others.
+//! The node: follows the chain, shares blocks and payments with other nodes,
+//! and serves wallets and miners on the same computer.
+//!
+//! - [`Hub`] decides what to do with what a node hears. It does no input or
+//!   output.
+//! - [`Node`] is the running program around it: connections, finding other
+//!   nodes, and the control interface.
+//! - [`control::Client`] talks to a running node.
 
+mod book;
+pub mod control;
 mod hub;
+mod keys;
 mod message;
+mod peer;
+mod program;
 
+pub use book::Book;
 pub use hub::{Action, Hub, PeerId, Reason};
+pub use keys::{MiningKeys, Pow};
 pub use message::{MAX_IDS, Message};
+pub use program::{Config, Node, NodeError};

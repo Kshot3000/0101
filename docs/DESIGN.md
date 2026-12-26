@@ -107,6 +107,7 @@ The reward starts at 84 coins per block and halves every 125 million rewarded bl
 ## Risks
 
 - **Overpowered at launch.** This is the largest risk for any small proof-of-work coin. A long public testnet and an announced launch date help miners arrive early.
+- **Surrounding a node.** Someone could try to fill all connections of a node with their own computers and hide the real chain from it. So a node starts eight connections itself, each to a different part of the internet, and limits how many others can come from one part. Nodes pass on only addresses that they have reached themselves.
 - **Untested combination.** RandomX, a blockDAG and large post-quantum signatures each work alone. No chain running all three turned up in this research, so the testnet must prove the mix.
 - **Slow first sync.** A year of blocks holds about 31.6 million mining proofs. Checking them all could take roughly six hours on the 4-core test server in its fast mode. The block format allows a shortcut: the quick check of a year of blocks takes about half a minute, and a random sample gets the full check. The shortcut still has to be built and tested, and it relies on most mining power being honest.
 - **Close competition.** [Quantus](https://finbold.com/quantus-launches-mainnet-with-post-quantum-cryptography-from-block-one-as-quantum-threat-grows/) launched in September 2026 with ML-DSA signatures, proof-of-work, 12-second blocks and a 21 million cap. CPU mining, the backup key and faster blocks are what set 0101 apart.

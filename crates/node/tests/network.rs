@@ -708,6 +708,21 @@ fn another_signature_is_no_obstacle() {
     assert_eq!(tip(&lab.hub), id);
 }
 
+/// Otherwise a short question could ask for far more than a block.
+#[test]
+fn a_payment_cannot_be_asked_for_twice_at_once() {
+    let rewards = chain(COINBASE_MATURITY + 5);
+    let mut lab = Lab::new(&rewards, 1);
+    let block = mine_with(&lab.hub, vec![pay(rewards[0].header.id())], lab.now);
+    let id = block.header.id();
+    lab.hub.submit_block(block, lab.now).unwrap();
+    lab.said();
+    lab.tell(1, Message::GetBlockPayments { block: id, numbers: vec![0] });
+    assert!(matches!(lab.said()[..], [(1, Ok(Message::BlockPayments { .. }))]));
+    lab.tell(1, Message::GetBlockPayments { block: id, numbers: vec![0, 0] });
+    assert!(lab.said().contains(&(1, Err(Reason::Unreadable))));
+}
+
 #[test]
 fn quiet_connections_are_tested_and_dropped() {
     let mut lab = Lab::new(&[], 1);
