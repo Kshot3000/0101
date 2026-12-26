@@ -28,7 +28,8 @@ Items are built in order. Each one is finished when its tests pass in CI and it 
 
 - [x] Wallet: backup phrase, sending, receiving, balance
 - [x] Miner program
-- [ ] Windows, macOS and Linux builds
+- [x] Windows, macOS and Linux builds, tried out on every change. None are published yet
+- [ ] One program with a window that runs the node, the wallet and the miner, for people who do not use a terminal
 - [ ] Discarding old signatures to save disk space
 - [ ] Faster first sync: download the unspent coins, quick-check all headers and fully check a random sample, without holding them all in memory
 

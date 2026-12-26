@@ -16,6 +16,8 @@ unsafe_code = "forbid"
 # Consensus arithmetic must never wrap silently, in any build.
 [profile.release]
 overflow-checks = true
+# Smaller programs to download.
+strip = true
 
 # Post-quantum signing is very slow without optimization.
 [profile.test]

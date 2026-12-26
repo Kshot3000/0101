@@ -77,6 +77,10 @@ fn run(mut arguments: impl Iterator<Item = String>) -> Result<(), Error> {
                 println!("{HELP}");
                 return Ok(());
             }
+            "--version" => {
+                println!("zero1-wallet {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
             "--wallet" => wallet = Some(PathBuf::from(value()?)),
             "--node" => node = Some(PathBuf::from(value()?)),
             "--fee" => {

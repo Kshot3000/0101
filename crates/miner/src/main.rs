@@ -70,6 +70,10 @@ fn run(mut arguments: impl Iterator<Item = String>) -> Result<(), Error> {
                 println!("{HELP}");
                 return Ok(());
             }
+            "--version" => {
+                println!("zero1-miner {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
             "--address" => address = Some(value()?),
             "--threads" => {
                 let number = value()?;
