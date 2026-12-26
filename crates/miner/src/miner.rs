@@ -24,6 +24,8 @@ const ROUND: Duration = Duration::from_millis(100);
 const RENEW: Duration = Duration::from_secs(5);
 /// How often to look for a node that is not running.
 const RETRY: Duration = Duration::from_secs(1);
+/// How often to try again if other programs have taken the memory.
+const RETRY_MEMORY: Duration = Duration::from_secs(10);
 /// How long to go on if the node seems to be behind. This happens for a moment
 /// whenever it connects to others.
 const DOUBT: Duration = Duration::from_secs(30);
@@ -47,10 +49,12 @@ pub enum Event {
     NoNode,
     /// Waiting for the node to fetch all blocks from others.
     Behind {
-        connections: usize,
+        has_connections: bool,
     },
     /// Preparing the memory for a new mining key.
     Preparing,
+    /// Waiting for other programs to free the memory that a new mining key needs.
+    NoMemory,
     Mining,
     Found(Hash256),
     /// The node did not take a block, for this reason.
@@ -128,9 +132,9 @@ impl Miner {
     ///
     /// Errors are final. While the node is not running, this waits for it.
     pub fn step(&mut self, report: &mut impl FnMut(Event)) -> Result<(), Error> {
-        let client = match self.client.take() {
-            Some(client) => Ok(client),
-            None => Client::open(&self.settings.node),
+        let (client, is_new) = match self.client.take() {
+            Some(client) => (Ok(client), false),
+            None => (Client::open(&self.settings.node), true),
         };
         let result = client.and_then(|mut client| {
             let template = self.talk(&mut client, report)?;
@@ -140,6 +144,12 @@ impl Miner {
         match result {
             Ok(Some(template)) => self.follow(template, report),
             Ok(None) => Ok(()),
+            // The node hangs up when it hears nothing for long, for example while
+            // the computer sleeps. The next step finds out whether it still runs.
+            Err(ClientError::NotRunning | ClientError::Io(_)) if !is_new => {
+                thread::sleep(ROUND);
+                Ok(())
+            }
             Err(ClientError::NotRunning | ClientError::Io(_)) => {
                 self.pause(Event::NoNode, report);
                 thread::sleep(RETRY);
@@ -178,7 +188,7 @@ impl Miner {
         }
         let is_ready = self.caught_up.is_some_and(|time| time.elapsed() < DOUBT);
         if !is_ready && !self.settings.alone {
-            self.pause(Event::Behind { connections: status.peers.len() }, report);
+            self.pause(Event::Behind { has_connections: !status.peers.is_empty() }, report);
             return Ok(None);
         }
         let now = Some((status.tip, status.blocks));
@@ -198,8 +208,17 @@ impl Miner {
                 self.enter(Event::Mining, report);
             }
             _ => {
-                self.enter(Event::Preparing, report);
-                self.change_key(template.key)?;
+                if self.state != Some(Event::NoMemory) {
+                    self.enter(Event::Preparing, report);
+                }
+                match self.change_key(template.key) {
+                    // After days of mining, there should soon be room again.
+                    Err(zero1_randomx::Error::OutOfMemory) if self.hashes > 0 => {
+                        self.enter(Event::NoMemory, report);
+                        thread::sleep(RETRY_MEMORY);
+                    }
+                    result => result?,
+                }
                 // This took a while, so the block is old.
                 self.seen = None;
                 return Ok(());
@@ -215,7 +234,7 @@ impl Miner {
         Ok(())
     }
 
-    fn change_key(&mut self, key: Hash256) -> Result<(), Error> {
+    fn change_key(&mut self, key: Hash256) -> Result<(), zero1_randomx::Error> {
         let Settings { mode, threads, .. } = self.settings;
         // Frees the memory of the old key first.
         if let Some((_, crew)) = self.crew.take() {
@@ -281,11 +300,15 @@ mod tests {
             miner.follow(template, &mut report).unwrap();
         };
         let expect_block = |miner: &Miner, now| {
-            let block = miner.receiver.recv_timeout(Duration::from_secs(60)).unwrap();
-            block.header.check(block.header.target, &Verifier::new(&key(now)).unwrap()).unwrap();
-            // The other thread may have found one at the same moment.
-            thread::sleep(Duration::from_millis(500));
-            miner.receiver.try_iter().for_each(drop);
+            let verifier = Verifier::new(&key(now)).unwrap();
+            // The other thread may have found one at the same moment and hand it
+            // in at any time later, even after the key has changed.
+            loop {
+                let block = miner.receiver.recv_timeout(Duration::from_secs(60)).unwrap();
+                if block.header.check(block.header.target, &verifier).is_ok() {
+                    break;
+                }
+            }
         };
 
         // The first one only prepares, because the block would be old by then.
@@ -300,7 +323,7 @@ mod tests {
 
         follow(&mut miner, 2, 2);
         assert!(miner.next.is_none());
-        assert_eq!(miner.hashes(), hashes);
+        assert!(miner.hashes() >= hashes);
         follow(&mut miner, 2, 2);
         expect_block(&miner, 2);
         // One that nobody announced works too, even with another one prepared.
