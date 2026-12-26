@@ -13,6 +13,11 @@ They have no windows of their own. Open a terminal in this folder:
   macOS     Right-click the folder, "New Terminal at Folder"
   Linux     Right-click the folder, "Open in Terminal"
 
+Windows and macOS may warn that they do not know these programs, because the
+programs are not signed yet. If you got them from the address at the end of this
+file, you can allow them. On macOS, do so in System Settings, "Privacy &
+Security", after the first try.
+
 How fast is this computer?
 
   @RUN@zero1-miner test
