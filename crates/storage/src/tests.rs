@@ -11,7 +11,7 @@ use zero1_consensus::{
 };
 use zero1_core::{
     amount::{Amount, COIN},
-    block::{BLOCK_VERSION, Coinbase, tx_root, witness_root},
+    block::{BLOCK_VERSION, BlockHeader, Coinbase, tx_root, witness_root},
     keys::{KeySet, Seed},
     network::Network,
     pow::CompactTarget,
@@ -169,7 +169,8 @@ fn genesis() -> Genesis {
 /// Opens a chain on which history is final after 30 blocks.
 fn open(disk: &Disk) -> Result<Chain, StorageError> {
     let easiest = CompactTarget::from_target(primitive_types::U256::MAX);
-    let depths = Depths { merge: 25, finality: 30 };
+    // Short enough for old headers to leave the memory in these tests.
+    let depths = Depths { history: 150, ..Depths::new(25, 30) };
     let headers = HeaderDag::new(&genesis().block().header, easiest, depths).unwrap();
     Chain::load(Builder::new().create_with_backend(disk.clone())?, genesis(), headers)
 }
@@ -299,16 +300,34 @@ impl BlockSource for Loaded<'_> {
 /// The balances worked out again in memory, from all blocks.
 fn worked_out(chain: &Chain) -> ChainState {
     let mut state = genesis().chain_state();
-    let dag = chain.headers().dag();
-    state.move_to(&dag.selected_tip(), dag, &Loaded(chain)).unwrap();
+    let tip = chain.headers().dag().selected_tip();
+    state.move_to(&tip, all_headers(chain).dag(), &Loaded(chain)).unwrap();
     state
+}
+
+/// The headers of all blocks on disk, put in order again from genesis.
+fn all_headers(chain: &Chain) -> HeaderDag {
+    let mut headers = genesis().header_dag();
+    let table = chain.db.begin_read().unwrap().open_table(BLOCKS).unwrap();
+    let mut left: Vec<Block> = table
+        .iter()
+        .unwrap()
+        .map(|entry| Block::from_bytes(entry.unwrap().1.value()).unwrap())
+        .collect();
+    while !left.is_empty() {
+        left.retain(|block| {
+            let is_ready = block.header.parents.iter().all(|id| headers.dag().contains(id));
+            is_ready.then(|| headers.insert_checked(&block.header).unwrap()).is_none()
+        });
+    }
+    headers
 }
 
 fn assert_correct(chain: &Chain) {
     let state = worked_out(chain);
     let found = contents(chain);
     assert_eq!(found.tip, state.tip());
-    assert_eq!(found.blocks + 1, chain.headers().dag().len() as u64);
+    assert_eq!(found.blocks, chain.block_count().unwrap());
     let expected = state.utxos().iter().map(|(at, entry)| (*at, format!("{entry:?}"))).collect();
     assert_eq!(found.utxos, expected);
     assert_eq!(found.root, state_root(state.utxos().iter()));
@@ -555,7 +574,9 @@ fn damage_is_noticed() {
         open(&disk).map(|_| ())
     };
     assert!(open_after(&|_| ()).is_ok());
-    let error = open_after(&|t| drop(t.open_table(HEADERS).unwrap().remove(500)));
+    let error = open_after(&|t| {
+        drop(t.open_table(HEADERS).unwrap().remove(STORY.blocks[0].header.parents[0].0))
+    });
     assert!(matches!(error, Err(StorageError::Damaged(_))));
     let error = open_after(&|t| {
         set_meta(&mut t.open_table(META).unwrap(), "tip", &genesis().id()).unwrap();
@@ -590,4 +611,53 @@ fn damage_is_noticed() {
     transaction.commit().unwrap();
     let result = STORY.blocks.iter().find_map(|block| add(&mut chain, block).err());
     assert!(matches!(result, Some(AddError::Storage(StorageError::Damaged(_)))));
+}
+
+/// What leaves the memory can still be listed.
+#[test]
+fn old_history_stays_on_disk() {
+    let disk = Disk::from_bytes(STORY.disk.clone(), None);
+    let mut chain = open(&disk).unwrap();
+    // Two blocks at a time, which the next ones merge.
+    for _ in 0..200 {
+        let parents = chain.headers().dag().parents_for_new_block();
+        for _ in 0..2 {
+            let block = mine(chain.headers(), parents.clone(), vec![]);
+            add(&mut chain, &block).unwrap();
+        }
+        chain.finalize().unwrap();
+    }
+    let count = chain.block_count().unwrap();
+    assert!(count > 1_000 && chain.headers().dag().len() < 500);
+
+    let all = all_headers(&chain);
+    let tip = chain.headers().dag().selected_tip();
+    let oldest = chain.headers().dag().selected_chain(&tip).last().unwrap();
+    let mut old: Vec<_> = all.dag().selected_chain(&oldest).collect();
+    old.reverse();
+    let mut order = Vec::new();
+    for id in &old[1..] {
+        order.extend(all.dag().placement(id).unwrap().order.into_iter().skip(1));
+        order.push(*id);
+    }
+    assert!(order.len() > old.len(), "some blocks must be merged");
+    assert_eq!(chain.history_after(&old[0], usize::MAX).unwrap(), Some(order.clone()));
+    for start in [0, 1, old.len() / 2, old.len() - 1] {
+        let position = all.dag().position(&old[start]).unwrap();
+        assert_eq!(chain.old_chain_block_at(position).unwrap(), old[start]);
+        assert!(chain.contains(&old[start]).unwrap());
+        let list = chain.history_after(&old[start], 10).unwrap().unwrap();
+        let first = order.iter().position(|id| *id == old[start]).map_or(0, |at| at + 1);
+        assert_eq!(list, order[first..first + list.len()]);
+        if start + 1 < old.len() {
+            assert!(list.len() >= 10 && old.contains(list.last().unwrap()));
+        } else {
+            assert!(list.is_empty());
+        }
+    }
+    assert_eq!(chain.old_chain_block_at(u64::MAX).unwrap(), oldest);
+    let merged = order.iter().find(|id| !old.contains(id)).unwrap();
+    assert_eq!(chain.history_after(merged, 10).unwrap(), None);
+    assert!(!chain.contains(&Hash256([9; 32])).unwrap());
+    assert_eq!(chain.headers().dag().key_block(&tip, 1_000), Some(genesis().id()));
 }

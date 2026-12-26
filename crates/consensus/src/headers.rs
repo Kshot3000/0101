@@ -7,12 +7,11 @@ use thiserror::Error;
 use zero1_core::{
     block::{BlockError, BlockHeader},
     hash::Hash256,
-    pow::{CompactTarget, PowHasher, key_position},
-    state_root::state_position,
+    pow::{CompactTarget, PowHasher},
 };
 
 use crate::{
-    dag::{BlockDag, DagError, Depths, Placement},
+    dag::{BlockDag, DagError, Depths, Placement, Pruned, Record},
     difficulty::Schedule,
 };
 
@@ -80,28 +79,57 @@ impl Requirements {
     }
 }
 
-/// All known headers, checked and in order.
+/// The headers that a node keeps in memory, checked and in order.
 pub struct HeaderDag {
     dag: BlockDag,
     timestamps: HashMap<Hash256, u64>,
     schedule: Schedule,
+    genesis: Hash256,
+    depths: Depths,
 }
+
+/// A header's place in the graph, and its timestamp.
+pub type HeaderRecord = (Record, u64);
 
 impl HeaderDag {
     /// Starts from a genesis header, which is trusted. Returns `None` if one of
     /// the targets is invalid.
     pub fn new(genesis: &BlockHeader, easiest: CompactTarget, depths: Depths) -> Option<Self> {
+        let id = genesis.id();
+        let timestamps = HashMap::from([(id, genesis.timestamp_ms)]);
+        let dag = BlockDag::with_depths(id, depths);
         let schedule = Schedule {
             genesis_time_ms: genesis.timestamp_ms,
             genesis_target: genesis.target.expand()?,
             easiest_target: easiest.expand()?,
         };
-        let id = genesis.id();
-        Some(Self {
-            dag: BlockDag::with_depths(id, depths),
-            timestamps: HashMap::from([(id, genesis.timestamp_ms)]),
-            schedule,
-        })
+        Some(Self { dag, timestamps, schedule, genesis: id, depths })
+    }
+
+    /// What to store about a header, see [`HeaderDag::restore`]. `None` if it is
+    /// not in memory.
+    pub fn record(&self, id: &Hash256) -> Option<HeaderRecord> {
+        Some((self.dag.record(id)?, *self.timestamps.get(id)?))
+    }
+
+    /// Goes back to where a node was when it had these headers in memory. The
+    /// order of the records does not matter. Returns `None` if they do not fit
+    /// together.
+    pub fn restore(self, mut records: Vec<HeaderRecord>, final_block: &Hash256) -> Option<Self> {
+        records.sort_by_cached_key(|(record, _)| record.weight());
+        let timestamps = records.iter().map(|(record, time)| (record.weight().1, *time)).collect();
+        let records = records.into_iter().map(|(record, _)| record).collect();
+        let dag = BlockDag::restore(records, final_block, self.depths)?;
+        Some(Self { dag, timestamps, ..self })
+    }
+
+    /// See [`BlockDag::prune`].
+    pub fn prune(&mut self) -> Option<Pruned> {
+        let pruned = self.dag.prune()?;
+        for id in &pruned.removed {
+            self.timestamps.remove(id);
+        }
+        Some(pruned)
     }
 
     pub fn dag(&self) -> &BlockDag {
@@ -122,26 +150,20 @@ impl HeaderDag {
         // `pace` counts genesis, which was not mined.
         let target = self.schedule.target(self.timestamps[parent], placement.pace - 1);
 
-        let mut times: Vec<u64> = self
-            .dag
-            .selected_chain(parent)
-            .take(MEDIAN_BLOCKS)
-            .map(|id| self.timestamps[&id])
-            .collect();
+        let recent: Vec<Hash256> = self.dag.selected_chain(parent).take(MEDIAN_BLOCKS).collect();
+        if recent.len() < MEDIAN_BLOCKS && recent.last() != Some(&self.genesis) {
+            // The rest is no longer in memory.
+            return Err(DagError::AgainstFinality.into());
+        }
+        let mut times: Vec<u64> = recent.iter().map(|id| self.timestamps[id]).collect();
         times.sort_unstable();
         let min_timestamp_ms = times[times.len() / 2] + 1;
 
-        let chain_block = |position| {
-            self.dag.chain_block_at(parent, position).expect("the selected parent is known")
-        };
-        let pow_key = chain_block(key_position(placement.blue_score));
-        let state_block = chain_block(state_position(placement.blue_score));
+        let position = placement.blue_score;
+        let known = "the selected parent is known and just before the new block";
+        let pow_key = self.dag.key_block(parent, position).expect(known);
+        let state_block = self.dag.state_block(parent, position).expect(known);
         Ok(Requirements { placement, target, min_timestamp_ms, pow_key, state_block })
-    }
-
-    /// See [`BlockDag::restore_final`].
-    pub fn restore_final(&mut self, block: &Hash256) -> bool {
-        self.dag.restore_final(block)
     }
 
     /// Checks a header and adds it.

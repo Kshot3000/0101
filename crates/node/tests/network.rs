@@ -7,6 +7,7 @@ use std::{
 
 use redb::backends::InMemoryBackend;
 use zero1_consensus::{
+    dag::Depths,
     genesis::Genesis,
     headers::{KeyedPow, MAX_FUTURE_MS},
     state::REWARD_INDEX,
@@ -43,7 +44,11 @@ impl KeyedPow for FreePow {
 }
 
 fn hub() -> Hub<FreePow> {
-    let genesis = Genesis::new(Network::Local, START, "").unwrap();
+    hub_with(Depths::default())
+}
+
+fn hub_with(depths: Depths) -> Hub<FreePow> {
+    let genesis = Genesis::new(Network::Local, START, "").unwrap().with_depths(depths);
     let chain = Chain::open_on(InMemoryBackend::new(), genesis).unwrap();
     Hub::new(chain, Pool::new(Limits::default()), FreePow)
 }
@@ -70,7 +75,7 @@ fn tip(hub: &Hub<FreePow>) -> Hash256 {
 }
 
 fn len(hub: &Hub<FreePow>) -> usize {
-    hub.chain().headers().dag().len()
+    hub.chain().block_count().unwrap() as usize + 1
 }
 
 /// Spends the reward of a block and pays the lowest fee.
@@ -111,7 +116,7 @@ impl Net {
         self.links.insert(ends[0], ends[1]);
         self.links.insert(ends[1], ends[0]);
         for (node, name) in ends {
-            self.nodes[node].connect(name, self.now);
+            self.nodes[node].connect(name, self.now).unwrap();
             self.collect(node);
         }
     }
@@ -289,6 +294,76 @@ fn a_new_node_catches_up() {
     assert!(sent < blocks as usize + 200, "{sent}");
 }
 
+/// Nodes keep only recent headers in memory, but still bring others up to date
+/// from any point.
+#[test]
+fn nodes_help_others_with_old_history() {
+    let short = || hub_with(Depths { merge: 60, finality: 100, history: 300 });
+    let mut net = Net::new(0);
+    net.nodes.extend((0..4).map(|_| short()));
+    for node in 1..4 {
+        net.link(0, node);
+    }
+    let mut random = Random(5);
+    let mut mine = |net: &mut Net, blocks| {
+        for _ in 0..blocks {
+            net.mine(random.below(3));
+            net.run(50 * random.below(30) as u64);
+        }
+        net.run(3_000);
+    };
+    mine(&mut net, 150);
+    net.unlink(0, 3);
+    let left_at = len(&net.nodes[3]);
+    mine(&mut net, 3_500);
+    let in_memory = |net: &Net, node: usize| net.nodes[node].chain().headers().dag().len();
+    assert!(in_memory(&net, 0) < 1_000, "{}", in_memory(&net, 0));
+    let dag = net.nodes[0].chain().headers().dag();
+    assert!(!dag.contains(&tip(&net.nodes[3])));
+
+    // One was away for long, and one is new.
+    net.counts.clear();
+    net.nodes.push(short());
+    net.link(3, 0);
+    net.link(4, 1);
+    net.run(60_000);
+    net.assert_agreement();
+    mine(&mut net, 100);
+    net.assert_agreement();
+    assert!(net.nodes.iter().all(Hub::is_caught_up));
+    assert!(in_memory(&net, 4) < 1_000);
+    let missed = len(&net.nodes[0]) - left_at + len(&net.nodes[0]);
+    assert!(net.counts["Block"] < missed, "{} {missed}", net.counts["Block"]);
+
+    // Whoever comes back after a short while hardly has to ask for anything.
+    net.counts.clear();
+    net.unlink(1, 4);
+    mine(&mut net, 10);
+    net.link(4, 1);
+    net.run(5_000);
+    net.assert_agreement();
+    assert!(net.counts["GetIds"] <= 4 && net.counts["Block"] <= 12, "{:?}", net.counts);
+
+    // To someone far behind, a node also names old blocks. Otherwise it would
+    // be told everything since genesis.
+    let (now, node) = (net.now, &mut net.nodes[0]);
+    node.connect(1_000, now).unwrap();
+    let [Action::Send(1_000, question)] = &node.take_actions()[..] else { panic!() };
+    let Ok(Message::GetIds { known }) = Message::from_bytes(question) else { panic!() };
+    let dag = node.chain().headers().dag();
+    let old = known.iter().filter(|id| !dag.contains(id)).count();
+    assert!(old >= 3, "{old} of {}", known.len());
+
+    // A new block on top of old history is of no interest, but no crime.
+    let nothing = Message::Ids { ids: vec![], more: false };
+    node.receive(1_000, &nothing.to_bytes(), now).unwrap();
+    node.take_actions();
+    let mut block = (*node.chain().block(&known[known.len() - 2]).unwrap().unwrap()).clone();
+    block.header.nonce += 1;
+    node.receive(1_000, &announcement(&block).to_bytes(), now).unwrap();
+    assert_eq!(node.take_actions(), []);
+}
+
 /// Payments reach miners at the other end, and blocks do not repeat them.
 #[test]
 fn payments_travel_once() {
@@ -435,7 +510,7 @@ impl Lab {
             lab.hub.submit_block(Block::clone(block), lab.now).unwrap();
         }
         for id in 1..=peers {
-            lab.hub.connect(id, lab.now);
+            lab.hub.connect(id, lab.now).unwrap();
             lab.tell(id, Message::Ids { ids: vec![], more: false });
         }
         assert_eq!(lab.hub.is_caught_up(), peers > 0);
@@ -580,7 +655,7 @@ fn whoever_does_not_deliver_is_replaced() {
     // Both offer the same blocks, but the first one never sends any.
     let mut lab = Lab::new(&[], 0);
     for id in [1, 2] {
-        lab.hub.connect(id, lab.now);
+        lab.hub.connect(id, lab.now).unwrap();
         lab.tell(id, Message::Ids { ids: ids(&blocks), more: false });
     }
     let mut expelled = None;
@@ -644,7 +719,7 @@ fn whoever_does_not_deliver_is_replaced() {
 fn a_list_that_leaves_out_blocks_leads_nowhere() {
     let blocks = chain(6);
     let mut lab = Lab::new(&[], 0);
-    lab.hub.connect(1, lab.now);
+    lab.hub.connect(1, lab.now).unwrap();
     let gap = [&ids(&blocks[..2])[..], &ids(&blocks[3..])].concat();
     lab.tell(1, Message::Ids { ids: gap, more: false });
     for block in [&blocks[..2], &blocks[3..]].concat() {
@@ -659,7 +734,7 @@ fn a_list_that_leaves_out_blocks_leads_nowhere() {
 fn nothing_is_missed_while_catching_up() {
     let blocks = chain(3);
     let mut lab = Lab::new(&[], 0);
-    lab.hub.connect(1, lab.now);
+    lab.hub.connect(1, lab.now).unwrap();
     lab.said();
     lab.tell(1, announcement(&blocks[2]));
     assert_eq!(lab.said(), []);

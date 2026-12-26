@@ -4,8 +4,8 @@
 //! who owns what afterwards, and how to undo it. After a crash or a power
 //! failure, the file is as it was after some earlier block, never in between.
 //!
-//! Only headers are also kept in memory, because the block order is worked out
-//! from them. They are read again when a node starts.
+//! Only recent headers are also kept in memory, because the block order is
+//! worked out from them. They are read again when a node starts.
 
 mod state;
 mod tables;
@@ -17,15 +17,19 @@ mod tree;
 
 use std::{collections::HashSet, path::Path, sync::Arc};
 
-use redb::{Builder, Database, ReadableDatabase, ReadableTable, StorageBackend, WriteTransaction};
+use redb::{
+    Builder, Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, StorageBackend,
+    WriteTransaction,
+};
 use thiserror::Error;
 use zero1_consensus::{
+    dag::OldBlock,
     genesis::Genesis,
-    headers::{HeaderDag, HeaderError, KeyedPow},
+    headers::{HeaderDag, HeaderError, HeaderRecord, KeyedPow},
     state::{ChainState, Change, StateError},
 };
 use zero1_core::{
-    block::{Block, BlockError, BlockHeader},
+    block::{Block, BlockError},
     encoding::{Decode, DecodeError, Encode},
     hash::Hash256,
     transaction::{OutPoint, Transaction},
@@ -35,7 +39,9 @@ use zero1_core::{
 
 use crate::{
     state::{DiskBlocks, DiskState, Failure},
-    tables::{BLOCKS, FORMAT, HEADERS, META, ROOTS, UTXOS, get_meta, set_meta},
+    tables::{
+        BLOCKS, CHAIN, FORMAT, HEADERS, HISTORY, META, POSITIONS, ROOTS, UTXOS, get_meta, set_meta,
+    },
 };
 
 #[derive(Debug, Error)]
@@ -118,6 +124,9 @@ impl Chain {
                     set_meta(&mut meta, name, &genesis.id())?;
                 }
                 set_meta(&mut meta, "root", &Hash256::default())?;
+                put_header(&transaction, &headers, &genesis.id())?;
+                let first = OldBlock { id: genesis.id(), position: 0, merged: vec![] };
+                extend_history(&transaction, &[first])?;
                 meta.insert("format", FORMAT.to_bytes().as_slice())?;
             }
             if get_meta::<u32>(&meta, "format")? != FORMAT {
@@ -126,15 +135,14 @@ impl Chain {
             if get_meta::<Hash256>(&meta, "genesis")? != genesis.id() {
                 return Err(StorageError::OtherNetwork);
             }
-            for entry in transaction.open_table(HEADERS)?.iter()? {
-                let header = BlockHeader::from_bytes(entry?.1.value())?;
-                headers
-                    .insert_checked(&header)
-                    .map_err(|_| StorageError::Damaged("a header does not fit"))?;
-            }
-            if !headers.restore_final(&get_meta(&meta, "final")?) {
-                return Err(StorageError::Damaged("the final block is missing"));
-            }
+            let records = transaction
+                .open_table(HEADERS)?
+                .iter()?
+                .map(|entry| Ok(HeaderRecord::from_bytes(entry?.1.value())?))
+                .collect::<Result<Vec<_>, StorageError>>()?;
+            headers = headers
+                .restore(records, &get_meta(&meta, "final")?)
+                .ok_or(StorageError::Damaged("the headers do not fit together"))?;
             if get_meta::<Hash256>(&meta, "tip")? != headers.dag().selected_tip() {
                 return Err(StorageError::Damaged("the balances are not those of the tip"));
             }
@@ -168,11 +176,15 @@ impl Chain {
         block.check_contents().map_err(AddError::Contents)?;
 
         self.stopped = true;
-        let number = self.headers.dag().len() as u64;
         self.headers.insert_checked(&block.header)?;
         let transaction = begin(&self.db)?;
         let id = block.header.id();
-        put(&transaction, number, &id, block)?;
+        transaction
+            .open_table(BLOCKS)
+            .map_err(StorageError::from)?
+            .insert(id.0, block.to_bytes().as_slice())
+            .map_err(StorageError::from)?;
+        put_header(&transaction, &self.headers, &id)?;
         let tip = self.headers.dag().selected_tip();
         let change = self.with_state(&transaction, |state, blocks| {
             state.move_to(&tip, self.headers.dag(), blocks).map_err(|error| error.error)
@@ -182,8 +194,13 @@ impl Chain {
         Ok(change)
     }
 
-    /// Makes old history final, see [`HeaderDag::finalize`] for when to do so.
+    /// Makes old history final, see [`BlockDag::finalize`] for when to do so.
     /// Returns the newest final block.
+    ///
+    /// Headers that are no longer needed to check new blocks are then left to
+    /// the disk, and [`Chain::headers`] no longer has them.
+    ///
+    /// [`BlockDag::finalize`]: zero1_consensus::dag::BlockDag::finalize
     pub fn finalize(&mut self) -> Result<Hash256, StorageError> {
         self.check_running()?;
         let before = self.headers.dag().final_block();
@@ -195,10 +212,69 @@ impl Chain {
                 if state.finalize(&block) { Ok(()) } else { Err(StateError::Damaged) }
             })?;
             set_meta(&mut transaction.open_table(META)?, "final", &block)?;
+            if let Some(pruned) = self.headers.prune() {
+                let mut table = transaction.open_table(HEADERS)?;
+                for id in &pruned.removed {
+                    table.remove(id.0)?;
+                }
+                extend_history(&transaction, &pruned.chain)?;
+            }
             transaction.commit()?;
         }
         self.stopped = false;
         Ok(block)
+    }
+
+    /// How many blocks were added, whether or not they are still in memory.
+    pub fn block_count(&self) -> Result<u64, StorageError> {
+        Ok(self.db.begin_read()?.open_table(BLOCKS)?.len()?)
+    }
+
+    /// Whether a block was added before, or is genesis.
+    pub fn contains(&self, id: &Hash256) -> Result<bool, StorageError> {
+        if self.headers.dag().contains(id) || *id == self.genesis.id() {
+            return Ok(true);
+        }
+        Ok(self.db.begin_read()?.open_table(BLOCKS)?.get(id.0)?.is_some())
+    }
+
+    /// The last block at or before `position` on the part of the selected chain
+    /// that is no longer in memory. If `position` is not that old, this is the
+    /// oldest block in memory.
+    pub fn old_chain_block_at(&self, position: u64) -> Result<Hash256, StorageError> {
+        let read = self.db.begin_read()?;
+        let chain = read.open_table(CHAIN)?;
+        let missing = StorageError::Damaged("the history is not complete");
+        let Some(entry) = chain.range(..=position)?.next_back() else { return Err(missing) };
+        let place = entry?.1.value();
+        let id = read.open_table(HISTORY)?.get(place)?.ok_or(missing)?.value();
+        Ok(Hash256(id))
+    }
+
+    /// Lists what comes after an old block of the selected chain, in the agreed
+    /// order. The list has at least `count` blocks unless it reaches the oldest
+    /// block in memory, and always ends with a block of the selected chain.
+    /// `None` if `id` is not such a block.
+    pub fn history_after(
+        &self,
+        id: &Hash256,
+        count: usize,
+    ) -> Result<Option<Vec<Hash256>>, StorageError> {
+        let read = self.db.begin_read()?;
+        let (positions, chain) = (read.open_table(POSITIONS)?, read.open_table(CHAIN)?);
+        let Some(position) = positions.get(id.0)? else { return Ok(None) };
+        let mut places = chain.range(position.value()..)?;
+        let missing = StorageError::Damaged("the history is not complete");
+        let first = places.next().ok_or(missing)??.1.value() + 1;
+        let mut end = first;
+        while end - first < count as u64
+            && let Some(entry) = places.next()
+        {
+            end = entry?.1.value() + 1;
+        }
+        let blocks = read.open_table(HISTORY)?;
+        let list = blocks.range(first..end)?.map(|entry| Ok(Hash256(entry?.1.value())));
+        list.collect::<Result<_, StorageError>>().map(Some)
     }
 
     /// A block that was added before. `None` for genesis, which is not stored.
@@ -295,13 +371,28 @@ fn begin(db: &Database) -> Result<WriteTransaction, StorageError> {
     Ok(transaction)
 }
 
-fn put(
+fn put_header(
     transaction: &WriteTransaction,
-    number: u64,
+    headers: &HeaderDag,
     id: &Hash256,
-    block: &Block,
 ) -> Result<(), StorageError> {
-    transaction.open_table(HEADERS)?.insert(number, block.header.to_bytes().as_slice())?;
-    transaction.open_table(BLOCKS)?.insert(id.0, block.to_bytes().as_slice())?;
+    let record = headers.record(id).expect("the header was just added");
+    transaction.open_table(HEADERS)?.insert(id.0, record.to_bytes().as_slice())?;
+    Ok(())
+}
+
+fn extend_history(transaction: &WriteTransaction, chain: &[OldBlock]) -> Result<(), StorageError> {
+    let mut history = transaction.open_table(HISTORY)?;
+    let mut places = transaction.open_table(CHAIN)?;
+    let mut positions = transaction.open_table(POSITIONS)?;
+    let mut next = history.last()?.map_or(0, |(place, _)| place.value() + 1);
+    for block in chain {
+        for id in block.merged.iter().chain([&block.id]) {
+            history.insert(next, id.0)?;
+            next += 1;
+        }
+        places.insert(block.position, next - 1)?;
+        positions.insert(block.id.0, block.position)?;
+    }
     Ok(())
 }

@@ -11,15 +11,23 @@ use zero1_core::{
 use crate::StorageError;
 
 /// Goes up whenever the tables change.
-pub const FORMAT: u32 = 1;
+pub const FORMAT: u32 = 2;
 
 type Id = [u8; 32];
 
 /// `format`, `genesis`, `tip`, `base`, `final` and `root`, which is the hash of
 /// the unspent outputs.
 pub const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
-/// Numbered in the order in which they arrived, so parents come first.
-pub const HEADERS: TableDefinition<u64, &[u8]> = TableDefinition::new("headers");
+/// A [`zero1_consensus::headers::HeaderRecord`] for each block that the node
+/// keeps in memory.
+pub const HEADERS: TableDefinition<Id, &[u8]> = TableDefinition::new("headers");
+/// The agreed order of all older blocks, from genesis up to the oldest one in
+/// memory. Those that were never merged are left out.
+pub const HISTORY: TableDefinition<u64, Id> = TableDefinition::new("history");
+/// Where the blocks of the selected chain are in [`HISTORY`], by position.
+pub const CHAIN: TableDefinition<u64, u64> = TableDefinition::new("chain");
+/// The positions of the blocks in [`CHAIN`], by id.
+pub const POSITIONS: TableDefinition<Id, u64> = TableDefinition::new("positions");
 /// Whole blocks by id.
 pub const BLOCKS: TableDefinition<Id, &[u8]> = TableDefinition::new("blocks");
 /// Unspent outputs, each with its [`OutPoint`], by

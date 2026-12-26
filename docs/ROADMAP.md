@@ -21,7 +21,7 @@ Items are built in order. Each one is finished when its tests pass in CI and it 
 - [x] Encrypted connections between nodes using ML-KEM-1024
 - [x] Sharing blocks and payments, and catching up after being offline
 - [x] Node program with a local control interface
-- [ ] Keep only recent block headers in memory, so that memory use does not grow with the chain
+- [x] Keep only recent block headers in memory, so that memory use does not grow with the chain
 - [ ] Simulated attacks: withheld blocks, network splits, floods of junk, false difficulty
 
 ## 3. Wallet and miner
@@ -30,7 +30,7 @@ Items are built in order. Each one is finished when its tests pass in CI and it 
 - [ ] Miner program
 - [ ] Windows, macOS and Linux builds
 - [ ] Discarding old signatures to save disk space
-- [ ] Faster first sync: download the unspent coins, quick-check all headers and fully check a random sample
+- [ ] Faster first sync: download the unspent coins, quick-check all headers and fully check a random sample, without holding them all in memory
 
 ## 4. Needs Kshot
 

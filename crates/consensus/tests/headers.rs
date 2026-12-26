@@ -341,7 +341,7 @@ fn headers_state_the_unspent_outputs_of_a_settled_block() {
 #[test]
 fn junk_on_final_history_is_refused_cheaply() {
     let easiest = target_for(1);
-    let depths = Depths { merge: 5, finality: 10 };
+    let depths = Depths::new(5, 10);
     let mut dag = HeaderDag::new(&header(vec![], easiest, START), easiest, depths).unwrap();
     let genesis = dag.dag().selected_tip();
     let target = dag.requirements(&[genesis]).unwrap().target;

@@ -27,7 +27,6 @@ use zero1_core::{
     encoding::Encode,
     hash::Hash256,
     network::Network,
-    pow::key_position,
 };
 use zero1_pool::{Limits, Pool};
 use zero1_storage::{AddError, Chain, StorageError};
@@ -268,7 +267,7 @@ impl<P: Pow> Node<P> {
                 self.save_book();
             }
             if report.is_due() {
-                let blocks = self.hub.chain().headers().dag().len() - 1;
+                let blocks = self.hub.chain().block_count()?;
                 self.say(&format!("{blocks} blocks, {} connections", self.peers.len()));
             }
         }
@@ -376,7 +375,7 @@ impl<P: Pow> Node<P> {
         // From now on, its messages can be read.
         peer.flow.set_handled();
         self.peers.insert(id, peer);
-        self.hub.connect(id, now_ms());
+        self.hub.connect(id, now_ms())?;
         self.carry_out();
         Ok(())
     }
@@ -499,8 +498,8 @@ impl<P: Pow> Node<P> {
     fn prepare_key(&self) {
         let dag = self.hub.chain().headers().dag();
         let tip = dag.selected_tip();
-        let position = dag.placement(&tip).map_or(0, |place| place.blue_score);
-        if let Some(key) = dag.chain_block_at(&tip, key_position(position + KEY_LEAD)) {
+        let position = dag.position(&tip).unwrap_or(0) + KEY_LEAD;
+        if let Some(key) = dag.key_block(&tip, position) {
             self.pow.clone().prepare(key);
         }
     }
@@ -510,7 +509,7 @@ impl<P: Pow> Node<P> {
     /// The outer error is the node's own and ends it.
     fn obey(&mut self, request: Request) -> Result<Reply, StorageError> {
         Ok(match request {
-            Request::Status => to_reply(&self.status()),
+            Request::Status => to_reply(&self.status()?),
             Request::Template { address, extra } => match self.coinbase(&address, &extra) {
                 Ok(coinbase) => {
                     let block = self.hub.next_block(coinbase, now_ms())?;
@@ -562,17 +561,17 @@ impl<P: Pow> Node<P> {
         Ok(Coinbase { address, extra })
     }
 
-    fn status(&self) -> Status {
+    fn status(&self) -> Result<Status, StorageError> {
         let headers = self.hub.chain().headers();
         let next = headers.requirements(&headers.dag().parents_for_new_block());
         let work = next.expect("these parents fit together").target.work();
-        Status {
+        Ok(Status {
             version: env!("CARGO_PKG_VERSION").into(),
             network: self.config.genesis.network().name().into(),
             start_ms: self.config.genesis.block().header.timestamp_ms,
             genesis: self.shared.genesis.to_string(),
             tip: headers.dag().selected_tip().to_string(),
-            blocks: headers.dag().len() as u64 - 1,
+            blocks: self.hub.chain().block_count()?,
             caught_up: self.hub.is_caught_up(),
             hashes_per_block: work.expect("the target is valid").to_string(),
             waiting_payments: self.hub.pool().len() as u64,
@@ -583,7 +582,7 @@ impl<P: Pow> Node<P> {
                 .map(|peer| PeerStatus { node: peer.node, outgoing: peer.we_called })
                 .collect(),
             known_nodes: lock(&self.shared.book).len() as u64,
-        }
+        })
     }
 }
 

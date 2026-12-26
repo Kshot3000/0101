@@ -15,12 +15,31 @@
 //!
 //! Two limits keep old history in place, see [`Depths`]. The first is a rule
 //! for every block. The second is each node's own memory of what it saw.
+//!
+//! Once history is final, a node needs its details only for a while. After
+//! that, [`BlockDag::prune`] forgets the oldest blocks, so that memory use does
+//! not grow with the chain. The oldest block left is on the selected chain, and
+//! all others left build on it.
+//!
+//! This does not change which blocks are accepted. A new block must have the
+//! final block behind it, and may merge only a few. So its selected parent has
+//! the oldest block behind it too, and so does everything that it merges. The
+//! exception would be a rival chain that ran next to this one for hours while
+//! both kept merging each other. That takes about as much mining power as all
+//! others have. If a check would need blocks that are gone, the new block is
+//! refused as contradicting final history.
 
 use std::collections::{HashMap, HashSet};
 
 use primitive_types::U256;
 use thiserror::Error;
-use zero1_core::{block::MAX_PARENTS, hash::Hash256};
+use zero1_core::{
+    block::MAX_PARENTS,
+    encoding::{Decode, DecodeError, Encode, Reader, encode_list},
+    hash::Hash256,
+    pow::{KEY_INTERVAL, key_position},
+    state_root::{STATE_INTERVAL, state_position},
+};
 
 /// How many blue blocks may be parallel to a blue block.
 ///
@@ -48,6 +67,17 @@ pub struct Depths {
     /// This must be much larger than `merge`, so that nodes which agree on the
     /// tip never disagree on whether a new block is acceptable.
     pub finality: u64,
+    /// How much final history a node keeps in memory to check new blocks.
+    pub history: u64,
+}
+
+impl Depths {
+    /// `history` follows from the other limits. A new block can fall behind the
+    /// final block by what it merges, what it merges can be `merge` older, and
+    /// so on. See the start of this file.
+    pub const fn new(merge: u64, finality: u64) -> Self {
+        Self { merge, finality, history: 3 * merge + 5_000 }
+    }
 }
 
 impl Default for Depths {
@@ -58,7 +88,7 @@ impl Default for Depths {
     /// two halves that need people to reunite them. Monero's deepest
     /// reorganization, in September 2025, went back 36 minutes.
     fn default() -> Self {
-        Self { merge: 3_600, finality: 43_200 }
+        Self::new(3_600, 43_200)
     }
 }
 
@@ -111,19 +141,18 @@ type Index = usize;
 
 struct Node {
     id: Hash256,
+    /// Lists of blocks leave out those that are no longer in memory.
     parents: Vec<Index>,
     work: U256,
 
-    // GHOSTDAG results. The genesis block is its own selected parent.
+    // GHOSTDAG results.
+    place: Placement,
+    /// The block itself if there is none, or if it is no longer in memory.
     selected_parent: Index,
     blues: Vec<Index>,
-    reds: Vec<Index>,
     /// For each blue block whose count changed here: how many blue blocks are
     /// parallel to it, as seen from this block.
     parallel_blues: HashMap<Index, usize>,
-    blue_score: u64,
-    blue_work: U256,
-    pace: u64,
 
     // Fast ancestor lookup.
     /// Distance to genesis along selected parents.
@@ -133,6 +162,69 @@ struct Node {
     jump: Index,
     /// The blocks that have merged this one.
     merged_by: Vec<Index>,
+    marks: [Marks; 2],
+}
+
+/// The last blocks on a chain at or before the last two multiples of an
+/// interval, the later one first. They are needed long after they are gone from
+/// memory.
+type Marks = [Hash256; 2];
+
+/// What the two [`Marks`] of a block are for.
+const INTERVALS: [u64; 2] = [KEY_INTERVAL, STATE_INTERVAL];
+
+/// The marks of a block, given those of its selected parent.
+fn next_marks(
+    interval: u64,
+    marks: Marks,
+    (parent, parent_position): (Hash256, u64),
+    (block, position): (Hash256, u64),
+) -> Marks {
+    if position / interval == parent_position / interval {
+        return marks;
+    }
+    let is_exact = position.is_multiple_of(interval);
+    [if is_exact { block } else { parent }, marks[0]]
+}
+
+/// Everything about a block that a node needs to go on after a restart. It
+/// cannot be worked out again without all the blocks before it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Record {
+    id: Hash256,
+    parents: Vec<Hash256>,
+    work: U256,
+    place: Placement,
+    parallel_blues: Vec<(Hash256, u32)>,
+    depth: u64,
+    marks: [Marks; 2],
+}
+
+impl Record {
+    /// Records must be restored in this order.
+    pub fn weight(&self) -> (U256, Hash256) {
+        (self.place.blue_work, self.id)
+    }
+}
+
+/// A block of the selected chain that [`BlockDag::prune`] has forgotten.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OldBlock {
+    pub id: Hash256,
+    pub position: u64,
+    /// What comes just before it in the agreed order, after the chain block
+    /// before.
+    pub merged: Vec<Hash256>,
+}
+
+/// What [`BlockDag::prune`] has done.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pruned {
+    /// The part of the selected chain up to the oldest block left, which is
+    /// the last one here.
+    pub chain: Vec<OldBlock>,
+    /// The blocks that are no longer in memory.
+    pub removed: Vec<Hash256>,
 }
 
 /// GHOSTDAG results for a block that is not stored yet.
@@ -164,7 +256,8 @@ pub struct BlockDag {
     final_block: Index,
 }
 
-const GENESIS: Index = 0;
+/// The oldest block in memory. Before anything is forgotten, this is genesis.
+const OLDEST: Index = 0;
 
 impl BlockDag {
     pub fn new(genesis: Hash256) -> Self {
@@ -172,33 +265,142 @@ impl BlockDag {
     }
 
     pub fn with_depths(genesis: Hash256, depths: Depths) -> Self {
-        let node = Node {
+        let genesis = Record {
             id: genesis,
             parents: Vec::new(),
             // Not zero, or the first block would weigh no more than genesis and
             // their ids would decide which of them is the tip.
             work: U256::one(),
-            selected_parent: GENESIS,
-            blues: Vec::new(),
-            reds: Vec::new(),
-            parallel_blues: HashMap::new(),
-            blue_score: 0,
-            blue_work: U256::zero(),
-            pace: 0,
+            place: Placement {
+                selected_parent: genesis,
+                blues: Vec::new(),
+                reds: Vec::new(),
+                order: Vec::new(),
+                blue_score: 0,
+                blue_work: U256::zero(),
+                pace: 0,
+            },
+            parallel_blues: Vec::new(),
             depth: 0,
-            jump: GENESIS,
-            merged_by: Vec::new(),
+            marks: [[genesis; 2]; 2],
         };
-        Self {
-            nodes: vec![node],
-            index: HashMap::from([(genesis, GENESIS)]),
-            tips: HashSet::from([GENESIS]),
+        Self::link_all([genesis], depths)
+    }
+
+    /// Continues from the records of all blocks that were in memory, sorted by
+    /// [`Record::weight`]. Returns `None` if they do not fit together.
+    pub fn restore(records: Vec<Record>, final_block: &Hash256, depths: Depths) -> Option<Self> {
+        let mut dag = Self::link_all(records, depths);
+        let builds_on_oldest = |block: Index| dag.is_before(OLDEST, block);
+        let fits = !dag.nodes.is_empty() && (1..dag.nodes.len()).all(builds_on_oldest);
+        (fits && dag.restore_final(final_block)).then_some(dag)
+    }
+
+    fn link_all(records: impl IntoIterator<Item = Record>, depths: Depths) -> Self {
+        let mut dag = Self {
+            nodes: Vec::new(),
+            index: HashMap::new(),
+            tips: HashSet::new(),
             depths,
-            best: GENESIS,
-            final_block: GENESIS,
+            best: OLDEST,
+            final_block: OLDEST,
+        };
+        records.into_iter().for_each(|record| dag.link(record));
+        dag
+    }
+
+    /// Adds a block for which everything is worked out.
+    fn link(&mut self, record: Record) {
+        let new = self.nodes.len();
+        let find = |ids: &[Hash256]| -> Vec<Index> {
+            ids.iter().filter_map(|id| self.index.get(id).copied()).collect()
+        };
+        let place = record.place;
+        let (parents, blues, merged) =
+            (find(&record.parents), find(&place.blues), find(&place.order));
+        let parallel_blues = record
+            .parallel_blues
+            .iter()
+            .filter_map(|(id, count)| Some((*self.index.get(id)?, *count as usize)))
+            .collect();
+        let above = self.index.get(&place.selected_parent).copied();
+        for merged in merged.into_iter().filter(|merged| Some(*merged) != above) {
+            self.nodes[merged].merged_by.push(new);
+        }
+        for parent in &parents {
+            self.tips.remove(parent);
+        }
+        self.tips.insert(new);
+        self.index.insert(record.id, new);
+        self.nodes.push(Node {
+            id: record.id,
+            parents,
+            work: record.work,
+            place,
+            selected_parent: above.unwrap_or(new),
+            blues,
+            parallel_blues,
+            depth: record.depth,
+            jump: above.map_or(new, |above| self.jump_from(above)),
+            merged_by: Vec::new(),
+            marks: record.marks,
+        });
+    }
+
+    /// What to store about a block, see [`BlockDag::restore`]. `None` if it is
+    /// not in memory.
+    pub fn record(&self, id: &Hash256) -> Option<Record> {
+        Some(self.record_at(*self.index.get(id)?))
+    }
+
+    fn record_at(&self, block: Index) -> Record {
+        let node = &self.nodes[block];
+        let counts = node.parallel_blues.iter();
+        let mut parallel_blues: Vec<_> =
+            counts.map(|(&blue, &count)| (self.nodes[blue].id, count as u32)).collect();
+        parallel_blues.sort_unstable();
+        Record {
+            id: node.id,
+            parents: node.parents.iter().map(|&parent| self.nodes[parent].id).collect(),
+            work: node.work,
+            place: node.place.clone(),
+            parallel_blues,
+            depth: node.depth,
+            marks: node.marks,
         }
     }
 
+    /// Forgets blocks that are no longer needed to check new ones. This happens
+    /// for many at a time, so it mostly returns `None`.
+    pub fn prune(&mut self) -> Option<Pruned> {
+        let position = |block: Index| self.nodes[block].place.blue_score;
+        let history = self.depths.history;
+        if position(self.final_block) - position(OLDEST) < history + history / 4 {
+            return None;
+        }
+        let oldest = self.chain_index_at(self.final_block, position(self.final_block) - history)?;
+
+        let mut chain = Vec::new();
+        let mut at = oldest;
+        while at != OLDEST {
+            let Node { id, place, selected_parent, .. } = &self.nodes[at];
+            let merged = place.order[1..].to_vec();
+            chain.push(OldBlock { id: *id, position: place.blue_score, merged });
+            at = *selected_parent;
+        }
+        chain.reverse();
+
+        let (kept, removed): (Vec<Index>, Vec<Index>) = (0..self.nodes.len())
+            .partition(|&block| block == oldest || self.is_before(oldest, block));
+        let removed = removed.into_iter().map(|block| self.nodes[block].id).collect();
+        let records: Vec<_> = kept.into_iter().map(|block| self.record_at(block)).collect();
+        let (best, final_block) = (self.selected_tip(), self.final_block());
+        *self = Self::link_all(records, self.depths);
+        (self.best, self.final_block) = (self.index[&best], self.index[&final_block]);
+        Some(Pruned { chain, removed })
+    }
+
+    /// How many blocks are in memory.
     pub fn len(&self) -> usize {
         self.nodes.len()
     }
@@ -208,6 +410,7 @@ impl BlockDag {
         self.nodes.is_empty()
     }
 
+    /// Whether a block is in memory.
     pub fn contains(&self, id: &Hash256) -> bool {
         self.index.contains_key(id)
     }
@@ -229,20 +432,34 @@ impl BlockDag {
 
     /// The stored placement of a block. `None` if it is unknown or genesis.
     pub fn placement(&self, id: &Hash256) -> Option<Placement> {
-        let index = *self.index.get(id)?;
-        if index == GENESIS {
-            return None;
-        }
-        let node = &self.nodes[index];
-        Some(self.describe(Draft {
-            selected_parent: node.selected_parent,
-            blues: node.blues.clone(),
-            reds: node.reds.clone(),
-            parallel_blues: HashMap::new(),
-            blue_score: node.blue_score,
-            blue_work: node.blue_work,
-            pace: node.pace,
-        }))
+        let node = &self.nodes[*self.index.get(id)?];
+        (node.depth > 0).then(|| node.place.clone())
+    }
+
+    /// The position of a block, which is 0 for genesis.
+    pub fn position(&self, id: &Hash256) -> Option<u64> {
+        Some(self.nodes[*self.index.get(id)?].place.blue_score)
+    }
+
+    /// The block that sets the mining key for a position after `from`, which
+    /// must be less than [`KEY_INTERVAL`] ahead. `None` if `from` is unknown.
+    pub fn key_block(&self, from: &Hash256, position: u64) -> Option<Hash256> {
+        self.marked(0, from, key_position(position))
+    }
+
+    /// The block whose view of the unspent outputs a block must state if it is
+    /// at `position`, and is `from` itself or comes shortly after it.
+    pub fn state_block(&self, from: &Hash256, position: u64) -> Option<Hash256> {
+        self.marked(1, from, state_position(position))
+    }
+
+    /// Like [`BlockDag::chain_block_at`] for the last two multiples of an
+    /// interval.
+    fn marked(&self, which: usize, from: &Hash256, position: u64) -> Option<Hash256> {
+        let node = &self.nodes[*self.index.get(from)?];
+        let interval = INTERVALS[which];
+        let back = (node.place.blue_score / interval).checked_sub(position / interval)?;
+        node.marks[which].get(usize::try_from(back).ok()?).copied()
     }
 
     /// Adds a block whose contents have already been checked. `work` is the
@@ -264,63 +481,52 @@ impl BlockDag {
         let draft = self.draft(&parents)?;
         self.check_finality(&parents)?;
 
-        let new = self.nodes.len();
-        for &merged in draft.blues.iter().chain(&draft.reds) {
-            if merged != draft.selected_parent {
-                self.nodes[merged].merged_by.push(new);
-            }
-        }
-        for parent in &parents {
-            self.tips.remove(parent);
-        }
-        self.tips.insert(new);
-        self.index.insert(id, new);
-
         let above = &self.nodes[draft.selected_parent];
-        let (depth, jump) = (above.depth + 1, self.jump_from(draft.selected_parent));
-        self.nodes.push(Node {
-            id,
-            parents,
-            work,
-            selected_parent: draft.selected_parent,
-            blues: draft.blues.clone(),
-            reds: draft.reds.clone(),
-            parallel_blues: draft.parallel_blues.clone(),
-            blue_score: draft.blue_score,
-            blue_work: draft.blue_work,
-            pace: draft.pace,
-            depth,
-            jump,
-            merged_by: Vec::new(),
-        });
+        let ids = |list: &[Index]| list.iter().map(|&i| self.nodes[i].id).collect();
+        let counts = draft.parallel_blues.iter();
+        let parallel_blues =
+            counts.map(|(&blue, &count)| (self.nodes[blue].id, count as u32)).collect();
+        let (parent, block) = ((above.id, above.place.blue_score), (id, draft.blue_score));
+        let marks = [0, 1].map(|i| next_marks(INTERVALS[i], above.marks[i], parent, block));
+        let (parents, depth) = (ids(&parents), above.depth + 1);
+        let place = self.describe(draft);
+
+        let new = self.nodes.len();
+        self.link(Record { id, parents, work, place: place.clone(), parallel_blues, depth, marks });
         if self.weight(new) > self.weight(self.best) && self.is_on_chain_of(self.final_block, new) {
             self.best = new;
         }
-        Ok(self.describe(draft))
+        Ok(place)
     }
 
-    /// A block and its selected chain back to genesis, newest first. Empty if
-    /// the block is unknown.
+    /// A block and its selected chain as far back as it is in memory, newest
+    /// first. Empty if the block is unknown.
     pub fn selected_chain(&self, from: &Hash256) -> impl Iterator<Item = Hash256> {
-        let above = |&at: &Index| (at != GENESIS).then(|| self.nodes[at].selected_parent);
-        std::iter::successors(self.index.get(from).copied(), above).map(|at| self.nodes[at].id)
+        std::iter::successors(self.index.get(from).copied(), |&at| self.above(at))
+            .map(|at| self.nodes[at].id)
+    }
+
+    /// The selected parent, if it is in memory.
+    fn above(&self, block: Index) -> Option<Index> {
+        Some(self.nodes[block].selected_parent).filter(|&above| above != block)
     }
 
     /// The last block at or before `position` on the selected chain of `from`,
-    /// which may be `from` itself. Returns `None` if `from` is unknown.
+    /// which may be `from` itself. Returns `None` if `from` is unknown or the
+    /// block is no longer in memory.
     pub fn chain_block_at(&self, from: &Hash256, position: u64) -> Option<Hash256> {
         let from = *self.index.get(from)?;
-        Some(self.nodes[self.chain_index_at(from, position)].id)
+        Some(self.nodes[self.chain_index_at(from, position)?].id)
     }
 
-    fn chain_index_at(&self, from: Index, position: u64) -> Index {
+    fn chain_index_at(&self, from: Index, position: u64) -> Option<Index> {
         let mut at = from;
-        while self.nodes[at].blue_score > position {
-            let node = &self.nodes[at];
-            let far = self.nodes[node.jump].blue_score > position;
-            at = if far { node.jump } else { node.selected_parent };
+        while self.nodes[at].place.blue_score > position {
+            let above = self.above(at)?;
+            let jump = self.nodes[at].jump;
+            at = if self.nodes[jump].place.blue_score > position { jump } else { above };
         }
-        at
+        Some(at)
     }
 
     /// The tip that the whole network should build on.
@@ -340,17 +546,19 @@ impl BlockDag {
     /// up. Until it has compared what several others offer, it cannot know
     /// that the chain it is reading is the heaviest.
     pub fn finalize(&mut self) -> Hash256 {
-        let position = self.nodes[self.best].blue_score.saturating_sub(self.depths.finality);
-        let candidate = self.chain_index_at(self.best, position);
-        if self.nodes[candidate].depth > self.nodes[self.final_block].depth {
+        let position = self.nodes[self.best].place.blue_score.saturating_sub(self.depths.finality);
+        // What is no longer in memory was final before.
+        if let Some(candidate) = self.chain_index_at(self.best, position)
+            && self.nodes[candidate].depth > self.nodes[self.final_block].depth
+        {
             self.final_block = candidate;
         }
         self.final_block()
     }
 
-    /// Continues with a block that was final before, after inserting every known
-    /// block again. Returns false if the block is unknown.
-    pub fn restore_final(&mut self, block: &Hash256) -> bool {
+    /// Continues with a block that was final before. Returns false if the block
+    /// is unknown.
+    fn restore_final(&mut self, block: &Hash256) -> bool {
         let Some(&block) = self.index.get(block) else { return false };
         self.final_block = block;
         self.best = (block..self.nodes.len())
@@ -393,7 +601,7 @@ impl BlockDag {
     /// Sorts blocks by the work behind them, then by id. A block always sorts
     /// after everything it builds on.
     fn weight(&self, block: Index) -> (U256, Hash256) {
-        (self.nodes[block].blue_work, self.nodes[block].id)
+        (self.nodes[block].place.blue_work, self.nodes[block].id)
     }
 
     fn resolve(&self, parents: &[Hash256]) -> Result<Vec<Index>, DagError> {
@@ -453,7 +661,7 @@ impl BlockDag {
             pace: 0,
         };
         for candidate in self.merge_set(selected_parent, parents)? {
-            match self.parallel_blues_if_blue(&draft, candidate) {
+            match self.parallel_blues_if_blue(&draft, candidate)? {
                 Some(parallel) => {
                     draft.blues.push(candidate);
                     draft.parallel_blues.insert(candidate, parallel.len());
@@ -466,9 +674,10 @@ impl BlockDag {
         }
         self.check_merge_depth(&draft)?;
 
-        let above = &self.nodes[selected_parent];
-        let in_time =
-            |&&block: &&Index| self.nodes[block].blue_score + MAX_PACE_LAG >= above.blue_score;
+        let above = &self.nodes[selected_parent].place;
+        let in_time = |&&block: &&Index| {
+            self.nodes[block].place.blue_score + MAX_PACE_LAG >= above.blue_score
+        };
         let merged = draft.blues.iter().chain(&draft.reds);
         draft.pace = above.pace + merged.filter(in_time).count() as u64;
         draft.blue_score = above.blue_score + draft.blues.len() as u64;
@@ -488,8 +697,8 @@ impl BlockDag {
     /// already merged it.
     fn check_merge_depth(&self, draft: &Draft) -> Result<(), DagError> {
         let above = draft.selected_parent;
-        let oldest = self.nodes[above].blue_score.saturating_sub(self.depths.merge);
-        let root = self.chain_index_at(above, oldest);
+        let oldest = self.nodes[above].place.blue_score.saturating_sub(self.depths.merge);
+        let root = self.chain_index_at(above, oldest).ok_or(DagError::AgainstFinality)?;
         let recent = |&block: &Index| self.is_before(root, block);
         let merged_blues = &draft.blues[1..];
         let recent_blues: Vec<Index> = merged_blues.iter().copied().filter(recent).collect();
@@ -503,7 +712,8 @@ impl BlockDag {
     }
 
     /// Everything behind `parents` that is not behind the selected parent,
-    /// in order and without the selected parent itself.
+    /// in order and without the selected parent itself. What is no longer in
+    /// memory is behind the selected parent.
     fn merge_set(&self, selected: Index, parents: &[Index]) -> Result<Vec<Index>, DagError> {
         let mut found = HashSet::new();
         let mut queue: Vec<Index> = parents.to_vec();
@@ -528,10 +738,10 @@ impl BlockDag {
         &self,
         draft: &Draft,
         candidate: Index,
-    ) -> Option<Vec<(Index, usize)>> {
+    ) -> Result<Option<Vec<(Index, usize)>>, DagError> {
         // The selected parent and K others. Any more could not all be blue.
         if draft.blues.len() > K {
-            return None;
+            return Ok(None);
         }
         let mut parallel = Vec::new();
         let mut blues = &draft.blues;
@@ -543,33 +753,32 @@ impl BlockDag {
                 if self.is_before(blue, candidate) {
                     continue;
                 }
-                let count = self.parallel_blue_count(draft, blue);
+                let count = self.parallel_blue_count(draft, blue)?;
                 if parallel.len() == K || count == K {
-                    return None;
+                    return Ok(None);
                 }
                 parallel.push((blue, count));
             }
             // Everything behind this chain block is behind the candidate too.
             if self.is_before(next, candidate) {
-                return Some(parallel);
+                return Ok(Some(parallel));
             }
             blues = &self.nodes[next].blues;
-            next = self.nodes[next].selected_parent;
+            next = self.above(next).ok_or(DagError::AgainstFinality)?;
         }
     }
 
     /// How many blue blocks are parallel to a blue block, as seen from `draft`:
     /// the most recent count recorded along the selected chain.
-    fn parallel_blue_count(&self, draft: &Draft, blue: Index) -> usize {
+    fn parallel_blue_count(&self, draft: &Draft, blue: Index) -> Result<usize, DagError> {
         let mut counts = &draft.parallel_blues;
         let mut next = draft.selected_parent;
         loop {
             if let Some(&count) = counts.get(&blue) {
-                return count;
+                return Ok(count);
             }
-            assert_ne!(next, GENESIS, "every blue block has a recorded count");
             counts = &self.nodes[next].parallel_blues;
-            next = self.nodes[next].selected_parent;
+            next = self.above(next).ok_or(DagError::AgainstFinality)?;
         }
     }
 
@@ -588,9 +797,10 @@ impl BlockDag {
         let depth = self.nodes[a].depth;
         let mut at = b;
         while self.nodes[at].depth > depth {
-            let node = &self.nodes[at];
-            at =
-                if self.nodes[node.jump].depth >= depth { node.jump } else { node.selected_parent };
+            // Whatever is in memory comes after what is not.
+            let Some(above) = self.above(at) else { return false };
+            let jump = self.nodes[at].jump;
+            at = if self.nodes[jump].depth >= depth { jump } else { above };
         }
         at == a
     }
@@ -601,5 +811,82 @@ impl BlockDag {
         let far = self.nodes[near].jump;
         let depth = |i: Index| self.nodes[i].depth;
         if depth(parent) - depth(near) == depth(near) - depth(far) { far } else { parent }
+    }
+}
+
+impl Encode for Record {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.id.encode(out);
+        encode_list(&self.parents, out);
+        encode_work(&self.work, out);
+        let place = &self.place;
+        place.selected_parent.encode(out);
+        for list in [&place.blues, &place.reds, &place.order] {
+            encode_list(list, out);
+        }
+        place.blue_score.encode(out);
+        encode_work(&place.blue_work, out);
+        place.pace.encode(out);
+        encode_list(&self.parallel_blues, out);
+        self.depth.encode(out);
+        self.marks.iter().flatten().for_each(|mark| mark.encode(out));
+    }
+}
+
+impl Decode for Record {
+    fn decode(input: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        const MAX_LIST: usize = MAX_MERGE_SET + 1;
+        let work = |input: &mut Reader<'_>| Ok(U256::from_little_endian(&input.array::<32>()?));
+        let marks = |input: &mut Reader<'_>| Ok([Hash256::decode(input)?, Hash256::decode(input)?]);
+        Ok(Self {
+            id: Hash256::decode(input)?,
+            parents: input.list(MAX_PARENTS)?,
+            work: work(input)?,
+            place: Placement {
+                selected_parent: Hash256::decode(input)?,
+                blues: input.list(MAX_LIST)?,
+                reds: input.list(MAX_LIST)?,
+                order: input.list(MAX_LIST)?,
+                blue_score: u64::decode(input)?,
+                blue_work: work(input)?,
+                pace: u64::decode(input)?,
+            },
+            parallel_blues: input.list(MAX_LIST * MAX_LIST)?,
+            depth: u64::decode(input)?,
+            marks: [marks(input)?, marks(input)?],
+        })
+    }
+}
+
+fn encode_work(work: &U256, out: &mut Vec<u8>) {
+    out.extend_from_slice(&work.to_little_endian());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Marks are only a shortcut for looking back along the chain.
+    #[test]
+    fn marks_agree_with_the_chain() {
+        const INTERVAL: u64 = 32;
+        let id = |position: u64| Hash256([position as u8 + 1; 32]);
+        for seed in 0..50u64 {
+            let mut chain = vec![(id(0), 0)];
+            let mut marks = [id(0); 2];
+            while let Some(&parent) = chain.last()
+                && parent.1 < 200
+            {
+                let position = parent.1 + 1 + (seed * 31 + parent.1 * 17) % (K as u64 + 1);
+                let block = (id(position), position);
+                marks = next_marks(INTERVAL, marks, parent, block);
+                chain.push(block);
+                for (back, mark) in (0..).zip(marks) {
+                    let Some(multiple) = (position / INTERVAL).checked_sub(back) else { continue };
+                    let at = |(_, at): &&(Hash256, u64)| *at <= multiple * INTERVAL;
+                    assert_eq!(chain.iter().rev().find(at).unwrap().0, mark);
+                }
+            }
+        }
     }
 }
