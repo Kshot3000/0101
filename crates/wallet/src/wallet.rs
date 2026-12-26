@@ -570,7 +570,7 @@ impl Wallet {
         // Saved first. If this program or the node now stops at any point, the
         // wallet still knows that these coins may be spent.
         let id = payment.txid().to_string();
-        let funded_before = self.contents.funded;
+        let (used, funded) = (self.contents.used, self.contents.funded);
         self.contents.sent.push(Sent {
             id: id.clone(),
             to: to.to_text(self.network),
@@ -584,13 +584,18 @@ impl Wallet {
             self.contents.used += 1;
             self.contents.funded = self.contents.used;
         }
-        self.save()?;
+        if let Err(error) = self.save() {
+            // Its owner hears that it did not work, so it must not be sent later.
+            self.contents.sent.pop();
+            (self.contents.used, self.contents.funded) = (used, funded);
+            return Err(error);
+        }
         match node.submit_payment(&payment) {
             Ok(_) => {}
             Err(ClientError::Refused(why)) => {
                 // Nobody else has seen it.
                 self.contents.sent.pop();
-                self.contents.funded = funded_before;
+                self.contents.funded = funded;
                 self.save()?;
                 return Err(ClientError::Refused(why).into());
             }
