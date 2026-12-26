@@ -44,6 +44,10 @@ pub trait Decode: Sized {
 pub struct Reader<'a>(&'a [u8]);
 
 impl<'a> Reader<'a> {
+    pub fn new(bytes: &'a [u8]) -> Self {
+        Self(bytes)
+    }
+
     pub fn take(&mut self, len: usize) -> Result<&'a [u8], DecodeError> {
         let (head, tail) = self.0.split_at_checked(len).ok_or(DecodeError::UnexpectedEnd)?;
         self.0 = tail;

@@ -16,10 +16,10 @@ use zero1_core::{
 use crate::{
     StorageError,
     tables::{
-        APPLIED, BLOCKS, META, OWNERS, Owner, ROOTS, SIGNATURES, TREE, UTXOS, decode_utxo,
-        get_block, get_meta, owner, set_meta,
+        APPLIED, BLOCKS, CHANGED, META, OWNERS, Owner, PARTS, ROOTS, SIGNATURES, SNAPSHOTS, TREE,
+        UTXOS, decode_utxo, get_block, get_meta, owner, set_meta,
     },
-    tree::{TreeTable, update_tree},
+    tree::{TreeTable, read_parts, update_tree},
 };
 
 type Bytes<'t> = Table<'t, [u8; 32], &'static [u8]>;
@@ -100,6 +100,21 @@ fn read_utxo(
     }
 }
 
+/// Remembers what was in the set before its first change since a snapshot.
+fn keep_for_snapshot(
+    table: &mut Table<(u64, [u8; 32]), &'static [u8]>,
+    snapshot: Option<u64>,
+    key: Hash256,
+    before: Option<&[u8]>,
+) -> Result<(), StorageError> {
+    if let Some(number) = snapshot
+        && table.get((number, key.0))?.is_none()
+    {
+        table.insert((number, key.0), before.unwrap_or_default())?;
+    }
+    Ok(())
+}
+
 pub struct DiskState<'t> {
     meta: Table<'t, &'static str, &'static [u8]>,
     utxos: Bytes<'t>,
@@ -107,6 +122,11 @@ pub struct DiskState<'t> {
     tree: TreeTable<'t>,
     applied: Bytes<'t>,
     roots: Table<'t, [u8; 32], [u8; 32]>,
+    snapshots: Table<'t, u64, [u8; 32]>,
+    parts: Table<'t, u64, &'static [u8]>,
+    before: Table<'t, (u64, [u8; 32]), &'static [u8]>,
+    /// The number of the newest snapshot.
+    newest: Option<u64>,
     // Written back at the end.
     tip: Hash256,
     base: Hash256,
@@ -122,7 +142,13 @@ impl<'t> DiskState<'t> {
         failure: &'t Failure,
     ) -> Result<Self, StorageError> {
         let meta = transaction.open_table(META)?;
+        let snapshots = transaction.open_table(SNAPSHOTS)?;
+        let newest = snapshots.last()?.map(|(number, _)| number.value());
         Ok(Self {
+            snapshots,
+            parts: transaction.open_table(PARTS)?,
+            before: transaction.open_table(CHANGED)?,
+            newest,
             tip: get_meta(&meta, "tip")?,
             base: get_meta(&meta, "base")?,
             root: get_meta(&meta, "root")?,
@@ -158,7 +184,9 @@ impl UtxoStore for DiskState<'_> {
         let key = state_key(&outpoint);
         self.changed.insert(key);
         let mut insert = || {
-            self.utxos.insert(key.0, value.as_slice())?;
+            let before = self.utxos.insert(key.0, value.as_slice())?;
+            let before = before.as_ref().map(|bytes| bytes.value());
+            keep_for_snapshot(&mut self.before, self.newest, key, before)?;
             self.owners.insert((owner(&entry.output.address), key.0), ())?;
             Ok(())
         };
@@ -171,6 +199,7 @@ impl UtxoStore for DiskState<'_> {
         let mut remove = || {
             let Some(bytes) = self.utxos.remove(key.0)? else { return Ok(None) };
             let entry = decode_utxo(bytes.value())?.1;
+            keep_for_snapshot(&mut self.before, self.newest, key, Some(bytes.value()))?;
             self.owners.remove((owner(&entry.output.address), key.0))?;
             Ok(Some(entry))
         };
@@ -218,14 +247,38 @@ impl StateStore for DiskState<'_> {
         self.failure.catch(root.map_err(StorageError::from))?
     }
 
+    /// The unspent outputs are those of `block` right now, so this is also the
+    /// moment to start a snapshot.
     fn insert_root(&mut self, block: Hash256, root: Hash256) {
-        let result = self.roots.insert(block.0, root.0);
-        self.failure.catch(result.map(drop).map_err(StorageError::from));
+        self.hash_utxos();
+        let mut insert = || {
+            self.roots.insert(block.0, root.0)?;
+            let number = self.newest.map_or(0, |newest| newest + 1);
+            self.snapshots.insert(number, block.0)?;
+            let parts = read_parts(&self.tree, &self.utxos)?;
+            self.parts.insert(number, parts.to_bytes().as_slice())?;
+            self.newest = Some(number);
+            Ok(())
+        };
+        self.failure.catch(insert());
     }
 
     fn remove_root(&mut self, block: &Hash256) {
-        let result = self.roots.remove(block.0);
-        self.failure.catch(result.map(drop).map_err(StorageError::from));
+        let mut remove = || {
+            self.roots.remove(block.0)?;
+            let Some(number) = self.newest else { return Ok(()) };
+            if self.snapshots.get(number)?.is_none_or(|id| id.value() != block.0) {
+                return Ok(());
+            }
+            // Everything since then was undone, so the snapshot before is right
+            // without it.
+            self.snapshots.remove(number)?;
+            self.parts.remove(number)?;
+            self.before.retain_in((number, [0; 32])..=(number, [0xff; 32]), |_, _| false)?;
+            self.newest = self.snapshots.last()?.map(|(number, _)| number.value());
+            Ok(())
+        };
+        self.failure.catch(remove());
     }
 
     fn hash_utxos(&mut self) -> Hash256 {

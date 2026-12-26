@@ -80,6 +80,11 @@ pub enum HeaderError {
     TooEasy,
 }
 
+/// Whether the mining hash that a header states is the true one.
+pub fn states_true_hash(header: &BlockHeader, key: &Hash256, pow: &impl KeyedPow) -> bool {
+    pow.pow_hash(key, &header.mining_input()) == header.mining_hash
+}
+
 /// What a block with certain parents must look like.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Requirements {
@@ -145,6 +150,29 @@ impl HeaderDag {
         let records = records.into_iter().map(|(record, _)| record).collect();
         let dag = BlockDag::restore(records, final_block, self.depths)?;
         Some(Self { dag, timestamps, ..self })
+    }
+
+    /// See [`BlockDag::records_behind`].
+    pub fn records_behind(&self, id: &Hash256) -> Option<Vec<HeaderRecord>> {
+        let with_time = |record: Record| {
+            let time = self.timestamps[&record.weight().1];
+            (record, time)
+        };
+        Some(self.dag.records_behind(id)?.into_iter().map(with_time).collect())
+    }
+
+    /// Accepts blocks parallel to the final block, until a later one is final. A
+    /// node that starts with that block needs this, because the next blocks merge
+    /// some of those.
+    pub fn accept_parallel_to_final(&mut self) {
+        self.dag.accept_parallel_to_final();
+    }
+
+    /// Keeps this many more positions in memory than it takes to check new
+    /// blocks.
+    pub fn remember_more(&mut self, positions: u64) {
+        self.depths.history += positions;
+        self.dag.set_history(self.depths.history);
     }
 
     /// See [`BlockDag::prune`].
@@ -236,6 +264,19 @@ impl HeaderDag {
         now_ms: u64,
         pow: &impl KeyedPow,
     ) -> Result<(), HeaderError> {
+        let required = self.check_all_but_hash(header, now_ms)?;
+        header.check(required.target, &WithKey(pow, required.pow_key))?;
+        Ok(())
+    }
+
+    /// Like [`HeaderDag::check`], but takes the header's word for the mining
+    /// hash. Faking one still takes as many ordinary hashes as mining takes slow
+    /// ones, see [`zero1_core::pow::proof_number`].
+    pub fn check_all_but_hash(
+        &self,
+        header: &BlockHeader,
+        now_ms: u64,
+    ) -> Result<Requirements, HeaderError> {
         if self.dag.contains(&header.id()) {
             return Err(DagError::Duplicate.into());
         }
@@ -246,8 +287,7 @@ impl HeaderDag {
         if header.timestamp_ms > now_ms.saturating_add(MAX_FUTURE_MS) {
             return Err(HeaderError::TooNew);
         }
-        header.check(required.target, &WithKey(pow, required.pow_key))?;
-        Ok(())
+        Ok(required)
     }
 
     /// Adds a header that passed [`HeaderDag::check`], now or in an earlier run.

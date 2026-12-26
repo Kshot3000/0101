@@ -12,11 +12,12 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+getrandom = "0.4.4"
+primitive-types = "0.14.0"
 redb = "5.0.1"
 thiserror = "2.0.24"
 zero1-consensus = { version = "0.1.0", path = "../consensus" }
 zero1-core = { version = "0.1.0", path = "../core" }
 
 [dev-dependencies]
-primitive-types = "0.14.0"
 tempfile = "3.27.0"

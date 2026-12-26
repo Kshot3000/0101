@@ -31,7 +31,9 @@ Items are built in order. Each one is finished when its tests pass in CI and it 
 - [x] Windows, macOS and Linux builds, tried out on every change. None are published yet
 - [x] One program with a window that runs the node, the wallet and the miner, for people who do not use a terminal
 - [x] Discarding old signatures to save disk space
-- [ ] Faster first sync: download the unspent coins, quick-check all headers and fully check a random sample, without holding them all in memory. Then discard old signatures by default
+- [x] Groundwork for a faster first sync: every node can offer the unspent coins as they were at a recent block, and a new one can check them and all headers without replaying payments
+- [ ] Faster first sync between nodes: compare the chains of several nodes, then download headers and coins
+- [ ] Discard old signatures by default, and send old blocks without them
 
 ## 4. Needs Kshot
 

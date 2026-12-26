@@ -11,7 +11,7 @@
 //! hashes proves that an output is in the set, or that it is not.
 
 use crate::{
-    encoding::Encode,
+    encoding::{Decode, DecodeError, Encode, Reader, encode_list},
     hash::{Domain, Hash256, hash256},
     transaction::OutPoint,
     utxo::UtxoEntry,
@@ -60,11 +60,96 @@ impl StateBranch {
         }
     }
 
+    /// The branch above all of these. Their number must be a power of two.
+    pub fn join_all(branches: &[Self]) -> Self {
+        let mut level = branches.to_vec();
+        while level.len() > 1 {
+            level = level.chunks(2).map(|pair| Self::join(pair[0], pair[1])).collect();
+        }
+        level[0]
+    }
+
     pub fn hash(self) -> Hash256 {
         match self {
             Self::Empty => Hash256::default(),
             Self::One(hash) | Self::Many(hash) => hash,
         }
+    }
+}
+
+/// Into how many parts a set is split when someone downloads it. Those in one
+/// part have keys that start with the same three hexadecimal digits.
+pub const PARTS: usize = 1 << 12;
+
+/// The part that a key belongs to.
+pub fn part_of(key: &Hash256) -> usize {
+    usize::from(key.0[0]) << 4 | usize::from(key.0[1] >> 4)
+}
+
+/// The lowest key of a part.
+pub fn part_start(part: usize) -> Hash256 {
+    let mut key = Hash256::default();
+    key.0[0] = (part >> 4) as u8;
+    key.0[1] = (part << 4) as u8;
+    key
+}
+
+/// The hashes of all parts of a set. Whoever downloads the set gets these first
+/// and compares [`StateParts::root`] with what blocks state. Then each part can
+/// be checked as soon as it is complete, whoever it came from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StateParts(Vec<StateBranch>);
+
+impl StateParts {
+    /// `None` if there are not [`PARTS`] of them.
+    pub fn new(branches: Vec<StateBranch>) -> Option<Self> {
+        (branches.len() == PARTS).then_some(Self(branches))
+    }
+
+    pub fn branches(&self) -> &[StateBranch] {
+        &self.0
+    }
+
+    /// The hash of the whole set.
+    pub fn root(&self) -> Hash256 {
+        StateBranch::join_all(&self.0).hash()
+    }
+}
+
+impl Encode for StateBranch {
+    fn encode(&self, out: &mut Vec<u8>) {
+        let kind: u8 = match self {
+            Self::Empty => 0,
+            Self::One(_) => 1,
+            Self::Many(_) => 2,
+        };
+        kind.encode(out);
+        if *self != Self::Empty {
+            self.hash().encode(out);
+        }
+    }
+}
+
+impl Decode for StateBranch {
+    fn decode(input: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        Ok(match u8::decode(input)? {
+            0 => Self::Empty,
+            1 => Self::One(Hash256::decode(input)?),
+            2 => Self::Many(Hash256::decode(input)?),
+            _ => return Err(DecodeError::Invalid("kind of branch")),
+        })
+    }
+}
+
+impl Encode for StateParts {
+    fn encode(&self, out: &mut Vec<u8>) {
+        encode_list(&self.0, out);
+    }
+}
+
+impl Decode for StateParts {
+    fn decode(input: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        Self::new(input.list(PARTS)?).ok_or(DecodeError::Invalid("number of parts"))
     }
 }
 
@@ -162,6 +247,30 @@ mod tests {
                 .collect();
             assert_eq!(root(&entries), slow(&leaves, ""));
         }
+    }
+
+    #[test]
+    fn the_parts_make_up_the_whole() {
+        let entries: Vec<_> = (0..200).map(entry).collect();
+        let mut leaves = vec![Vec::new(); PARTS];
+        for (outpoint, entry) in &entries {
+            let key = state_key(outpoint);
+            let part = part_of(&key);
+            assert!(part_start(part) <= key);
+            assert!(part + 1 == PARTS || key < part_start(part + 1));
+            leaves[part].push((key, StateBranch::output(outpoint, entry)));
+        }
+        let branches = leaves.iter_mut().map(|leaves| {
+            leaves.sort_unstable_by_key(|(key, _)| *key);
+            branch(leaves, 12)
+        });
+        let parts = StateParts::new(branches.collect()).unwrap();
+        assert_eq!(parts.root(), root(&entries));
+        assert_eq!(StateParts::from_bytes(&parts.to_bytes()), Ok(parts.clone()));
+        assert_eq!(StateParts::new(parts.0[1..].to_vec()), None);
+        let mut too_few = Vec::new();
+        encode_list(&parts.0[1..], &mut too_few);
+        assert!(StateParts::from_bytes(&too_few).is_err());
     }
 
     #[test]
