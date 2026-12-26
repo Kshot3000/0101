@@ -33,7 +33,7 @@ There is no public network yet. You can run a private one to try things out:
 cargo run --release -p zero1-node
 ```
 
-It prints the options with which a second node can join. On the same computer, the second one also needs its own `--folder` and `--listen 127.0.0.1:0`. Use `zero1-node status` to see what a node is doing, and `zero1-node --help` for the rest. The miner is still to come.
+It prints the options with which a second node can join. On the same computer, the second one also needs its own `--folder` and `--listen 127.0.0.1:0`. Use `zero1-node status` to see what a node is doing, and `zero1-node --help` for the rest.
 
 ## Use the wallet
 
@@ -44,6 +44,16 @@ cargo run --release -p zero1-wallet -- create
 ```
 
 This shows 24 words that bring the wallet back on any computer, and your first address. `zero1-wallet balance` shows your coins, `zero1-wallet send <address> <amount>` pays someone, and `zero1-wallet --help` lists the rest. All but the simplest commands need a running node.
+
+## Mine
+
+With a node running, start the miner in another window and give it an address of your wallet:
+
+```sh
+cargo run --release -p zero1-miner -- --alone --address <address>
+```
+
+`--alone` is for a node without connections, such as the only one of a private network. Mining takes about 2.1 GB of memory and gives way to other programs. `zero1-miner test` measures the speed of your computer without a node, and `zero1-miner --help` lists the options.
 
 ## License
 

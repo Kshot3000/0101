@@ -27,7 +27,7 @@ Items are built in order. Each one is finished when its tests pass in CI and it 
 ## 3. Wallet and miner
 
 - [x] Wallet: backup phrase, sending, receiving, balance
-- [ ] Miner program
+- [x] Miner program
 - [ ] Windows, macOS and Linux builds
 - [ ] Discarding old signatures to save disk space
 - [ ] Faster first sync: download the unspent coins, quick-check all headers and fully check a random sample, without holding them all in memory

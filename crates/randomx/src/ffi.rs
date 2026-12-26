@@ -23,6 +23,8 @@ unsafe extern "C" {
     pub fn randomx_init_cache(cache: *mut Cache, key: *const c_void, key_size: usize);
     pub fn randomx_release_cache(cache: *mut Cache);
     pub fn randomx_alloc_dataset(flags: c_int) -> *mut Dataset;
+    #[cfg(target_os = "linux")]
+    pub fn randomx_get_dataset_memory(dataset: *mut Dataset) -> *mut c_void;
     pub fn randomx_dataset_item_count() -> c_ulong;
     pub fn randomx_init_dataset(
         dataset: *mut Dataset,

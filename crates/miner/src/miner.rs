@@ -1,0 +1,317 @@
+//! Keeps a crew busy with what the node wants to have mined.
+
+use std::{
+    path::PathBuf,
+    sync::mpsc::{self, Receiver, Sender},
+    thread,
+    time::{Duration, Instant},
+};
+
+use thiserror::Error;
+use zero1_core::{block::Block, hash::Hash256};
+use zero1_node::control::{Client, ClientError, Template};
+
+use crate::{
+    crew::Crew,
+    memory::{Memory, Mode, Preparation},
+};
+
+/// How often to ask the node whether there are new blocks. Mining on top of old
+/// ones still earns the reward, but helps less to settle payments.
+const ROUND: Duration = Duration::from_millis(100);
+/// How often to renew the block even if there are no new ones. It may have room
+/// for new payments, and its time should be about right.
+const RENEW: Duration = Duration::from_secs(5);
+/// How often to look for a node that is not running.
+const RETRY: Duration = Duration::from_secs(1);
+/// How long to go on if the node seems to be behind. This happens for a moment
+/// whenever it connects to others.
+const DOUBT: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Debug)]
+pub struct Settings {
+    /// The folder of the node.
+    pub node: PathBuf,
+    /// Who gets the coins.
+    pub address: String,
+    pub threads: usize,
+    pub mode: Mode,
+    /// Whether to mine even if the node knows no other nodes or is behind them.
+    pub alone: bool,
+}
+
+/// What people may want to know.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Event {
+    /// Waiting for the node to be started.
+    NoNode,
+    /// Waiting for the node to fetch all blocks from others.
+    Behind {
+        connections: usize,
+    },
+    /// Preparing the memory for a new mining key.
+    Preparing,
+    Mining,
+    Found(Hash256),
+    /// The node did not take a block, for this reason.
+    Refused(String),
+}
+
+#[derive(Debug, Error)]
+pub enum Error {
+    #[error(transparent)]
+    Node(#[from] ClientError),
+    #[error("mining cannot start: {0}")]
+    Mining(#[from] zero1_randomx::Error),
+}
+
+pub struct Miner {
+    settings: Settings,
+    /// Tells this miner's blocks apart from those of others who use the same
+    /// address, so that they never try the same hashes.
+    extra: [u8; 16],
+    client: Option<Client>,
+    crew: Option<(Hash256, Crew)>,
+    /// The memory for the next key.
+    next: Option<Preparation>,
+    sender: Sender<Block>,
+    receiver: Receiver<Block>,
+    /// Found, but not handed in yet.
+    found: Vec<Block>,
+    /// The newest block and the number of blocks at the last renewal.
+    seen: Option<(String, u64)>,
+    renewed: Instant,
+    caught_up: Option<Instant>,
+    /// What was reported last, except for blocks.
+    state: Option<Event>,
+    /// By earlier crews.
+    hashes: u64,
+    hashes_per_block: Option<f64>,
+}
+
+impl Miner {
+    pub fn new(settings: Settings) -> Result<Self, getrandom::Error> {
+        let mut extra = [0; 16];
+        getrandom::fill(&mut extra)?;
+        let (sender, receiver) = mpsc::channel();
+        Ok(Self {
+            settings,
+            extra,
+            client: None,
+            crew: None,
+            next: None,
+            sender,
+            receiver,
+            found: Vec::new(),
+            seen: None,
+            renewed: Instant::now(),
+            caught_up: None,
+            state: None,
+            hashes: 0,
+            hashes_per_block: None,
+        })
+    }
+
+    /// How many hashes it has computed so far.
+    pub fn hashes(&self) -> u64 {
+        self.hashes + self.crew.as_ref().map_or(0, |(_, crew)| crew.hashes())
+    }
+
+    /// How many hashes a block takes on average.
+    pub fn hashes_per_block(&self) -> Option<f64> {
+        self.hashes_per_block
+    }
+
+    /// Looks once at what has happened. Call this again and again. It usually
+    /// takes a tenth of a second, but longer when the mining key changes. The
+    /// search goes on in the background.
+    ///
+    /// Errors are final. While the node is not running, this waits for it.
+    pub fn step(&mut self, report: &mut impl FnMut(Event)) -> Result<(), Error> {
+        let client = match self.client.take() {
+            Some(client) => Ok(client),
+            None => Client::open(&self.settings.node),
+        };
+        let result = client.and_then(|mut client| {
+            let template = self.talk(&mut client, report)?;
+            self.client = Some(client);
+            Ok(template)
+        });
+        match result {
+            Ok(Some(template)) => self.follow(template, report),
+            Ok(None) => Ok(()),
+            Err(ClientError::NotRunning | ClientError::Io(_)) => {
+                self.pause(Event::NoNode, report);
+                thread::sleep(RETRY);
+                Ok(())
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Hands in what was found and gets something new to mine, if there is.
+    fn talk(
+        &mut self,
+        client: &mut Client,
+        report: &mut impl FnMut(Event),
+    ) -> Result<Option<Template>, ClientError> {
+        if self.found.is_empty() {
+            self.found.extend(self.receiver.recv_timeout(ROUND));
+        }
+        self.found.extend(self.receiver.try_iter());
+        // After a break in the connection, the rest is handed in again.
+        while let Some(block) = self.found.first() {
+            // The crew has stopped, so it needs a new block in any case.
+            self.seen = None;
+            match client.submit_block(block) {
+                Ok(id) => report(Event::Found(id)),
+                Err(ClientError::Refused(reason)) => report(Event::Refused(reason)),
+                Err(error) => return Err(error),
+            }
+            self.found.remove(0);
+        }
+
+        let status = client.status()?;
+        self.hashes_per_block = status.hashes_per_block.parse().ok();
+        if status.caught_up {
+            self.caught_up = Some(Instant::now());
+        }
+        let is_ready = self.caught_up.is_some_and(|time| time.elapsed() < DOUBT);
+        if !is_ready && !self.settings.alone {
+            self.pause(Event::Behind { connections: status.peers.len() }, report);
+            return Ok(None);
+        }
+        let now = Some((status.tip, status.blocks));
+        if self.seen == now && self.renewed.elapsed() < RENEW {
+            return Ok(None);
+        }
+        let template = client.template(&self.settings.address, &self.extra)?;
+        (self.seen, self.renewed) = (now, Instant::now());
+        Ok(Some(template))
+    }
+
+    fn follow(&mut self, template: Template, report: &mut impl FnMut(Event)) -> Result<(), Error> {
+        let Settings { mode, threads, .. } = self.settings;
+        match &self.crew {
+            Some((key, crew)) if *key == template.key => {
+                crew.mine(template.block);
+                self.enter(Event::Mining, report);
+            }
+            _ => {
+                self.enter(Event::Preparing, report);
+                self.change_key(template.key)?;
+                // This took a while, so the block is old.
+                self.seen = None;
+                return Ok(());
+            }
+        }
+        // Everyone gets the new key at the same time. If all miners stopped to
+        // prepare for it, there would be no blocks for a while. Computers without
+        // room for both keep to the old key until the last moment.
+        if template.next_key != template.key && self.next.is_none() && mode.fits() {
+            let threads = threads.div_ceil(4);
+            self.next = Some(Memory::prepare(template.next_key, mode, threads));
+        }
+        Ok(())
+    }
+
+    fn change_key(&mut self, key: Hash256) -> Result<(), Error> {
+        let Settings { mode, threads, .. } = self.settings;
+        // Frees the memory of the old key first.
+        if let Some((_, crew)) = self.crew.take() {
+            self.hashes += crew.hashes();
+        }
+        let next = self.next.take().filter(|next| next.key() == key);
+        let memory = match next.and_then(|next| next.finish().ok()) {
+            Some(memory) => memory,
+            // There may be room now if there was none before.
+            None => Memory::prepare(key, mode, threads).finish()?,
+        };
+        let crew = Crew::new(&memory, threads, self.sender.clone())?;
+        self.crew = Some((key, crew));
+        Ok(())
+    }
+
+    fn pause(&mut self, state: Event, report: &mut impl FnMut(Event)) {
+        if let Some((_, crew)) = &self.crew {
+            crew.pause();
+        }
+        self.seen = None;
+        self.enter(state, report);
+    }
+
+    fn enter(&mut self, state: Event, report: &mut impl FnMut(Event)) {
+        if self.state.as_ref() != Some(&state) {
+            report(state.clone());
+            self.state = Some(state);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use zero1_consensus::genesis::Genesis;
+    use zero1_core::{network::Network, pow::CompactTarget};
+    use zero1_randomx::Verifier;
+
+    use super::*;
+
+    #[test]
+    fn the_next_key_is_ready_before_it_is_needed() {
+        let settings = Settings {
+            node: PathBuf::new(),
+            address: String::new(),
+            threads: 2,
+            mode: Mode::Light,
+            alone: true,
+        };
+        let mut miner = Miner::new(settings.clone()).unwrap();
+        // Others who mine for the same address must not repeat the same work.
+        assert_ne!(Miner::new(settings).unwrap().extra, miner.extra);
+        let mut events = Vec::new();
+        let mut report = |event| events.push(event);
+        let mut block = Genesis::new(Network::Local, 0, "").unwrap().block().clone();
+        // Without a parent, no nonce would be good enough.
+        block.header.parents = vec![Hash256::default()];
+        block.header.target = CompactTarget(0x203f_ffff);
+        let key = |number| Hash256([number; 32]);
+        let mut follow = |miner: &mut Miner, now, next| {
+            let (key, next_key) = (key(now), key(next));
+            let template = Template { block: block.clone(), key, next_key, caught_up: true };
+            miner.follow(template, &mut report).unwrap();
+        };
+        let expect_block = |miner: &Miner, now| {
+            let block = miner.receiver.recv_timeout(Duration::from_secs(60)).unwrap();
+            block.header.check(block.header.target, &Verifier::new(&key(now)).unwrap()).unwrap();
+            // The other thread may have found one at the same moment.
+            thread::sleep(Duration::from_millis(500));
+            miner.receiver.try_iter().for_each(drop);
+        };
+
+        // The first one only prepares, because the block would be old by then.
+        follow(&mut miner, 1, 1);
+        follow(&mut miner, 1, 1);
+        expect_block(&miner, 1);
+        assert!(miner.next.is_none());
+        follow(&mut miner, 1, 2);
+        expect_block(&miner, 1);
+        assert_eq!(miner.next.as_ref().unwrap().key(), key(2));
+        let hashes = miner.hashes();
+
+        follow(&mut miner, 2, 2);
+        assert!(miner.next.is_none());
+        assert_eq!(miner.hashes(), hashes);
+        follow(&mut miner, 2, 2);
+        expect_block(&miner, 2);
+        // One that nobody announced works too, even with another one prepared.
+        follow(&mut miner, 2, 3);
+        expect_block(&miner, 2);
+        follow(&mut miner, 4, 4);
+        follow(&mut miner, 4, 4);
+        expect_block(&miner, 4);
+
+        let (preparing, mining) = (Event::Preparing, Event::Mining);
+        let expected = [&preparing, &mining, &preparing, &mining, &preparing, &mining];
+        assert_eq!(events.iter().collect::<Vec<_>>(), expected);
+    }
+}
