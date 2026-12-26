@@ -30,7 +30,7 @@ use zero1_core::{
     encoding::{Decode, DecodeError, Encode, Reader, encode_list},
     hash::Hash256,
     network::Network,
-    state_root::{STATE_INTERVAL, state_position, state_root},
+    state_root::{STATE_INTERVAL, state_root},
     transaction::{OutPoint, TxOutput},
     utxo::{Undo, UtxoEntry, UtxoSet, UtxoStore, UtxoView},
     validation::{SpendContext, check_spend},
@@ -274,8 +274,8 @@ impl<S: StateStore> ChainState<S> {
 
     /// Whether a block states the right unspent outputs.
     fn states_correctly(&self, id: &Hash256, block: &Block, dag: &BlockDag) -> bool {
-        let Some(place) = dag.placement(id) else { return false };
-        dag.chain_block_at(&place.selected_parent, state_position(place.blue_score))
+        dag.position(id)
+            .and_then(|position| dag.state_block(id, position))
             .and_then(|at| self.root_at(&at))
             .is_some_and(|root| root == block.header.state_root)
     }

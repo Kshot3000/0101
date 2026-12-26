@@ -58,6 +58,7 @@ pub struct Genesis {
     network: Network,
     block: Block,
     easiest: CompactTarget,
+    depths: Depths,
 }
 
 impl Genesis {
@@ -84,7 +85,18 @@ impl Genesis {
             mining_hash: Hash256::default(),
         };
         let block = Block { header, coinbase, payments: vec![] };
-        Ok(Self { network, block, easiest: target_for(difficulty.lowest) })
+        Ok(Self {
+            network,
+            block,
+            easiest: target_for(difficulty.lowest),
+            depths: Depths::default(),
+        })
+    }
+
+    /// Uses other limits than the real networks, so that tests need fewer
+    /// blocks to reach them. Nodes with different limits don't agree.
+    pub fn with_depths(self, depths: Depths) -> Self {
+        Self { depths, ..self }
     }
 
     pub fn network(&self) -> Network {
@@ -101,7 +113,7 @@ impl Genesis {
 
     /// The header rules of this network, with genesis as the only block.
     pub fn header_dag(&self) -> HeaderDag {
-        HeaderDag::new(&self.block.header, self.easiest, Depths::default())
+        HeaderDag::new(&self.block.header, self.easiest, self.depths)
             .expect("the targets are valid")
     }
 

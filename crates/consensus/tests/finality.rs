@@ -4,7 +4,7 @@ use primitive_types::U256;
 use zero1_consensus::dag::{BlockDag, DagError, Depths};
 use zero1_core::hash::Hash256;
 
-const DEPTHS: Depths = Depths { merge: 25, finality: 50 };
+const DEPTHS: Depths = Depths::new(25, 50);
 const GENESIS: Hash256 = Hash256([0; 32]);
 
 /// A node, and a counter that gives every block a new id.
@@ -121,7 +121,7 @@ fn merging_the_final_block_does_not_get_around_it() {
 #[test]
 fn a_rival_that_merges_the_tip_changes_nothing() {
     // With limits this close together, the rival can merge everything.
-    let mut node = Node(BlockDag::with_depths(GENESIS, Depths { merge: 25, finality: 5 }), 0);
+    let mut node = Node(BlockDag::with_depths(GENESIS, Depths::new(25, 5)), 0);
     let chain = node.chain(GENESIS, 20);
     let side = node.chain(chain[13], 3)[3];
     let rival = node.add(&[side, chain[15]]).unwrap();

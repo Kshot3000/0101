@@ -202,7 +202,7 @@ impl<P: KeyedPow> Hub<P> {
         std::mem::take(&mut self.actions)
     }
 
-    pub fn connect(&mut self, id: PeerId, now_ms: u64) {
+    pub fn connect(&mut self, id: PeerId, now_ms: u64) -> Result<(), StorageError> {
         let peer = Peer {
             knows: HashSet::new(),
             catch_up: CatchUp::Done,
@@ -219,7 +219,7 @@ impl<P: KeyedPow> Hub<P> {
             last_heard: now_ms,
         };
         self.peers.insert(id, peer);
-        self.start_catching_up(id, None, now_ms);
+        self.start_catching_up(id, None, now_ms)
     }
 
     /// Call this when a connection has ended, unless the hub ended it.
@@ -333,7 +333,7 @@ impl<P: KeyedPow> Hub<P> {
         match message {
             Message::Ping => {}
             Message::GetIds { known } => {
-                let (ids, more) = self.ids_after(&known);
+                let (ids, more) = self.ids_after(&known)?;
                 self.send(id, Message::Ids { ids, more }, now_ms);
             }
             Message::Ids { ids, more } => {
@@ -344,7 +344,9 @@ impl<P: KeyedPow> Hub<P> {
                 peer.catch_up = CatchUp::Fetching(ids.last().copied().filter(|_| more));
                 for block in ids {
                     peer.learn(block);
-                    peer.listed.push_back(block);
+                    if !self.chain.contains(&block)? {
+                        peer.listed.push_back(block);
+                    }
                 }
             }
             Message::GetBlocks(ids) => {
@@ -424,8 +426,21 @@ impl<P: KeyedPow> Hub<P> {
 
     // Blocks.
 
+    /// Whether a block is still in memory. Older ones may be listed again, but
+    /// new blocks cannot build on them.
     fn is_known(&self, block: &Hash256) -> bool {
         self.chain.headers().dag().contains(block)
+    }
+
+    /// Whether a new block contradicts final history, because it builds on a
+    /// block that is no longer in memory.
+    fn builds_on_old(&self, parents: &[Hash256]) -> Result<bool, StorageError> {
+        for parent in parents {
+            if !self.is_known(parent) && self.chain.contains(parent)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Whether there is nothing left to do about a block.
@@ -445,12 +460,16 @@ impl<P: KeyedPow> Hub<P> {
         let block = header.id();
         let peer = self.peers.get_mut(&id).expect("the caller has checked this");
         peer.learn(block);
-        if self.is_settled(&block) || self.early.contains_key(&block) {
+        if self.is_settled(&block)
+            || self.early.contains_key(&block)
+            || self.chain.contains(&block)?
+            || self.builds_on_old(&header.parents)?
+        {
             return Ok(());
         }
         if !header.parents.iter().all(|parent| self.is_known(parent)) {
             if self.peers[&id].catch_up == CatchUp::Done {
-                self.start_catching_up(id, None, now_ms);
+                self.start_catching_up(id, None, now_ms)?;
             } else if let Some(peer) = self.peers.get_mut(&id) {
                 peer.again = true;
             }
@@ -526,6 +545,10 @@ impl<P: KeyedPow> Hub<P> {
         }
         let parents = &block.header.parents;
         if parents.iter().any(|parent| self.refused.contains(parent)) {
+            self.refused.insert(id);
+            return Ok(());
+        }
+        if self.builds_on_old(parents)? {
             self.refused.insert(id);
             return Ok(());
         }
@@ -623,7 +646,7 @@ impl<P: KeyedPow> Hub<P> {
             let peer = &self.peers[&id];
             match peer.catch_up {
                 CatchUp::Fetching(next) if peer.listed.is_empty() => match next {
-                    Some(_) => self.start_catching_up(id, next, now_ms),
+                    Some(_) => self.start_catching_up(id, next, now_ms)?,
                     None => self.end_catching_up(id, now_ms)?,
                 },
                 _ => {}
@@ -690,20 +713,25 @@ impl<P: KeyedPow> Hub<P> {
     // Catching up.
 
     /// `next` is where an earlier answer ended.
-    fn start_catching_up(&mut self, id: PeerId, next: Option<Hash256>, now_ms: u64) {
-        let known = next.into_iter().chain(self.landmarks()).collect();
+    fn start_catching_up(
+        &mut self,
+        id: PeerId,
+        next: Option<Hash256>,
+        now_ms: u64,
+    ) -> Result<(), StorageError> {
+        let known = next.into_iter().chain(self.landmarks()?).collect();
         if let Some(peer) = self.peers.get_mut(&id) {
             peer.catch_up = CatchUp::Asked(now_ms);
         }
         self.send(id, Message::GetIds { known }, now_ms);
+        Ok(())
     }
 
     fn end_catching_up(&mut self, id: PeerId, now_ms: u64) -> Result<(), StorageError> {
         let Some(peer) = self.peers.get_mut(&id) else { return Ok(()) };
         peer.catch_up = CatchUp::Done;
         if std::mem::take(&mut peer.again) {
-            self.start_catching_up(id, None, now_ms);
-            return Ok(());
+            return self.start_catching_up(id, None, now_ms);
         }
         let gained = std::mem::take(&mut peer.gained);
         if !std::mem::replace(&mut peer.compared, true) {
@@ -723,31 +751,42 @@ impl<P: KeyedPow> Hub<P> {
 
     /// Blocks on the selected chain: the tip, those 1, 2, 4, 8 and so on
     /// positions behind it, and genesis.
-    fn landmarks(&self) -> Vec<Hash256> {
+    fn landmarks(&self) -> Result<Vec<Hash256>, StorageError> {
         let dag = self.chain.headers().dag();
         let tip = dag.selected_tip();
-        let position = dag.placement(&tip).map_or(0, |place| place.blue_score);
+        let position = dag.position(&tip).unwrap_or(0);
         let steps = (0..u64::BITS).map(|bit| 1u64 << bit).take_while(|step| *step < position);
         let mut landmarks = vec![tip];
-        landmarks.extend(steps.filter_map(|step| dag.chain_block_at(&tip, position - step)));
+        for step in steps {
+            landmarks.push(match dag.chain_block_at(&tip, position - step) {
+                Some(block) => block,
+                None => self.chain.old_chain_block_at(position - step)?,
+            });
+        }
         landmarks.push(self.chain.genesis().id());
         landmarks.dedup();
-        landmarks
+        Ok(landmarks)
     }
 
     /// Lists what comes after the first of `known` that is on the selected
     /// chain, in the agreed order. The last page ends with everything that the
     /// next block would merge.
-    fn ids_after(&self, known: &[Hash256]) -> (Vec<Hash256>, bool) {
+    fn ids_after(&self, known: &[Hash256]) -> Result<(Vec<Hash256>, bool), StorageError> {
         let dag = self.chain.headers().dag();
         let genesis = self.chain.genesis().id();
         let tip = dag.selected_tip();
-        let position = |id: &Hash256| dag.placement(id).map(|place| place.blue_score);
-        let shared = known.iter().find_map(|id| {
-            let at = position(id)?;
-            (dag.chain_block_at(&tip, at)? == *id).then_some((*id, at))
-        });
-        let (start, at) = shared.unwrap_or((genesis, 0));
+        let mut shared = None;
+        for id in known.iter().chain([&genesis]) {
+            if let Some(at) = dag.position(id) {
+                if dag.chain_block_at(&tip, at) == Some(*id) {
+                    shared = Some((*id, at));
+                    break;
+                }
+            } else if let Some(ids) = self.chain.history_after(id, PAGE)? {
+                return Ok((ids, true));
+            }
+        }
+        let (start, at) = shared.expect("genesis is in memory or in the history");
 
         // Every chain block is at least one position after the one before it.
         let end = dag.chain_block_at(&tip, at + PAGE as u64).unwrap_or(tip);
@@ -768,7 +807,7 @@ impl<P: KeyedPow> Hub<P> {
             let next = dag.place(&dag.parents_for_new_block()).expect("these fit together");
             ids.extend(next.order.into_iter().skip(1));
         }
-        (ids, more)
+        Ok((ids, more))
     }
 
     // Payments.
