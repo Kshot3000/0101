@@ -441,6 +441,38 @@ impl BlockDag {
         Some(self.nodes[*self.index.get(id)?].place.blue_score)
     }
 
+    /// The work of a block. `None` if it is not in memory.
+    pub fn work(&self, id: &Hash256) -> Option<U256> {
+        Some(self.nodes[*self.index.get(id)?].work)
+    }
+
+    /// Whether `ancestor` is `block` or on its selected chain.
+    fn is_on_selected_chain(&self, ancestor: &Hash256, block: &Hash256) -> bool {
+        match (self.index.get(ancestor), self.index.get(block)) {
+            (Some(&ancestor), Some(&block)) => self.is_on_chain_of(ancestor, block),
+            _ => false,
+        }
+    }
+
+    /// The last block of the current selected chain on the selected chain of
+    /// another block. `None` if it is no longer in memory.
+    pub fn fork_of(&self, block: &Hash256) -> Option<Hash256> {
+        let tip = self.selected_tip();
+        self.selected_chain(block).find(|id| self.is_on_selected_chain(id, &tip))
+    }
+
+    /// Whether new blocks could still merge a block with these parents, or
+    /// could do so until about `extra` positions ago.
+    pub fn is_recent(&self, parents: &[Hash256], extra: u64) -> bool {
+        let tip = self.selected_tip();
+        let depth = self.depths.merge + extra;
+        let oldest = self.position(&tip).unwrap_or(0).saturating_sub(depth);
+        let Some(root) = self.chain_block_at(&tip, oldest) else { return false };
+        parents
+            .iter()
+            .any(|parent| *parent == root || self.is_ancestor(&root, parent) == Some(true))
+    }
+
     /// The block that sets the mining key for a position after `from`, which
     /// must be less than [`KEY_INTERVAL`] ahead. `None` if `from` is unknown.
     pub fn key_block(&self, from: &Hash256, position: u64) -> Option<Hash256> {

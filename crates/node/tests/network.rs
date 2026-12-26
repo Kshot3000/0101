@@ -149,6 +149,8 @@ impl Net {
                         self.traffic.insert(arrives, (*to, *name, data));
                     }
                 }
+                // Only attackers have such names.
+                Action::Disconnect(1_000_000.., _) => {}
                 Action::Disconnect(_, reason) => panic!("honest nodes stay connected: {reason:?}"),
             }
         }
@@ -825,4 +827,253 @@ fn every_message_fits() {
         payments,
     };
     assert_eq!(Message::from_bytes(&message.to_bytes()), Ok(message));
+}
+
+// Attacks on a whole network.
+
+/// A miner with 40% of the power shows blocks only once they are worth more than
+/// what the others have. That replaces recent history again and again, but the
+/// others keep agreeing with each other.
+#[test]
+fn withheld_blocks_do_not_divide_the_network() {
+    let mut net = Net::new(5);
+    for (a, b) in [(0, 1), (1, 2), (2, 3), (3, 0)] {
+        net.link(a, b);
+    }
+    let mut random = Random(7);
+    let (mut releases, mut replaced) = (0, 0);
+    for _ in 0..12 {
+        net.link(4, 0);
+        net.link(4, 2);
+        net.run(5_000);
+        net.assert_agreement();
+        net.unlink(4, 0);
+        net.unlink(4, 2);
+        let before = tip(&net.nodes[0]);
+        for _ in 0..40 {
+            net.mine(if random.below(10) < 4 { 4 } else { random.below(4) });
+            net.run(1_000);
+        }
+        net.run(2_000);
+        let public = tip(&net.nodes[0]);
+        assert_ne!(public, before);
+        for node in &net.nodes[..4] {
+            assert_eq!(tip(node), public);
+        }
+        // Hurries until it is ahead.
+        let position = |node: &Hub<FreePow>| {
+            let dag = node.chain().headers().dag();
+            dag.position(&tip(node)).unwrap()
+        };
+        while position(&net.nodes[4]) <= position(&net.nodes[0]) {
+            net.mine(4);
+        }
+        releases += 1;
+        net.link(4, 0);
+        net.run(5_000);
+        net.assert_agreement();
+        let dag = net.nodes[0].chain().headers().dag();
+        let at = dag.position(&public).unwrap();
+        replaced += usize::from(dag.chain_block_at(&tip(&net.nodes[0]), at) != Some(public));
+        net.unlink(4, 0);
+    }
+    assert!(replaced > releases / 2, "{replaced} of {releases}");
+}
+
+/// After hours apart, one half has a long branch of easy blocks. The others do
+/// not want it, but that is no reason to disconnect anyone.
+#[test]
+fn a_long_split_ends_well() {
+    let mut net = Net::new(4);
+    for (a, b) in [(0, 1), (1, 2), (2, 3)] {
+        net.link(a, b);
+    }
+    for _ in 0..20 {
+        net.mine(0);
+        net.run(1_000);
+    }
+    net.unlink(1, 2);
+    for second in 0..9_000 {
+        net.mine(0);
+        // The weak half has few miners at first.
+        if second > 5_000 || second % 20 == 0 {
+            net.mine(3);
+        }
+        net.now += 1_000;
+        if second % 10 == 0 {
+            net.run(500);
+        }
+    }
+    net.run(5_000);
+    assert_ne!(tip(&net.nodes[0]), tip(&net.nodes[3]));
+    let strong = tip(&net.nodes[0]);
+    // So slow that sending it all takes minutes.
+    net.delays.insert(net.next_link + 1, 1_500);
+    net.link(1, 2);
+    for _ in 0..500 {
+        net.mine(0);
+        net.run(1_000);
+    }
+    // Everyone has followed long ago, not just now that mining stops.
+    for node in &net.nodes {
+        assert!(node.chain().headers().dag().is_ancestor(&strong, &tip(node)).unwrap());
+    }
+    net.run(20_000);
+    for node in &net.nodes {
+        assert_eq!(tip(node), tip(&net.nodes[0]));
+    }
+}
+
+/// Made up blocks and payments that nobody can have.
+fn made_up(random: &mut Random, count: usize) -> Vec<Hash256> {
+    let id = |_| Hash256(std::array::from_fn(|_| random.below(256) as u8));
+    (0..count).map(id).collect()
+}
+
+/// A new node connects to one honest node and several that list blocks which do
+/// not exist. It must not have to wait until they are disconnected.
+#[test]
+fn liars_cannot_hold_up_a_new_node() {
+    let blocks = chain(3_000);
+    let mut random = Random(3);
+    let mut lab = Lab::new(&[], 0);
+    const HONEST: PeerId = 9;
+    for id in 1..=HONEST {
+        lab.hub.connect(id, lab.now).unwrap();
+        let list = match id {
+            HONEST => ids(&blocks[..2_000]),
+            _ => made_up(&mut random, 1_000),
+        };
+        lab.tell(id, Message::Ids { ids: list, more: id == HONEST });
+    }
+    // The first questions are answered already.
+    let first = lab.said().into_iter();
+    let mut said: Vec<_> =
+        first.filter(|(_, what)| !matches!(what, Ok(Message::GetIds { .. }))).collect();
+    let by_id: HashMap<_, _> = blocks.iter().map(|block| (block.header.id(), block)).collect();
+    let mut rounds = 0;
+    while tip(&lab.hub) != blocks[2_999].header.id() {
+        rounds += 1;
+        assert!(rounds < 150, "only {} blocks", len(&lab.hub));
+        for (id, message) in std::mem::take(&mut said) {
+            match message {
+                Ok(Message::GetBlocks(ids)) if id == HONEST => {
+                    for block in ids {
+                        lab.tell(HONEST, Message::Block(by_id[&block].clone()));
+                    }
+                }
+                Ok(Message::GetIds { .. }) if id == HONEST => {
+                    lab.tell(HONEST, Message::Ids { ids: ids(&blocks[2_000..]), more: false });
+                }
+                Err(reason) => assert_ne!(id, HONEST, "{reason:?} in round {rounds}"),
+                _ => {}
+            }
+        }
+        // One round trip.
+        lab.wait(100);
+        said = lab.said();
+    }
+}
+
+/// Attackers at every node send junk of all kinds, while the others mine and pay.
+#[test]
+fn floods_of_junk_do_not_stop_the_network() {
+    let mut net = Net::new(5);
+    let start = chain(COINBASE_MATURITY + 60);
+    net.now += 2_000_000;
+    for node in &mut net.nodes {
+        for block in &start {
+            node.submit_block(Block::clone(block), net.now).unwrap();
+        }
+        node.take_actions();
+    }
+    for node in 0..4 {
+        net.link(node, node + 1);
+    }
+    net.run(2_000);
+    let mut random = Random(11);
+    let mut next_name = 1_000_000;
+    // Attackers have names of their own, which `Net` drops all messages to.
+    let mut attackers: Vec<(usize, PeerId)> = Vec::new();
+    let mut expelled = 0;
+    let mut payments = start[..60].iter().map(|block| pay(block.header.id()));
+    let mut waiting = Vec::new();
+    for round in 0..300 {
+        while attackers.len() < 25 {
+            next_name += 1;
+            let node = attackers.len() % 5;
+            net.nodes[node].connect(next_name, net.now).unwrap();
+            let nothing = Message::Ids { ids: vec![], more: false };
+            net.nodes[node].receive(next_name, &nothing.to_bytes(), net.now).unwrap();
+            attackers.push((node, next_name));
+        }
+        attackers.retain(|(node, name)| {
+            let hub = &mut net.nodes[*node];
+            let recent = tip(hub);
+            let mut block = Block::clone(&start[random.below(start.len())]);
+            block.header.nonce = random.below(1 << 30) as u64;
+            let junk = match random.below(9) {
+                0 => {
+                    // Builds on nothing.
+                    block.header.parents = made_up(&mut random, 1);
+                    announcement(&block)
+                }
+                1 => announcement(&block),
+                2 => Message::Ids { ids: made_up(&mut random, 2_000), more: true },
+                3 => Message::GetIds { known: made_up(&mut random, 60) },
+                4 => Message::HavePayments(made_up(&mut random, 2_000)),
+                5 => Message::GetPayments(made_up(&mut random, 2_000)),
+                6 => Message::GetBlocks(vec![recent; 16]),
+                7 => {
+                    // Costs an attacker some work, but pays nobody.
+                    let mut late = mine(hub, round, net.now);
+                    late.coinbase = coinbase(u64::MAX);
+                    announcement(&late)
+                }
+                _ => {
+                    // Refuses to say which payments the block contains.
+                    let mut late = mine(hub, round, net.now);
+                    late.payments.push(pay(recent));
+                    announcement(&late)
+                }
+            };
+            hub.receive(*name, &junk.to_bytes(), net.now).unwrap();
+            let mut stays = true;
+            let mut kept = Vec::new();
+            for action in hub.take_actions() {
+                match action {
+                    Action::Disconnect(id, _) if id == *name => stays = false,
+                    Action::Send(id, _) if id == *name => {}
+                    other => kept.push(other),
+                }
+            }
+            for action in kept {
+                match action {
+                    Action::Send(name, data) => {
+                        if let Some((to, name)) = net.links.get(&(*node, name)) {
+                            net.sent += 1;
+                            net.traffic.insert((net.now + DELAY, net.sent), (*to, *name, data));
+                        }
+                    }
+                    Action::Disconnect(id, _) => assert!(id > 1_000_000, "an honest node"),
+                }
+            }
+            expelled += usize::from(!stays);
+            stays
+        });
+        net.mine(random.below(5));
+        if let Some(payment) = payments.next() {
+            net.nodes[random.below(5)].submit_payment(payment.clone()).unwrap().unwrap();
+            waiting.push(payment);
+        }
+        net.run(1_000);
+    }
+    net.run(5_000);
+    net.assert_agreement();
+    assert!(expelled > 100, "{expelled}");
+    let chain = net.nodes[0].chain();
+    for payment in waiting {
+        let output = OutPoint { source: payment.txid(), index: 0 };
+        assert!(chain.utxo(&output).unwrap().is_some());
+    }
 }
