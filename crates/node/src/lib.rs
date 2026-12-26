@@ -19,4 +19,4 @@ pub use book::Book;
 pub use hub::{Action, Hub, PeerId, Reason};
 pub use keys::{MiningKeys, Pow};
 pub use message::{MAX_IDS, Message};
-pub use program::{Config, Node, NodeError};
+pub use program::{Config, Node, NodeError, start_time};

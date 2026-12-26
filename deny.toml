@@ -4,7 +4,10 @@
 allow = [
     "Apache-2.0",
     "BSD-3-Clause",
+    "BSL-1.0",
+    "ISC",
     "MIT",
+    "OFL-1.1",
     "Unicode-3.0",
     "Zlib",
 ]

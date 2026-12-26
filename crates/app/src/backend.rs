@@ -1,0 +1,750 @@
+//! What works behind the window: a node, a wallet and a miner.
+//!
+//! Each has a thread of its own, so the window never has to wait for them. They
+//! keep a [`State`] up to date, which the window shows, and answer its
+//! [`Command`]s with [`Event`]s.
+
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, RecvTimeoutError, Sender},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+use zero1_consensus::genesis::Genesis;
+use zero1_core::{address::Address, amount::Amount, network::Network};
+use zero1_miner::{Event as MinerEvent, Miner, Mode, Settings};
+use zero1_node::{
+    Config, MiningKeys, Node,
+    control::{Client, ClientError},
+    start_time,
+};
+use zero1_wallet::{
+    Cost, Error as WalletError, Plan, PlanError, State as SentState, Target, View, Wallet,
+};
+use zeroize::Zeroizing;
+
+/// How often to look for new coins. Each time writes to the disk.
+const LOOK: Duration = Duration::from_secs(5);
+/// How often while a payment is on its way.
+const LOOK_SOON: Duration = Duration::from_secs(1);
+/// How often to look whether a node that someone else started still runs, and
+/// to try again if ours cannot start.
+const RETRY: Duration = Duration::from_secs(2);
+/// The speed shown is that of the time since the last one, which this long ago.
+const MEASURE: Duration = Duration::from_secs(5);
+/// How long to wait for everything to end when the window closes. Nothing gets
+/// lost if it takes longer.
+const PATIENCE: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Debug)]
+pub struct Options {
+    /// The folder that the other programs use too, `.0101` in the home folder.
+    pub folder: PathBuf,
+    /// Whether mining uses much memory or little. `None` decides by what is free.
+    pub mode: Option<Mode>,
+    pub threads: usize,
+}
+
+/// What the window shows.
+#[derive(Clone, Debug, Default)]
+pub struct State {
+    pub node: NodeState,
+    pub wallet: WalletState,
+    pub mining: Mining,
+    /// Blocks found since the window was opened.
+    pub found: u64,
+    /// What takes a while right now.
+    pub working: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum NodeState {
+    #[default]
+    Starting,
+    Running {
+        blocks: u64,
+        connections: usize,
+    },
+    Failed(String),
+}
+
+#[derive(Clone, Debug, Default)]
+pub enum WalletState {
+    /// Not looked yet.
+    #[default]
+    Unknown,
+    /// There is none, so one has to be made.
+    Missing,
+    /// There is one that cannot be used.
+    Unusable(String),
+    Open(Purse),
+}
+
+#[derive(Clone, Debug)]
+pub struct Purse {
+    /// Where to be paid.
+    pub address: String,
+    pub has_password: bool,
+    /// `None` until the node was asked for the first time.
+    pub funds: Option<Funds>,
+    /// Why the rest may be out of date.
+    pub problem: Option<String>,
+    /// Whether there may be more coins that only a search can find.
+    pub needs_search: bool,
+    /// Newest first.
+    pub payments: Vec<Payment>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Funds {
+    pub spendable: Amount,
+    /// The part of these that arrived within about a minute.
+    pub fresh: Amount,
+    /// Change of payments on their way.
+    pub change: Amount,
+    /// Mined less than about 17 minutes ago.
+    pub unripe: Amount,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Payment {
+    pub to: String,
+    pub amount: Amount,
+    pub fee: Amount,
+    pub time_ms: u64,
+    pub progress: Progress,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Progress {
+    Waiting,
+    Done,
+    /// Its coins are gone, but may come back.
+    InDoubt,
+    Failed,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Mining {
+    #[default]
+    Off,
+    /// Preparing the memory, which can take a minute.
+    Preparing,
+    On {
+        /// In hashes per second, once measured.
+        speed: Option<f64>,
+        /// How many seconds a block takes on average.
+        pace: Option<f64>,
+        /// Whether it is slow because too little memory was free.
+        is_light: bool,
+    },
+    Waiting(&'static str),
+    Stopping,
+    Failed(String),
+}
+
+impl Mining {
+    pub fn is_off(&self) -> bool {
+        matches!(self, Self::Off | Self::Failed(_))
+    }
+}
+
+/// What a payment would do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Quote {
+    pub to: String,
+    pub amount: Amount,
+    pub fee: Amount,
+    /// Whether it only joins the wallet's own coins.
+    pub is_combination: bool,
+}
+
+pub enum Command {
+    Create {
+        secret: Zeroizing<[u8; 32]>,
+        password: Zeroizing<String>,
+        /// Whether the wallet existed before, so that it may have coins.
+        is_old: bool,
+    },
+    NewAddress,
+    /// Prepares a payment. Without an amount, it sends everything.
+    Review {
+        to: Address,
+        amount: Option<Amount>,
+    },
+    /// Prepares to join small coins into larger ones.
+    Combine,
+    /// Makes the payment prepared last.
+    Pay,
+    ShowPhrase,
+    Search,
+    /// Does something that needs the password.
+    Unlock {
+        password: Zeroizing<String>,
+        then: Box<Command>,
+    },
+}
+
+impl Command {
+    /// What people see if it takes a while.
+    fn description(&self) -> &'static str {
+        match self {
+            Self::Create { .. } => "Making the wallet",
+            Self::NewAddress => "Making an address",
+            Self::Review { .. } | Self::Combine => "Preparing the payment",
+            Self::Pay => "Sending",
+            Self::ShowPhrase => "Reading the words",
+            Self::Search => "Looking for coins",
+            Self::Unlock { then, .. } => then.description(),
+        }
+    }
+}
+
+pub enum Event {
+    /// The wallet is ready.
+    Created,
+    Reviewed(Quote),
+    /// The coins are too small to send so much at once.
+    ShouldCombine {
+        possible: Amount,
+    },
+    Paid,
+    Phrase(Zeroizing<String>),
+    /// Anything else that worked.
+    Done,
+    /// This needs the password. Send it again in [`Command::Unlock`].
+    Locked {
+        then: Box<Command>,
+        was_wrong: bool,
+    },
+    Failed(String),
+}
+
+type Shared = Arc<Mutex<State>>;
+type Wake = Arc<dyn Fn() + Send + Sync>;
+
+fn lock(state: &Shared) -> MutexGuard<'_, State> {
+    state.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+pub struct Backend {
+    options: Options,
+    state: Shared,
+    commands: Option<Sender<Command>>,
+    events: Receiver<Event>,
+    wake: Wake,
+    stop: Arc<AtomicBool>,
+    stop_mining: Arc<AtomicBool>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl Backend {
+    /// Starts the node and opens the wallet. `wake` is called whenever there is
+    /// something new to show.
+    pub fn start(options: Options, wake: impl Fn() + Send + Sync + 'static) -> Self {
+        let state = Shared::default();
+        let wake: Wake = Arc::new(wake);
+        let stop = Arc::new(AtomicBool::new(false));
+        let (commands, receiver) = mpsc::channel();
+        let (sender, events) = mpsc::channel();
+        let node = {
+            let (folder, state) = (options.folder.join("local"), state.clone());
+            let (stop, wake) = (stop.clone(), wake.clone());
+            thread::spawn(move || run_node(&folder, &state, &stop, &wake))
+        };
+        let keeper = Keeper {
+            path: options.folder.join("local-wallet.json"),
+            node: options.folder.join("local"),
+            state: state.clone(),
+            events: sender,
+            wake: wake.clone(),
+            wallet: None,
+            view: None,
+            planned: None,
+        };
+        let wallet = thread::spawn(move || keeper.run(&receiver));
+        Self {
+            options,
+            state,
+            commands: Some(commands),
+            events,
+            wake,
+            stop,
+            stop_mining: Arc::default(),
+            threads: vec![node, wallet],
+        }
+    }
+
+    pub fn state(&self) -> State {
+        lock(&self.state).clone()
+    }
+
+    pub fn send(&self, command: Command) {
+        // Shown at once, so that nobody presses a button twice.
+        lock(&self.state).working = Some(command.description().into());
+        if let Some(commands) = &self.commands {
+            // The thread ends only together with this.
+            let _ = commands.send(command);
+        }
+    }
+
+    pub fn next_event(&self) -> Option<Event> {
+        self.events.try_recv().ok()
+    }
+
+    /// Mines for the wallet's newest address. Does nothing without a wallet or
+    /// while it is mining already.
+    pub fn start_mining(&mut self) {
+        let mut state = lock(&self.state);
+        let WalletState::Open(purse) = &state.wallet else { return };
+        if !state.mining.is_off() {
+            return;
+        }
+        let mode = self.options.mode;
+        let mode = mode.unwrap_or(if Mode::Fast.fits() { Mode::Fast } else { Mode::Light });
+        let settings = Settings {
+            node: self.options.folder.join("local"),
+            address: purse.address.clone(),
+            threads: self.options.threads,
+            mode,
+            // So far, the only network is the private one of this computer.
+            alone: true,
+        };
+        state.mining = Mining::Preparing;
+        drop(state);
+        self.stop_mining = Arc::default();
+        let (state, stop, wake) = (self.state.clone(), self.stop_mining.clone(), self.wake.clone());
+        // Dropping the miner frees its memory, so the thread shows that it has
+        // ended only after that.
+        self.threads.push(thread::spawn(move || {
+            let result = mine(settings, &state, &stop, &wake);
+            lock(&state).mining = result.map_or_else(Mining::Failed, |()| Mining::Off);
+            wake();
+        }));
+    }
+
+    pub fn stop_mining(&self) {
+        let mut state = lock(&self.state);
+        if !state.mining.is_off() {
+            state.mining = Mining::Stopping;
+            self.stop_mining.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Drop for Backend {
+    fn drop(&mut self) {
+        self.stop_mining.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Relaxed);
+        self.commands = None;
+        let end = Instant::now() + PATIENCE;
+        while Instant::now() < end && self.threads.iter().any(|thread| !thread.is_finished()) {
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+/// Keeps a node running until `stop` is set. If someone has started one with the
+/// same folder already, that one is used.
+fn run_node(folder: &Path, state: &Shared, stop: &Arc<AtomicBool>, wake: &Wake) {
+    let is_stopping = || stop.load(Ordering::Relaxed);
+    while !is_stopping() {
+        if Client::open(folder).is_ok() {
+            watch_node(folder, state, stop, wake);
+            continue;
+        }
+        let start = || -> Result<_, String> {
+            let start_ms = start_time(folder, None).map_err(|error| error.to_string())?;
+            let genesis = Genesis::new(Network::Local, start_ms, "");
+            let config = Config {
+                folder: folder.to_owned(),
+                genesis: genesis.map_err(|error| error.to_string())?,
+                listen: None,
+                control_port: 0,
+                connect: Vec::new(),
+                verbose: false,
+            };
+            Node::start(config, MiningKeys::default()).map_err(|error| error.to_string())
+        };
+        let result = start().and_then(|node| {
+            let has_ended = Arc::new(AtomicBool::new(false));
+            let watcher = {
+                let (folder, state) = (folder.to_owned(), state.clone());
+                let (stop, wake) = (stop.clone(), wake.clone());
+                let has_ended = has_ended.clone();
+                thread::spawn(move || {
+                    while !has_ended.load(Ordering::Relaxed) {
+                        watch_node(&folder, &state, &stop, &wake);
+                        if stop.load(Ordering::Relaxed) {
+                            // If it cannot be reached, it is tried again.
+                            let _ = Client::open(&folder).and_then(|mut node| node.stop());
+                        }
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                })
+            };
+            let result = node.run().map_err(|error| error.to_string());
+            has_ended.store(true, Ordering::Relaxed);
+            let _ = watcher.join();
+            result
+        });
+        if let Err(error) = result {
+            lock(state).node = NodeState::Failed(error);
+            wake();
+        }
+        let end = Instant::now() + RETRY;
+        while Instant::now() < end && !is_stopping() {
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+/// Shows what the node does until it can no longer be reached or `stop` is set.
+fn watch_node(folder: &Path, state: &Shared, stop: &AtomicBool, wake: &Wake) {
+    let Ok(mut client) = Client::open(folder) else { return };
+    while !stop.load(Ordering::Relaxed) {
+        let Ok(status) = client.status() else { break };
+        let new = NodeState::Running { blocks: status.blocks, connections: status.peers.len() };
+        let mut state = lock(state);
+        if state.node != new {
+            state.node = new;
+            drop(state);
+            wake();
+        } else {
+            drop(state);
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
+    if !stop.load(Ordering::Relaxed) {
+        lock(state).node = NodeState::Starting;
+        wake();
+    }
+}
+
+fn mine(settings: Settings, state: &Shared, stop: &AtomicBool, wake: &Wake) -> Result<(), String> {
+    let is_light = settings.mode == Mode::Light;
+    let mut miner = Miner::new(settings).map_err(|error| error.to_string())?;
+    let (mut last, mut hashes) = (Instant::now(), 0);
+    let show = |mining: Mining| {
+        let mut state = lock(state);
+        // Whoever pressed the button should see that it did something.
+        if state.mining != Mining::Stopping {
+            state.mining = mining;
+        }
+        drop(state);
+        wake();
+    };
+    while !stop.load(Ordering::Relaxed) {
+        let mut is_new = false;
+        let result = miner.step(&mut |event| match event {
+            MinerEvent::NoNode => show(Mining::Waiting("Waiting for the node")),
+            MinerEvent::Behind { .. } => show(Mining::Waiting("Waiting for the newest blocks")),
+            MinerEvent::NoMemory => {
+                show(Mining::Waiting("Waiting for other programs to free some memory"))
+            }
+            MinerEvent::Preparing => show(Mining::Preparing),
+            MinerEvent::Mining => {
+                is_new = true;
+                show(Mining::On { speed: None, pace: None, is_light });
+            }
+            MinerEvent::Found(_) => {
+                lock(state).found += 1;
+                wake();
+            }
+            // Happens when two threads find a block at the same moment, or when
+            // the clock was changed. The search goes on.
+            MinerEvent::Refused(_) => {}
+        });
+        result.map_err(|error| error.to_string())?;
+        if is_new {
+            (last, hashes) = (Instant::now(), miner.hashes());
+        } else if last.elapsed() >= MEASURE {
+            let speed = (miner.hashes() - hashes) as f64 / last.elapsed().as_secs_f64();
+            if speed > 0.0 {
+                let pace = miner.hashes_per_block().map(|hashes| hashes / speed);
+                show(Mining::On { speed: Some(speed), pace, is_light });
+            }
+            (last, hashes) = (Instant::now(), miner.hashes());
+        }
+    }
+    Ok(())
+}
+
+/// Why a command did not work.
+enum Trouble {
+    NeedsPassword,
+    WrongPassword,
+    ShouldCombine(Amount),
+    Other(String),
+}
+
+impl From<WalletError> for Trouble {
+    fn from(error: WalletError) -> Self {
+        match error {
+            WalletError::Locked => Self::NeedsPassword,
+            WalletError::WrongPassword => Self::WrongPassword,
+            WalletError::Plan(PlanError::TooManyCoins { possible }) => {
+                Self::ShouldCombine(possible)
+            }
+            error => Self::Other(in_plain_words(&error)),
+        }
+    }
+}
+
+impl From<ClientError> for Trouble {
+    fn from(error: ClientError) -> Self {
+        WalletError::Node(error).into()
+    }
+}
+
+fn in_plain_words(error: &WalletError) -> String {
+    match error {
+        WalletError::InUse => "Another 0101 program is using the wallet. Close it first.".into(),
+        WalletError::Node(ClientError::NotRunning) => {
+            "The node is not ready yet. Try again in a moment.".into()
+        }
+        error => {
+            let text = error.to_string();
+            let mut letters = text.chars();
+            let first = letters.next().map(|first| first.to_uppercase().to_string());
+            let end = if text.ends_with(['.', '?']) { "" } else { "." };
+            format!("{}{}{end}", first.unwrap_or_default(), letters.as_str())
+        }
+    }
+}
+
+/// Owns the wallet.
+struct Keeper {
+    path: PathBuf,
+    node: PathBuf,
+    state: Shared,
+    events: Sender<Event>,
+    wake: Wake,
+    wallet: Option<Wallet>,
+    view: Option<View>,
+    /// The payment to be confirmed, and the address that was the next one then.
+    planned: Option<(Plan, Address, Address)>,
+}
+
+impl Keeper {
+    fn run(mut self, commands: &Receiver<Command>) {
+        loop {
+            self.refresh();
+            let wallet = self.wallet.as_ref();
+            let is_waiting = wallet.is_some_and(|wallet| {
+                wallet.sent().iter().any(|sent| sent.state == SentState::Waiting)
+            });
+            let is_ready = self.view.is_some();
+            let wait = if is_waiting || !is_ready { LOOK_SOON } else { LOOK };
+            match commands.recv_timeout(wait) {
+                Ok(command) => {
+                    let event = self.obey(command);
+                    // What has changed shows together with the answer.
+                    self.refresh();
+                    lock(&self.state).working = None;
+                    let _ = self.events.send(event);
+                    (self.wake)();
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+        }
+    }
+
+    /// Finds out what the wallet has and shows it.
+    fn refresh(&mut self) {
+        if self.wallet.is_none() {
+            match Wallet::open(&self.path) {
+                Ok(wallet) => self.wallet = Some(wallet),
+                Err(WalletError::Missing(_)) => return self.show(WalletState::Missing),
+                Err(error) => return self.show(WalletState::Unusable(in_plain_words(&error))),
+            }
+        }
+        let Some(wallet) = &mut self.wallet else { return };
+        let result = Client::open(&self.node)
+            .map_err(WalletError::Node)
+            .and_then(|mut node| wallet.update(&mut node));
+        let mut problem = match result {
+            Ok(view) => {
+                let refused = view.refused.first();
+                let problem = refused.map(|(_, why)| format!("The node refuses a payment: {why}."));
+                let behind = "The node is still fetching blocks, so this may be incomplete.";
+                let problem = if view.is_behind { Some(behind.into()) } else { problem };
+                self.view = Some(view);
+                problem
+            }
+            // This happens at every start, and the node has its own place to say so.
+            Err(WalletError::Node(ClientError::NotRunning)) => None,
+            Err(error) => Some(in_plain_words(&error)),
+        };
+        let address = wallet.address().unwrap_or_else(|error| {
+            problem = Some(in_plain_words(&error));
+            String::new()
+        });
+        let amount = |units| Amount::from_units(units).unwrap_or_default();
+        let payments = wallet.sent().iter().rev().map(|sent| Payment {
+            to: sent.to.clone(),
+            amount: amount(sent.amount),
+            fee: amount(sent.fee),
+            time_ms: sent.time_ms,
+            progress: match sent.state {
+                SentState::Waiting => Progress::Waiting,
+                SentState::Done(_) => Progress::Done,
+                SentState::Failed(_) if wallet.is_settled(sent) => Progress::Failed,
+                SentState::Failed(_) => Progress::InDoubt,
+            },
+        });
+        let purse = Purse {
+            address,
+            has_password: wallet.has_password(),
+            funds: self.view.as_ref().map(|view| Funds {
+                spendable: view.balance(),
+                fresh: view.fresh_balance(),
+                change: view.change,
+                unripe: view.unripe_balance(),
+            }),
+            problem,
+            needs_search: self.view.as_ref().is_some_and(|view| view.needs_search),
+            payments: payments.collect(),
+        };
+        self.show(WalletState::Open(purse));
+    }
+
+    fn show(&self, wallet: WalletState) {
+        lock(&self.state).wallet = wallet;
+        (self.wake)();
+    }
+
+    fn obey(&mut self, command: Command) -> Event {
+        let (command, password) = match command {
+            Command::Unlock { password, then } => (*then, password),
+            command => (command, Zeroizing::default()),
+        };
+        let result = self.unlock_and_try(&command, &password);
+        // The keys are in memory only for as long as they are needed.
+        if self.wallet.as_ref().is_some_and(|wallet| wallet.has_password() && !wallet.is_locked()) {
+            self.wallet = None;
+        }
+        match result {
+            Ok(event) => event,
+            Err(Trouble::NeedsPassword) => {
+                Event::Locked { then: Box::new(command), was_wrong: false }
+            }
+            Err(Trouble::WrongPassword) => {
+                Event::Locked { then: Box::new(command), was_wrong: true }
+            }
+            Err(Trouble::ShouldCombine(possible)) => Event::ShouldCombine { possible },
+            Err(Trouble::Other(error)) => Event::Failed(error),
+        }
+    }
+
+    fn unlock_and_try(&mut self, command: &Command, password: &str) -> Result<Event, Trouble> {
+        if let Command::Create { secret, password, is_old } = command {
+            return self.create(secret, password, *is_old);
+        }
+        let Some(wallet) = &mut self.wallet else {
+            return Err(Trouble::Other("There is no wallet yet.".into()));
+        };
+        if !password.is_empty() && !matches!(command, Command::ShowPhrase) {
+            wallet.unlock(password)?;
+        }
+        match command {
+            Command::Create { .. } | Command::Unlock { .. } => unreachable!("dealt with before"),
+            Command::NewAddress => {
+                wallet.new_address()?;
+                // Its change would now go to the same address.
+                self.planned = None;
+                Ok(Event::Done)
+            }
+            Command::Review { to, amount } => {
+                let target = amount.map_or(Target::PayAll(*to), |amount| Target::Pay(*to, amount));
+                self.review(target, *to, false)
+            }
+            Command::Combine => {
+                let to = wallet.next_address()?;
+                self.review(Target::Combine(to), to, true)
+            }
+            Command::Pay => self.pay(),
+            Command::ShowPhrase if wallet.has_password() && password.is_empty() => {
+                Err(Trouble::NeedsPassword)
+            }
+            Command::ShowPhrase => Ok(Event::Phrase(wallet.phrase(password)?)),
+            Command::Search => {
+                if wallet.is_locked() {
+                    return Err(Trouble::NeedsPassword);
+                }
+                self.search()
+            }
+        }
+    }
+
+    fn create(
+        &mut self,
+        secret: &[u8; 32],
+        password: &str,
+        is_old: bool,
+    ) -> Result<Event, Trouble> {
+        let mut wallet =
+            Wallet::create(&self.path, Network::Local, secret, password, Cost::default())?;
+        if !is_old {
+            wallet.address()?;
+        }
+        self.wallet = Some(wallet);
+        if is_old && let Err(Trouble::Other(error)) = self.search() {
+            return Err(Trouble::Other(format!(
+                "{error} The wallet is ready, but its coins have not been found yet. Use \
+                 \"Search for coins\" in a moment."
+            )));
+        }
+        Ok(Event::Created)
+    }
+
+    fn search(&mut self) -> Result<Event, Trouble> {
+        let Some(wallet) = &mut self.wallet else { return Err(Trouble::NeedsPassword) };
+        let (state, wake) = (&self.state, &self.wake);
+        let mut node = Client::open(&self.node)?;
+        let view = wallet.search(&mut node, |count| {
+            lock(state).working = Some(format!("Looking for coins, {count} addresses checked"));
+            wake();
+        })?;
+        self.view = Some(view);
+        Ok(Event::Done)
+    }
+
+    fn review(
+        &mut self,
+        target: Target,
+        to: Address,
+        is_combination: bool,
+    ) -> Result<Event, Trouble> {
+        let Some(wallet) = &mut self.wallet else { return Err(Trouble::NeedsPassword) };
+        let view = wallet.update(&mut Client::open(&self.node)?)?;
+        let plan = wallet.plan(&view, target, 1)?;
+        let (to_text, next) = (to.to_text(wallet.network()), wallet.next_address()?);
+        let quote = Quote { to: to_text, amount: plan.amount, fee: plan.fee, is_combination };
+        self.view = Some(view);
+        self.planned = Some((plan, to, next));
+        Ok(Event::Reviewed(quote))
+    }
+
+    fn pay(&mut self) -> Result<Event, Trouble> {
+        let Some(wallet) = &mut self.wallet else { return Err(Trouble::NeedsPassword) };
+        if wallet.is_locked() {
+            return Err(Trouble::NeedsPassword);
+        }
+        let is_current = |(_, _, next): &(_, _, Address)| {
+            wallet.next_address().is_ok_and(|address| address == *next)
+        };
+        // Otherwise the change might go to an address that was given to someone.
+        let Some((plan, to, _)) = self.planned.take().filter(is_current) else {
+            return Err(Trouble::Other("The wallet has changed. Please check again.".into()));
+        };
+        wallet.pay(&mut Client::open(&self.node)?, plan, to)?;
+        Ok(Event::Paid)
+    }
+}

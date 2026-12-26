@@ -12,18 +12,25 @@ import html
 import json
 import os
 import platform
+import plistlib
 import re
 import shutil
+import signal
+import struct
 import subprocess
 import sys
 import tarfile
 import tempfile
 import time
 import zipfile
+import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+# For the terminal. Each is a package of the same name.
 PROGRAMS = ["zero1-node", "zero1-wallet", "zero1-miner"]
+# The one with a window: its package, its program, and its name for people.
+APP_PACKAGE, APP_PROGRAM, APP = "zero1-app", "zero1", "0101"
 OUTPUT = ROOT / "target" / "packages"
 NAMES = {
     "x86_64-pc-windows-msvc": "windows-x64",
@@ -35,6 +42,7 @@ NAMES = {
 # What a system without any extra software has.
 LINUX_LIBRARIES = r"linux-vdso|ld-linux|lib(c|m|dl|rt|pthread|gcc_s|stdc\+\+)\.so"
 MAC_LIBRARIES = r"/usr/lib/|/System/Library/"
+MAC_VERSION = "11.0"
 LICENSE_FILE = re.compile(r"(licen[cs]e|copying|copyright|notice|unlicense)", re.IGNORECASE)
 
 
@@ -48,14 +56,65 @@ def build(target):
         # Otherwise people first have to install Microsoft's runtime library.
         environment["RUSTFLAGS"] = "-C target-feature=+crt-static"
     if "apple" in target:
-        environment["MACOSX_DEPLOYMENT_TARGET"] = "11.0"
-    packages = [word for program in PROGRAMS for word in ("-p", program)]
+        environment["MACOSX_DEPLOYMENT_TARGET"] = MAC_VERSION
+    packages = [word for package in [*PROGRAMS, APP_PACKAGE] for word in ("-p", package)]
     # Naming the target keeps these files apart from those of other builds.
     command = ["cargo", "build", "--release", "--locked", "--target", target, *packages]
     subprocess.run(command, cwd=ROOT, env=environment, check=True)
     ending = ".exe" if "windows" in target else ""
     folder = ROOT / "target" / target / "release"
-    return [folder / (program + ending) for program in PROGRAMS]
+    programs = [folder / (program + ending) for program in PROGRAMS]
+    return programs, folder / (APP_PROGRAM + ending)
+
+
+def mac_icon():
+    """A lit window, like `icon` in crates/app/src/look.rs, in Apple's file format."""
+    size, plum, lemon = 512, bytes([0x34, 0x10, 0x20]), bytes([0xFF, 0xE0, 0x8A])
+    panes = [any(start <= at < start + 160 for start in (64, 288)) for at in range(size)]
+    lit = b"\0" + b"".join(lemon if pane else plum for pane in panes)
+    dark = b"\0" + plum * size
+
+    def chunk(kind, data):
+        checksum = struct.pack(">I", zlib.crc32(kind + data))
+        return struct.pack(">I", len(data)) + kind + data + checksum
+
+    header = struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0)
+    pixels = zlib.compress(b"".join(lit if pane else dark for pane in panes))
+    png = chunk(b"IHDR", header) + chunk(b"IDAT", pixels) + chunk(b"IEND", b"")
+    png = b"\x89PNG\r\n\x1a\n" + png
+    # "ic09" stands for a picture of 512 by 512.
+    picture = b"ic09" + struct.pack(">I", len(png) + 8) + png
+    return b"icns" + struct.pack(">I", len(picture) + 8) + picture
+
+
+def add_app(target, version, app, folder):
+    """Puts the program with the window where people find it."""
+    if "apple" not in target:
+        shutil.copy2(app, folder / (APP + app.suffix))
+        return
+    # Opened as a plain file, macOS would start it in a terminal.
+    bundle = folder / f"{APP}.app"
+    contents = bundle / "Contents"
+    (contents / "MacOS").mkdir(parents=True)
+    (contents / "Resources").mkdir()
+    shutil.copy2(app, contents / "MacOS")
+    (contents / "Resources/icon.icns").write_bytes(mac_icon())
+    about = {
+        "CFBundleDisplayName": APP,
+        "CFBundleExecutable": app.name,
+        "CFBundleIconFile": "icon",
+        "CFBundleIdentifier": "io.github.kshot3000.zero1",
+        "CFBundleName": APP,
+        "CFBundlePackageType": "APPL",
+        "CFBundleShortVersionString": version,
+        "CFBundleVersion": version,
+        "LSMinimumSystemVersion": MAC_VERSION,
+        "NSHighResolutionCapable": True,
+    }
+    (contents / "Info.plist").write_bytes(plistlib.dumps(about))
+    # This names no author. It only lets the system see that the files belong together.
+    subprocess.run(["codesign", "--force", "--sign", "-", bundle], check=True)
+    subprocess.run(["codesign", "--verify", "--strict", bundle], check=True)
 
 
 def randomx_authors():
@@ -98,7 +157,8 @@ def licenses(target):
         ]
         for node in metadata["resolve"]["nodes"]
     }
-    waiting = [id for id, package in packages.items() if package["name"] in PROGRAMS]
+    ours = [*PROGRAMS, APP_PACKAGE]
+    waiting = [id for id, package in packages.items() if package["name"] in ours]
     included = set()
     while waiting:
         id = waiting.pop()
@@ -124,6 +184,7 @@ def licenses(target):
                 permission,
             ],
         ),
+        ("The font Archivo (OFL-1.1)", [read(ROOT / "crates/app/fonts/OFL.txt")]),
     ]
     others = [packages[id] for id in included if packages[id]["source"]]
     for package in sorted(others, key=lambda package: (package["name"], package["version"])):
@@ -164,7 +225,7 @@ def check_libraries(target, program):
         sys.exit(f"{program.name} needs more than the system has: {extra}")
 
 
-def pack(target, version, programs):
+def pack(target, version, programs, app):
     name = f"0101-{version}-{NAMES[target]}"
     folder = OUTPUT / name
     shutil.rmtree(folder, ignore_errors=True)
@@ -173,6 +234,8 @@ def pack(target, version, programs):
     for program in programs:
         check_libraries(target, program)
         shutil.copy2(program, folder)
+    check_libraries(target, app)
+    add_app(target, version, app, folder)
     readme = (ROOT / "scripts/README.txt").read_text(encoding="utf-8")
     readme = readme.replace("@VERSION@", version).replace("@RUN@", ".\\" if is_windows else "./")
     # Old text editors on Windows need its own line ends.
@@ -184,6 +247,33 @@ def pack(target, version, programs):
     archive = shutil.make_archive(str(folder), kind, root_dir=OUTPUT, base_dir=name)
     shutil.rmtree(folder)
     return Path(archive)
+
+
+def open_window(app, files):
+    """Opens the window, where the system has a screen for it."""
+    command = [app, "--folder", files]
+    if platform.system() == "Linux" and not os.environ.get("DISPLAY"):
+        if not shutil.which("xvfb-run"):
+            print("There is no screen to open the window on")
+            return
+        command = ["xvfb-run", "-a", *command]
+    # In a group of its own, because `xvfb-run` starts more programs.
+    program = subprocess.Popen(command, start_new_session=True)
+    try:
+        end = time.monotonic() + 60
+        # The window starts the node once it is there.
+        while not (files / "local/control.json").exists():
+            if program.poll() is not None or time.monotonic() > end:
+                print("THE WINDOW DID NOT OPEN")
+                return
+            time.sleep(0.5)
+        print("The window opened")
+    finally:
+        if platform.system() == "Windows":
+            program.kill()
+        else:
+            os.killpg(program.pid, signal.SIGKILL)
+        program.wait()
 
 
 def try_out(archive, version):
@@ -198,7 +288,7 @@ def try_out(archive, version):
                 file.extractall(place)
         [folder] = place.iterdir()
         names = {path.stem for path in folder.iterdir()}
-        assert names == {*PROGRAMS, "README", "LICENSES"}, names
+        assert names == {APP, *PROGRAMS, "README", "LICENSES"}, names
 
         def run(program, *arguments, answers=""):
             result = subprocess.run(
@@ -214,6 +304,9 @@ def try_out(archive, version):
 
         for program in PROGRAMS:
             assert run(program, "--version").strip() == f"{program} {version}"
+        app = f"{APP}.app/Contents/MacOS/{APP_PROGRAM}" if platform.system() == "Darwin" else APP
+        assert run(app, "--version").strip() == f"{APP_PROGRAM} {version}"
+        open_window(folder / app, place / "window")
         print(run("zero1-miner", "test"))
 
         files, wallet = str(place / "node"), str(place / "wallet")
@@ -253,7 +346,7 @@ def main():
         sys.exit(f"there are no packages for {target}")
     manifest = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
     version = re.search(r'^version = "(.+)"$', manifest, re.MULTILINE).group(1)
-    archive = pack(target, version, build(target))
+    archive = pack(target, version, *build(target))
     try_out(archive, version)
     digest = hashlib.sha256(archive.read_bytes()).hexdigest()
     print(f"{digest}  {archive.name}  {archive.stat().st_size / 1e6:.1f} MB")

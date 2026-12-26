@@ -1,16 +1,10 @@
 //! The `zero1-node` program.
 
-use std::{
-    env, fs, io,
-    net::SocketAddr,
-    path::{Path, PathBuf},
-    process::ExitCode,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::{env, net::SocketAddr, path::PathBuf, process::ExitCode};
 
 use zero1_consensus::genesis::Genesis;
 use zero1_core::network::Network;
-use zero1_node::{Config, MiningKeys, Node, control::Client};
+use zero1_node::{Config, MiningKeys, Node, control::Client, start_time};
 
 const HELP: &str = "\
 Runs a 0101 node. There is no public network yet, only local ones for testing.
@@ -114,27 +108,4 @@ fn run(mut arguments: impl Iterator<Item = String>) -> Result<(), Error> {
 
 fn parse<T: std::str::FromStr>(text: &str, what: &str) -> Result<T, String> {
     text.parse().map_err(|_| format!("{text} is not a valid {what}"))
-}
-
-/// The start time of the folder's network. A new folder gets the one asked for,
-/// or the current time.
-fn start_time(folder: &Path, asked: Option<u64>) -> Result<u64, Error> {
-    let path = folder.join("start.txt");
-    match fs::read_to_string(&path) {
-        Ok(text) => {
-            let start = parse(text.trim(), "start time")?;
-            if asked.is_some_and(|asked| asked != start) {
-                return Err(format!("this folder belongs to the network of {start}").into());
-            }
-            Ok(start)
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
-            let start = asked.map_or_else(|| u64::try_from(now), Ok)?;
-            fs::create_dir_all(folder)?;
-            fs::write(path, start.to_string())?;
-            Ok(start)
-        }
-        Err(error) => Err(error.into()),
-    }
 }

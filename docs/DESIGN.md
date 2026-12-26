@@ -94,7 +94,7 @@ Two later steps raise capacity. Payment channels settle small payments off-chain
 
 ## Wallet
 
-The first wallet is a program for the command line. It asks a node on the same computer about its coins and never shows it a key.
+There are two ways to use the wallet: one program with a window that also runs the node and the miner, and a program for the command line. Both use the same file. The wallet asks a node on the same computer about its coins and never shows it a key.
 
 - **24 words bring everything back.** The backup phrase uses the common BIP 39 word list and holds the full 256-bit secret. Every address is derived from it.
 - **A password protects the file.** Each guess takes about 256 MB of memory (Argon2id), which makes trying many passwords at once expensive. The secret is encrypted with XChaCha20-Poly1305. A password is optional.

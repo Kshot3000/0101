@@ -1,0 +1,34 @@
+[package]
+name = "zero1-app"
+description = "A window for the 0101 node, wallet and miner"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "(MIT OR Apache-2.0) AND OFL-1.1"
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "zero1"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "glow", "wayland", "x11"] }
+zero1-consensus = { version = "0.1.0", path = "../consensus" }
+zero1-core = { version = "0.1.0", path = "../core" }
+zero1-miner = { version = "0.1.0", path = "../miner" }
+zero1-node = { version = "0.1.0", path = "../node" }
+zero1-wallet = { version = "0.1.0", path = "../wallet" }
+zeroize = "1.9.2"
+
+# Only to say why the window cannot open.
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+rfd = { version = "0.17.2", default-features = false }
+
+[dev-dependencies]
+egui_kittest = "0.38.1"
+tempfile = "3.27.0"
+

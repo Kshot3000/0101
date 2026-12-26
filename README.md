@@ -25,13 +25,23 @@ cargo test --workspace
 
 The tests need about 3 GB of free memory, because they include the full mining mode.
 
-To make a package like those that people will download, with the node, the wallet and the miner for your system:
+To make a package like those that people will download, with all programs for your system:
 
 ```sh
 python3 scripts/package.py
 ```
 
 It also unpacks the package, creates a wallet and mines a few blocks with it. CI does the same on Windows, macOS and Linux. No packages are published yet.
+
+## Open the program with a window
+
+```sh
+cargo run --release -p zero1-app
+```
+
+It runs a node, keeps a wallet and mines, without a terminal. There is no public network yet, so it uses a private one that exists only on your computer. On Linux it needs a desktop with OpenGL.
+
+The sections below do the same in a terminal. Both use the same files, so you can switch between them.
 
 ## Run a local network
 
@@ -69,4 +79,4 @@ cargo run --release -p zero1-miner -- --alone --address <address>
 
 Unless you say otherwise, any contribution you submit for inclusion is licensed under both, with no extra terms. Every dependency must be open source too, which CI checks.
 
-The [words](crates/wallet/src/words.txt) of the backup phrase come from [BIP 39](https://github.com/bitcoin/bips/blob/master/bip-0039.mediawiki) under the MIT license. The bundled copy of [RandomX](crates/randomx/README.md) keeps its own BSD 3-clause license.
+The [words](crates/wallet/src/words.txt) of the backup phrase come from [BIP 39](https://github.com/bitcoin/bips/blob/master/bip-0039.mediawiki) under the MIT license. The bundled copy of [RandomX](crates/randomx/README.md) keeps its own BSD 3-clause license, and the font [Archivo](crates/app/fonts/OFL.txt) the SIL Open Font License.
