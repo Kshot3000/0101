@@ -9,7 +9,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fs, io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -101,6 +101,30 @@ pub enum NodeError {
     Randomness,
     #[error("the stored chain cannot be used: {0}")]
     Storage(#[from] StorageError),
+}
+
+/// The start time of the local network that a node's folder belongs to. A new
+/// folder gets the one asked for, or the current time.
+pub fn start_time(folder: &Path, asked: Option<u64>) -> io::Result<u64> {
+    let path = folder.join("start.txt");
+    match fs::read_to_string(&path) {
+        Ok(text) => {
+            let start = text.trim().parse();
+            let start = start.map_err(|_| io::Error::other(format!("{path:?} is damaged")))?;
+            if asked.is_some_and(|asked| asked != start) {
+                let error = format!("this folder belongs to the network of {start}");
+                return Err(io::Error::other(error));
+            }
+            Ok(start)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let start = asked.unwrap_or_else(now_ms);
+            fs::create_dir_all(folder)?;
+            fs::write(path, start.to_string())?;
+            Ok(start)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 enum Event {

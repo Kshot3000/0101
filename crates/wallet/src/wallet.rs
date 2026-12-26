@@ -343,6 +343,15 @@ impl Wallet {
         &self.contents.sent
     }
 
+    /// The newest address that was given out or used for change. Unlike with
+    /// [`Wallet::new_address`], this stays the same until the wallet pays someone.
+    pub fn address(&mut self) -> Result<String, Error> {
+        match self.contents.used.checked_sub(1) {
+            Some(last) => Ok(self.addresses[last].to_text(self.network)),
+            None => self.new_address(),
+        }
+    }
+
     /// An address that was not used before. [`Error::Locked`] means that new
     /// ones have to be worked out first, see [`Wallet::unlock`].
     pub fn new_address(&mut self) -> Result<String, Error> {

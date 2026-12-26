@@ -1,0 +1,343 @@
+//! Uses the window as people do: by its texts, fields and buttons.
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use egui_kittest::{
+    Harness,
+    kittest::{NodeT, Queryable},
+};
+use tempfile::TempDir;
+use zero1_app::{
+    App,
+    backend::{Backend, Options, WalletState},
+    look,
+};
+use zero1_consensus::{genesis::Genesis, headers::KeyedPow};
+use zero1_core::{hash::Hash256, keys::Seed, network::Network, validation::COINBASE_MATURITY};
+use zero1_miner::Mode;
+use zero1_node::{Config, Node, Pow, control::Client, start_time};
+
+/// A mining hash that costs nothing.
+struct FreePow;
+
+impl KeyedPow for FreePow {
+    fn pow_hash(&self, _key: &Hash256, _header: &[u8]) -> Hash256 {
+        Hash256::default()
+    }
+}
+
+impl Pow for FreePow {}
+
+/// Long enough ago that mining is as easy as it gets.
+fn old_start() -> u64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis();
+    now as u64 - 6 * 60 * 60 * 1_000
+}
+
+fn mine(client: &mut Client, address: &str, count: u64) {
+    static NUMBER: AtomicU64 = AtomicU64::new(0);
+    for _ in 0..count {
+        let extra = NUMBER.fetch_add(1, Ordering::Relaxed).to_le_bytes();
+        let mut block = client.template(address, &extra).unwrap().block;
+        while block.header.check_quickly(block.header.target).is_err() {
+            block.header.nonce += 1;
+        }
+        client.submit_block(&block).unwrap();
+    }
+}
+
+struct Window {
+    harness: Harness<'static, App>,
+}
+
+impl Window {
+    fn open(folder: &Path) -> Self {
+        let options = Options { folder: folder.to_owned(), mode: Some(Mode::Light), threads: 2 };
+        let app = App::new(Backend::start(options, || {}));
+        let mut harness = Harness::builder()
+            .with_size([520.0, 1_400.0])
+            .with_context_setup(look::set_up)
+            .build_ui_state(|ui, app: &mut App| app.show(ui), app);
+        harness.step();
+        Self { harness }
+    }
+
+    fn sees(&self, text: &str) -> bool {
+        self.harness.query_all_by_label_contains(text).next().is_some()
+    }
+
+    fn wait_for(&mut self, what: &str, is_done: impl Fn(&Self) -> bool) {
+        let start = Instant::now();
+        while !is_done(self) {
+            assert!(start.elapsed() < Duration::from_secs(60), "{what}: {:?}", self.texts());
+            thread::sleep(Duration::from_millis(20));
+            self.harness.step();
+        }
+    }
+
+    fn wait_to_see(&mut self, text: &str) {
+        self.wait_for(text, |window| window.sees(text));
+    }
+
+    fn texts(&self) -> Vec<String> {
+        let nodes = self.harness.root().children_recursive();
+        nodes.filter_map(|node| node.accesskit_node().label().or(node.value())).collect()
+    }
+
+    /// Presses a button once it is there and enabled.
+    fn press(&mut self, name: &str) {
+        let is_ready = |window: &Self| {
+            let mut buttons = window.harness.query_all_by_label(name);
+            buttons.any(|button| !button.accesskit_node().is_disabled())
+        };
+        self.wait_for(name, is_ready);
+        // A dialog moves to the middle after it first shows.
+        self.harness.run_steps(3);
+        self.harness.get_by_label(name).click();
+        self.harness.run_steps(3);
+    }
+
+    /// The dialog comes last, and a button behind it may have the same name.
+    fn press_in_dialog(&mut self, name: &str) {
+        self.harness.get_all_by_label(name).last().unwrap().click();
+        self.harness.run_steps(3);
+    }
+
+    fn enter(&mut self, field: &str, text: &str) {
+        self.wait_to_see(field);
+        let fields = || self.harness.get_all_by_label(field);
+        let field = fields().find(|node| node.accesskit_node().is_text_input());
+        let field = field.expect("a field for text");
+        field.focus();
+        field.type_text(text);
+        self.harness.run_steps(3);
+    }
+
+    fn address(&self) -> String {
+        match self.harness.state().backend().state().wallet {
+            WalletState::Open(purse) => purse.address,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Makes a wallet and returns its words.
+    fn create_wallet(&mut self, password: &str) -> String {
+        self.press("Make a new wallet");
+        let mut words: Vec<(usize, String)> = self
+            .texts()
+            .iter()
+            .filter_map(|text| {
+                let (number, word) = text.split_once(". ")?;
+                Some((number.parse().ok()?, word.to_owned()))
+            })
+            .collect();
+        words.sort();
+        // Each text comes with its lines.
+        words.dedup();
+        assert!(words.iter().map(|(number, _)| *number).eq(1..=24), "{:?}", self.texts());
+        self.press("I wrote them down");
+        self.enter("Word 3", &words[2].1);
+        self.enter("Word 11", &words[10].1.to_uppercase());
+        self.enter("Word 20", "nonsense");
+        self.press("Continue");
+        assert!(self.sees("That is not word 20."));
+        // Going back and trying again.
+        self.press("Back");
+        self.press("I wrote them down");
+        for number in [3, 11, 20] {
+            self.enter(&format!("Word {number}"), &words[number - 1].1);
+        }
+        self.press("Continue");
+        self.enter("Password", password);
+        self.press("Make the wallet");
+        if !password.is_empty() {
+            assert!(self.sees("The two passwords are not the same."));
+            self.enter("The same again", password);
+            self.press("Make the wallet");
+        }
+        self.wait_to_see("You have");
+        words.into_iter().map(|(_, word)| word).collect::<Vec<_>>().join(" ")
+    }
+}
+
+#[test]
+fn people_can_do_everything() {
+    let folder = TempDir::new().unwrap();
+    // The window uses this node, which needs no work for a block.
+    let local = folder.path().join("local");
+    let config = Config {
+        folder: local.clone(),
+        genesis: Genesis::new(Network::Local, old_start(), "").unwrap(),
+        listen: None,
+        control_port: 0,
+        connect: Vec::new(),
+        verbose: false,
+    };
+    let node = Node::start(config, FreePow).unwrap();
+    let node = thread::spawn(move || node.run());
+    let mut client = Client::open(&local).unwrap();
+
+    let mut window = Window::open(folder.path());
+    let phrase = window.create_wallet("horse");
+    window.wait_to_see("0 coins");
+    let home = window.address();
+    mine(&mut client, &home, 3);
+    // The last one counts only once there is another block.
+    window.wait_to_see("168 more were mined");
+    let friend = Seed::from_bytes([9; 32]).derive(0).address().to_text(Network::Local);
+    mine(&mut client, &friend, COINBASE_MATURITY);
+    window.wait_to_see("252 coins");
+    assert!(window.sees("1,003 blocks"));
+
+    // Mistakes are explained, and nothing is sent.
+    window.press("Send");
+    window.press("Continue");
+    assert!(window.sees("Enter the address"));
+    window.enter("To which address?", "nonsense");
+    window.press("Continue");
+    assert!(window.sees("This address cannot be used"));
+    window.harness.state_mut().clear_payment();
+    // As it may look when copied from a letter.
+    window.enter("To which address?", &format!(" {}\n{} ", &friend[..20], &friend[20..]));
+    window.enter("How many coins?", "1,5");
+    window.press("Continue");
+    assert!(window.sees("Enter an amount like 12.5"));
+    window.enter("How many coins?", "00");
+    window.press("Continue");
+    assert!(window.sees("Enter an amount like 12.5"));
+    window.harness.state_mut().clear_payment();
+    window.enter("To which address?", &friend);
+    window.enter("How many coins?", "1000");
+    window.press("Continue");
+    window.wait_to_see("only 252.00000000 can be spent now");
+    window.press("Close");
+    assert!(!window.sees("That did not work"));
+
+    // Paying needs the password.
+    window.harness.state_mut().clear_payment();
+    window.enter("To which address?", &friend);
+    window.enter("How many coins?", "100.5");
+    window.press("Continue");
+    window.wait_to_see("Send this?");
+    assert!(window.sees("100.5 coins") && window.sees(&friend));
+    window.press("Cancel");
+    assert!(window.sees("None yet."));
+    window.press("Continue");
+    window.press("Send now");
+    window.enter("This needs the password of the wallet.", "cow");
+    window.press_in_dialog("Continue");
+    window.wait_to_see("That was not the right password.");
+    window.enter("This needs the password of the wallet.", "horse");
+    window.press_in_dialog("Continue");
+    window.wait_to_see("It usually takes effect within a few seconds.");
+    window.press("Close");
+    assert!(window.sees("Waiting to be mined"));
+    assert_eq!(client.status().unwrap().waiting_payments, 1);
+    mine(&mut client, &friend, 2);
+    window.wait_to_see("Done, less than a minute ago");
+    // The change went to a new address, and that is the one to be paid at now.
+    assert_ne!(window.address(), home);
+
+    // Sending everything leaves nothing.
+    window.enter("To which address?", &friend);
+    window.press("Everything");
+    window.press("Continue");
+    window.press("Send now");
+    window.enter("This needs the password of the wallet.", "horse");
+    window.press_in_dialog("Continue");
+    window.wait_to_see("It usually takes effect");
+    window.press("Close");
+    mine(&mut client, &friend, 2);
+    window.press("Home");
+    window.wait_to_see("0 coins");
+
+    window.press("Receive");
+    let old = window.address();
+    assert!(window.sees(&old));
+    window.press("Copy address");
+    assert!(window.sees("Copied"));
+    window.press("Make a new one");
+    window.wait_for("a new address", |window| window.address() != old);
+    assert!(window.sees("Copy address"));
+
+    window.press("More");
+    window.press("Join them");
+    window.wait_to_see("There are no coins to combine.");
+    window.press("Close");
+    window.press("Show the words");
+    window.wait_to_see("This needs the password of the wallet.");
+    assert!(!window.sees("That was not the right password."));
+    window.enter("This needs the password of the wallet.", "horse");
+    window.press_in_dialog("Continue");
+    window.wait_to_see("Your backup words");
+    for (number, word) in (1..).zip(phrase.split(' ')) {
+        assert!(window.sees(&format!("{number}. {word}")));
+    }
+    window.press("Close");
+    window.press("Search for coins");
+    window.enter("This needs the password of the wallet.", "horse");
+    window.press_in_dialog("Continue");
+    window.wait_to_see("Looking for coins");
+    window.wait_for("the end of the search", |window| !window.sees("Looking for coins"));
+    assert!(!window.sees("That did not work"));
+
+    // A second window cannot use the same wallet.
+    let mut second = Window::open(folder.path());
+    second.wait_to_see("Another 0101 program is using the wallet.");
+    drop((second, window));
+    // The node was not started by the window, so it goes on.
+    assert!(client.status().is_ok());
+
+    // The words bring the coins back, without the password.
+    mine(&mut client, &home, 1);
+    mine(&mut client, &friend, 1);
+    fs::remove_file(folder.path().join("local-wallet.json")).unwrap();
+    let mut window = Window::open(folder.path());
+    window.press("I already have 24 words");
+    window.enter("Type in your 24 words, with spaces between them:", "horse horse");
+    window.press("Continue");
+    assert!(window.sees("a backup phrase has 24 words, not 2"));
+    window.press("Back");
+    window.press("I already have 24 words");
+    window.enter("Type in your 24 words, with spaces between them:", &phrase);
+    window.press("Continue");
+    window.press("Bring back the wallet");
+    window.wait_to_see("84 more were mined");
+    drop(window);
+    client.stop().unwrap();
+    node.join().unwrap().unwrap();
+}
+
+#[test]
+fn the_window_mines_with_its_own_node() {
+    let folder = TempDir::new().unwrap();
+    let local: PathBuf = folder.path().join("local");
+    start_time(&local, Some(old_start())).unwrap();
+    let mut window = Window::open(folder.path());
+    window.create_wallet("");
+    window.press("Start mining");
+    window.wait_to_see("tries per second");
+    window.wait_to_see("blocks found");
+    assert!(window.sees("This is slow because"));
+    window.press("Stop mining");
+    window.wait_to_see("Start mining");
+    let blocks = Client::open(&local).unwrap().status().unwrap().blocks;
+    assert!(blocks >= 2);
+    window.press("Start mining");
+    window.wait_to_see("Stop mining");
+    // Closing the window ends everything.
+    drop(window);
+    assert!(Client::open(&local).is_err());
+
+    // It goes on where it was.
+    let mut window = Window::open(folder.path());
+    window.wait_to_see("more were mined");
+    let blocks_now = Client::open(&local).unwrap().status().unwrap().blocks;
+    assert!(blocks_now >= blocks);
+}

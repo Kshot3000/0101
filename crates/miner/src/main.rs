@@ -15,7 +15,7 @@ use zero1_core::{
     hash::Hash256,
     pow::CompactTarget,
 };
-use zero1_miner::{Crew, Event, Memory, Miner, Mode, Settings};
+use zero1_miner::{Crew, Event, Memory, Miner, Mode, Settings, cores, duration};
 
 const HELP: &str = "\
 Mines 0101 coins with the processor of this computer. There is no public
@@ -109,12 +109,6 @@ fn run(mut arguments: impl Iterator<Item = String>) -> Result<(), Error> {
     mine(Settings { node, address, threads, mode, alone })
 }
 
-/// Mining needs so much of a core that a second thread on it helps little.
-fn cores() -> usize {
-    let all = thread::available_parallelism().map_or(1, usize::from);
-    sysinfo::System::physical_core_count().map_or(all, |cores| cores.clamp(1, all))
-}
-
 fn mine(settings: Settings) -> Result<(), Error> {
     println!("Mining with {}. Press Ctrl+C to stop.", describe(settings.mode, settings.threads));
     let mut miner = Miner::new(settings)?;
@@ -198,25 +192,4 @@ fn describe(mode: Mode, threads: usize) -> String {
     };
     let plural = if threads == 1 { "" } else { "s" };
     format!("{threads} thread{plural} and {memory} of memory")
-}
-
-/// Rounds a time to something that people can picture.
-fn duration(seconds: f64) -> String {
-    let units = [(86_400.0, "days"), (3_600.0, "hours"), (60.0, "minutes")];
-    let unit = units.iter().find(|(length, _)| seconds >= 2.0 * length);
-    let (length, name) = unit.copied().unwrap_or((1.0, "seconds"));
-    format!("{:.0} {name}", (seconds / length).max(2.0))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn times_are_easy_to_read() {
-        let times = [0.2, 90.0, 121.0, 7_199.0, 7_200.0, 1e6].map(duration);
-        let expected =
-            ["2 seconds", "90 seconds", "2 minutes", "120 minutes", "2 hours", "12 days"];
-        assert_eq!(times, expected);
-    }
 }
