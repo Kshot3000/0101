@@ -22,7 +22,7 @@ Items are built in order. Each one is finished when its tests pass in CI and it 
 - [x] Sharing blocks and payments, and catching up after being offline
 - [x] Node program with a local control interface
 - [x] Keep only recent block headers in memory, so that memory use does not grow with the chain
-- [ ] Simulated attacks: withheld blocks, network splits, floods of junk, false difficulty
+- [x] Simulated attacks: withheld blocks, network splits, floods of junk, false difficulty
 
 ## 3. Wallet and miner
 

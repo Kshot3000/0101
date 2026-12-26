@@ -23,6 +23,23 @@ pub const MAX_FUTURE_MS: u64 = 60_000;
 /// a dishonest minority cannot turn back time.
 pub const MEDIAN_BLOCKS: usize = 61;
 
+/// On a branch that forked off too long ago to be merged, blocks must take at
+/// least this fraction of the usual work.
+///
+/// Difficulty falls when a chain is behind schedule. So whoever builds on a
+/// block from hours ago and claims the current time could mine there almost for
+/// free, and make every node check and store tens of thousands of blocks. On
+/// recent branches, the schedule itself allows no more than a factor of about 8.
+///
+/// A branch that this refuses could hardly win, since each of its blocks adds so
+/// little work. If it does win elsewhere, the nodes that refused it will soon
+/// overtake it with their own blocks, because those weigh more.
+const MIN_WORK_FRACTION: u64 = 8;
+
+/// Miners may have merged a branch a while ago when it was still recent enough,
+/// so it counts as recent for this many more positions.
+const RECENT_EXTRA: u64 = 600;
+
 /// The mining hash for any key. A node keeps the most recent keys ready.
 pub trait KeyedPow {
     fn pow_hash(&self, key: &Hash256, header: &[u8]) -> Hash256;
@@ -54,6 +71,9 @@ pub enum HeaderError {
     /// Not a fault of the block. It may be tried again later.
     #[error("the block is ahead of this computer's clock")]
     TooNew,
+    /// Like [`DagError::AgainstFinality`], this depends on what the node knows.
+    #[error("the block is on an old branch that is too easy to mine to matter")]
+    TooEasy,
 }
 
 /// What a block with certain parents must look like.
@@ -177,6 +197,33 @@ impl HeaderDag {
         self.insert_checked(header)
     }
 
+    /// The checks that cost next to nothing. A header that passes has the right
+    /// target and some work behind it, though maybe not the slow hash.
+    pub fn check_quickly(&self, header: &BlockHeader) -> Result<Requirements, HeaderError> {
+        let required = self.requirements(&header.parents)?;
+        header.check_quickly(required.target)?;
+        self.check_worth(&header.parents, &required)?;
+        Ok(required)
+    }
+
+    /// Refuses almost free blocks, see [`MIN_WORK_FRACTION`].
+    fn check_worth(&self, parents: &[Hash256], required: &Requirements) -> Result<(), HeaderError> {
+        let work = required.target.work().unwrap_or_default();
+        let is_easy = |than: Option<U256>| {
+            than.is_some_and(|than| work.saturating_mul(MIN_WORK_FRACTION.into()) < than)
+        };
+        if !is_easy(self.dag.work(&self.dag.selected_tip()))
+            || self.dag.is_recent(parents, RECENT_EXTRA)
+        {
+            return Ok(());
+        }
+        // Both ends of the chain count. If only the tip did, someone could make
+        // the real chain look easy with a few very hard blocks.
+        let fork = self.dag.fork_of(&required.placement.selected_parent);
+        let fork = fork.ok_or(DagError::AgainstFinality)?;
+        if is_easy(self.dag.work(&fork)) { Err(HeaderError::TooEasy) } else { Ok(()) }
+    }
+
     /// Checks a new header. `now_ms` is this computer's clock. The costly
     /// mining hash is checked last.
     pub fn check(
@@ -188,7 +235,7 @@ impl HeaderDag {
         if self.dag.contains(&header.id()) {
             return Err(DagError::Duplicate.into());
         }
-        let required = self.requirements(&header.parents)?;
+        let required = self.check_quickly(header)?;
         if header.timestamp_ms < required.min_timestamp_ms {
             return Err(HeaderError::TooOld);
         }

@@ -52,6 +52,9 @@ const MAX_REQUEST: usize = 16;
 /// How many blocks can be on their way or wait for earlier ones. They stay in
 /// memory, up to 1 MB each.
 const MAX_AHEAD: usize = 256;
+/// How many of those every node may have, even when others have used up the
+/// limit. Otherwise a few nodes that list made up blocks could hold up the rest.
+const MIN_AHEAD: usize = 32;
 /// How many payments one node is asked for at a time.
 const MAX_ASKED_PAYMENTS: usize = 2_000;
 /// After this time without an answer, another node is asked.
@@ -61,8 +64,8 @@ const STALL_MS: u64 = 20_000;
 const PING_MS: u64 = 30_000;
 const SILENCE_MS: u64 = 90_000;
 /// Blocks that were refused get another chance after this time, because the
-/// reason may have been this computer's clock.
-const FORGET_MS: u64 = 60_000;
+/// reason may have been this computer's clock, and before twice this time.
+const FORGET_MS: u64 = 30_000;
 /// How many ids to remember of what a node has. Forgetting them only means that
 /// it may be told again.
 const MAX_KNOWN: usize = 50_000;
@@ -158,8 +161,20 @@ pub struct Hub<P> {
     early: HashMap<Hash256, (PeerId, Arc<Block>)>,
     /// Blocks not to ask for again.
     refused: HashSet<Hash256>,
+    /// Those refused before `refused_since`. If all were forgotten at once, the
+    /// next block of a refused branch would seem to come out of nowhere, and an
+    /// honest node would be blamed for it.
+    refused_before: HashSet<Hash256>,
     refused_since: u64,
     wanted: HashMap<Hash256, Wanted>,
+}
+
+/// Whether a block may be refused here and still be fine elsewhere.
+fn is_innocent(error: &HeaderError) -> bool {
+    matches!(
+        error,
+        HeaderError::TooNew | HeaderError::TooEasy | HeaderError::Dag(DagError::AgainstFinality)
+    )
 }
 
 impl<P: KeyedPow> Hub<P> {
@@ -174,6 +189,7 @@ impl<P: KeyedPow> Hub<P> {
             partial: HashMap::new(),
             early: HashMap::new(),
             refused: HashSet::new(),
+            refused_before: HashSet::new(),
             refused_since: 0,
             wanted: HashMap::new(),
         }
@@ -256,7 +272,7 @@ impl<P: KeyedPow> Hub<P> {
             self.expel(id, Reason::NoAnswer);
         }
         if late(self.refused_since, FORGET_MS) {
-            self.refused.clear();
+            self.refused_before = std::mem::take(&mut self.refused);
             self.refused_since = now_ms;
         }
         self.retry_payments(now_ms);
@@ -443,9 +459,13 @@ impl<P: KeyedPow> Hub<P> {
         Ok(false)
     }
 
+    fn is_refused(&self, block: &Hash256) -> bool {
+        self.refused.contains(block) || self.refused_before.contains(block)
+    }
+
     /// Whether there is nothing left to do about a block.
     fn is_settled(&self, block: &Hash256) -> bool {
-        self.is_known(block) || self.refused.contains(block)
+        self.is_known(block) || self.is_refused(block)
     }
 
     /// Handles a block that was announced without its payments.
@@ -476,16 +496,11 @@ impl<P: KeyedPow> Hub<P> {
             return Ok(());
         }
         // Without this, anyone could make up blocks at no cost.
-        let headers = self.chain.headers();
-        let required = headers.requirements(&header.parents);
-        let checked = required.map(|required| header.check_quickly(required.target));
-        match checked {
-            Ok(Ok(())) => {}
-            Err(HeaderError::Dag(DagError::AgainstFinality)) => return Ok(()),
-            _ => {
+        if let Err(error) = self.chain.headers().check_quickly(&header) {
+            if !is_innocent(&error) {
                 self.expel(id, Reason::BadBlock);
-                return Ok(());
             }
+            return Ok(());
         }
 
         // If this one does not deliver, others that have the block are asked.
@@ -544,7 +559,7 @@ impl<P: KeyedPow> Hub<P> {
             return Ok(());
         }
         let parents = &block.header.parents;
-        if parents.iter().any(|parent| self.refused.contains(parent)) {
+        if parents.iter().any(|parent| self.is_refused(parent)) {
             self.refused.insert(id);
             return Ok(());
         }
@@ -571,11 +586,7 @@ impl<P: KeyedPow> Hub<P> {
             Err(AddError::Contents(_)) => self.expel(from, Reason::BadBlock),
             Err(AddError::Header(error)) => {
                 self.refused.insert(id);
-                let is_innocent = matches!(
-                    error,
-                    HeaderError::TooNew | HeaderError::Dag(DagError::AgainstFinality)
-                );
-                if !is_innocent {
+                if !is_innocent(&error) {
                     self.expel(from, Reason::BadBlock);
                 }
             }
@@ -659,7 +670,7 @@ impl<P: KeyedPow> Hub<P> {
         let is_ready = |block: &Block| {
             let parents = &block.header.parents;
             parents.iter().all(|parent| self.is_known(parent))
-                || parents.iter().any(|parent| self.refused.contains(parent))
+                || parents.iter().any(|parent| self.is_refused(parent))
         };
         self.early.iter().find(|(_, (_, block))| is_ready(block)).map(|(id, _)| *id)
     }
@@ -673,11 +684,12 @@ impl<P: KeyedPow> Hub<P> {
             let owes = &self.peers[&id].owes;
             let mut room = MAX_ASKED.saturating_sub(owes.len());
             let mut ahead = self.early.len() + self.asked.len();
+            let mut own = owes.len() + self.early.values().filter(|(from, _)| *from == id).count();
             let mut chosen = Vec::new();
             for (place, block) in listed.iter().take(2 * MAX_AHEAD).enumerate() {
                 // The first one is always allowed, since all others may wait
                 // for it.
-                if room == 0 || place > 0 && ahead >= MAX_AHEAD {
+                if room == 0 || place > 0 && ahead >= MAX_AHEAD && own >= MIN_AHEAD {
                     break;
                 }
                 if self.is_settled(block) || self.early.contains_key(block) || owes.contains(block)
@@ -690,6 +702,7 @@ impl<P: KeyedPow> Hub<P> {
                     None => ahead += 1,
                 }
                 chosen.push(*block);
+                own += 1;
                 room -= 1;
             }
             self.peers.get_mut(&id).expect("listed").listed = listed;
@@ -730,20 +743,27 @@ impl<P: KeyedPow> Hub<P> {
     fn end_catching_up(&mut self, id: PeerId, now_ms: u64) -> Result<(), StorageError> {
         let Some(peer) = self.peers.get_mut(&id) else { return Ok(()) };
         peer.catch_up = CatchUp::Done;
-        if std::mem::take(&mut peer.again) {
+        let again = std::mem::take(&mut peer.again);
+        // Over a slow connection there may always be something new, so the others
+        // must not have to wait until this is really the end.
+        if std::mem::take(&mut peer.gained) {
+            self.announce_tips(now_ms)?;
+        }
+        if again {
             return self.start_catching_up(id, None, now_ms);
         }
-        let gained = std::mem::take(&mut peer.gained);
+        let Some(peer) = self.peers.get_mut(&id) else { return Ok(()) };
         if !std::mem::replace(&mut peer.compared, true) {
             self.send(id, Message::GetPool, now_ms);
         }
-        self.finalize()?;
-        if gained {
-            // The others can catch up from here.
-            for tip in self.chain.headers().dag().parents_for_new_block() {
-                if let Some(block) = self.chain.block(&tip)? {
-                    self.announce(&block, now_ms);
-                }
+        self.finalize()
+    }
+
+    /// From these, the others can catch up.
+    fn announce_tips(&mut self, now_ms: u64) -> Result<(), StorageError> {
+        for tip in self.chain.headers().dag().parents_for_new_block() {
+            if let Some(block) = self.chain.block(&tip)? {
+                self.announce(&block, now_ms);
             }
         }
         Ok(())
