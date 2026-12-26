@@ -8,6 +8,7 @@ Needs only Python 3.9 and what is needed to build 0101.
 """
 
 import hashlib
+import html
 import json
 import os
 import platform
@@ -57,6 +58,32 @@ def build(target):
     return [folder / (program + ending) for program in PROGRAMS]
 
 
+def randomx_authors():
+    """Its license file names only the first of them."""
+    found = set()
+    source = ROOT / "crates/randomx/vendor/RandomX/src"
+    for path in source.rglob("*"):
+        if path.is_file() and "tests" not in path.relative_to(source).parts:
+            text = path.read_text(encoding="utf-8", errors="replace")
+            # Some name the authors in the line below.
+            for match in re.finditer(r"^\W*(Copyright .*\d{4}(?:$\n.+|.+))$", text, re.MULTILINE):
+                words = re.sub(r"\n\W*", " ", match.group(1)).split()
+                found.add(" ".join(words))
+    if not found:
+        sys.exit("the authors of RandomX cannot be found")
+    return "Parts of it:\n\n" + "\n".join(sorted(found))
+
+
+def rust_licenses():
+    """What Rust itself says about its standard library, which is in every program."""
+    path = Path(output_of("rustc", "--print", "sysroot").strip())
+    text = (path / "share/doc/rust/COPYRIGHT-library.html").read_text(encoding="utf-8")
+    text = re.sub(r"<(style|head)\b.*?</\1>", "", text, flags=re.DOTALL)
+    text = html.unescape(re.sub(r"<[^>]+>", "", text))
+    text = "\n".join(line.rstrip() for line in text.splitlines())
+    return re.sub(r"\n{3,}", "\n\n", text).strip()
+
+
 def licenses(target):
     """The licenses of everything that ends up in the programs."""
     metadata = json.loads(
@@ -82,17 +109,20 @@ def licenses(target):
     def read(path):
         return path.read_text(encoding="utf-8", errors="replace").strip()
 
-    apache = read(ROOT / "LICENSE-APACHE")
+    mit, apache = read(ROOT / "LICENSE-MIT"), read(ROOT / "LICENSE-APACHE")
+    # The same words with other authors.
+    permission = mit[mit.index("Permission is hereby granted") :]
+    randomx = read(ROOT / "crates/randomx/vendor/RandomX/LICENSE")
     parts = [
-        ("0101 (MIT or Apache-2.0, whichever you prefer)", [read(ROOT / "LICENSE-MIT"), apache]),
-        ("RandomX (BSD-3-Clause)", [read(ROOT / "crates/randomx/vendor/RandomX/LICENSE")]),
+        ("0101 (MIT or Apache-2.0, whichever you prefer)", [mit, apache]),
+        ("RandomX (BSD-3-Clause)", [randomx, randomx_authors()]),
         (
             "The words of the backup phrase, from BIP 39 (MIT)",
-            ["https://github.com/bitcoin/bips/blob/master/bip-0039.mediawiki"],
-        ),
-        (
-            "The Rust standard library (MIT or Apache-2.0)",
-            ["Copyright (c) The Rust Project Contributors. See https://www.rust-lang.org"],
+            [
+                "By Marek Palatinus, Pavol Rusnak, Aaron Voisine and Sean Bowe. See\n"
+                "https://github.com/bitcoin/bips/blob/master/bip-0039.mediawiki",
+                permission,
+            ],
         ),
     ]
     others = [packages[id] for id in included if packages[id]["source"]]
@@ -102,7 +132,7 @@ def licenses(target):
         texts = [read(path) for path in files if path.is_file()]
         if not texts:
             # Some leave the text out. All of those can be used under this one.
-            if "Apache-2.0" not in package["license"]:
+            if "Apache-2.0" not in package["license"] or " AND " in package["license"]:
                 sys.exit(f"{package['name']} comes without its license")
             texts = [
                 "By " + (", ".join(package["authors"]) or "its contributors") + ". "
@@ -110,6 +140,8 @@ def licenses(target):
             ]
         title = f"{package['name']} {package['version']} ({package['license']})"
         parts.append((title, texts))
+    # Last, because it is longer than all others together.
+    parts.append(("The Rust standard library (MIT or Apache-2.0)", [rust_licenses()]))
     line = "=" * 78
     return "\n\n".join(
         f"{line}\n{title}\n{line}\n\n" + "\n\n".join(texts) for title, texts in parts

@@ -53,13 +53,17 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
-      - run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - run: grep -Fqx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
       - uses: actions/download-artifact@v4
         with:
           path: packages
           merge-multiple: true
-      - run: sha256sum -- * | tee SHA256SUMS.txt
+      # Not written directly, or the file could end up in its own list.
+      - run: |
+          sums=$(sha256sum -- *)
+          echo "$sums" | tee SHA256SUMS.txt
         working-directory: packages
-      - run: gh release create "$GITHUB_REF_NAME" packages/* --draft --verify-tag --title "0101 ${GITHUB_REF_NAME#v}"
+      - run: gh release create "$GITHUB_REF_NAME" packages/* --draft --verify-tag --title "0101 ${GITHUB_REF_NAME#v}" --notes "$NOTES"
         env:
           GH_TOKEN: ${{ github.token }}
+          NOTES: For private test networks only. The coins have no value. The programs are not signed yet.
