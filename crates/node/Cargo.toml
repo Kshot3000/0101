@@ -1,0 +1,22 @@
+[package]
+name = "zero1-node"
+description = "Shares 0101 blocks and payments with other nodes and follows the chain"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+zero1-consensus = { version = "0.1.0", path = "../consensus" }
+zero1-core = { version = "0.1.0", path = "../core" }
+zero1-pool = { version = "0.1.0", path = "../pool" }
+zero1-storage = { version = "0.1.0", path = "../storage" }
+
+[dev-dependencies]
+redb = "5.0.1"
+zero1-net = { version = "0.1.0", path = "../net" }

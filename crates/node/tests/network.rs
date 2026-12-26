@@ -1,0 +1,738 @@
+//! Runs whole networks in one thread, with a clock of their own.
+
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    sync::{Arc, LazyLock},
+};
+
+use redb::backends::InMemoryBackend;
+use zero1_consensus::{
+    genesis::Genesis,
+    headers::{KeyedPow, MAX_FUTURE_MS},
+    state::REWARD_INDEX,
+};
+use zero1_core::{
+    amount::{Amount, COIN},
+    block::{Block, Coinbase, MAX_BLOCK_BYTES, MAX_BLOCK_COINS, tx_root, witness_root},
+    encoding::{Decode, Encode},
+    hash::Hash256,
+    keys::{KeySet, Seed},
+    network::Network,
+    state_root::STATE_INTERVAL,
+    transaction::{KeyChoice, OutPoint, Transaction, TxOutput, Witness},
+    validation::COINBASE_MATURITY,
+};
+use zero1_net::MAX_MESSAGE_BYTES;
+use zero1_node::{Action, Hub, MAX_IDS, Message, PeerId, Reason};
+use zero1_pool::{Limits, Pool};
+use zero1_storage::Chain;
+
+const START: u64 = 1_800_000_000_000;
+/// How long a message travels, unless a test says otherwise.
+const DELAY: u64 = 150;
+
+static KEYS: LazyLock<KeySet> = LazyLock::new(|| Seed::from_bytes([1; 32]).derive(0));
+
+/// A mining hash that costs nothing.
+struct FreePow;
+
+impl KeyedPow for FreePow {
+    fn pow_hash(&self, _key: &Hash256, _header: &[u8]) -> Hash256 {
+        Hash256::default()
+    }
+}
+
+fn hub() -> Hub<FreePow> {
+    let genesis = Genesis::new(Network::Local, START, "").unwrap();
+    let chain = Chain::open_on(InMemoryBackend::new(), genesis).unwrap();
+    Hub::new(chain, Pool::new(Limits::default()), FreePow)
+}
+
+fn solve(mut block: Block) -> Block {
+    while block.header.check_quickly(block.header.target).is_err() {
+        block.header.nonce += 1;
+    }
+    block
+}
+
+/// Makes every block different.
+fn coinbase(number: u64) -> Coinbase {
+    Coinbase { address: KEYS.address(), extra: number.to_bytes() }
+}
+
+/// Mines a block without telling anyone.
+fn mine(hub: &Hub<FreePow>, number: u64, now: u64) -> Block {
+    solve(hub.next_block(coinbase(number), now).unwrap())
+}
+
+fn tip(hub: &Hub<FreePow>) -> Hash256 {
+    hub.chain().headers().dag().selected_tip()
+}
+
+fn len(hub: &Hub<FreePow>) -> usize {
+    hub.chain().headers().dag().len()
+}
+
+/// Spends the reward of a block and pays the lowest fee.
+fn pay(reward: Hash256) -> Transaction {
+    let output =
+        |units| TxOutput { amount: Amount::from_units(units).unwrap(), address: KEYS.address() };
+    let input = OutPoint { source: reward, index: REWARD_INDEX };
+    let mut tx = Transaction::payment(vec![input], vec![output(84 * COIN - 200_000)]);
+    tx.sign(Network::Local, &[output(84 * COIN)], &[&*KEYS], KeyChoice::Primary).unwrap();
+    tx
+}
+
+#[derive(Default)]
+struct Net {
+    now: u64,
+    nodes: Vec<Hub<FreePow>>,
+    /// Both ends of every connection, by node and name.
+    links: HashMap<(usize, PeerId), (usize, PeerId)>,
+    delays: HashMap<PeerId, u64>,
+    /// Messages on their way, by when they arrive and in which order they were
+    /// sent.
+    traffic: BTreeMap<(u64, u64), (usize, PeerId, Vec<u8>)>,
+    sent: u64,
+    next_link: PeerId,
+    mined: u64,
+    /// How many messages of each kind arrived.
+    counts: BTreeMap<String, usize>,
+}
+
+impl Net {
+    fn new(nodes: usize) -> Self {
+        Self { now: START, nodes: (0..nodes).map(|_| hub()).collect(), ..Self::default() }
+    }
+
+    fn link(&mut self, a: usize, b: usize) {
+        self.next_link += 1;
+        let ends = [(a, self.next_link), (b, self.next_link)];
+        self.links.insert(ends[0], ends[1]);
+        self.links.insert(ends[1], ends[0]);
+        for (node, name) in ends {
+            self.nodes[node].connect(name, self.now);
+            self.collect(node);
+        }
+    }
+
+    fn unlink(&mut self, a: usize, b: usize) {
+        let ends: Vec<_> = self
+            .links
+            .iter()
+            .filter(|(x, y)| (x.0, y.0) == (a, b))
+            .map(|(x, y)| (*x, *y))
+            .collect();
+        for (x, y) in ends {
+            for (node, name) in [x, y] {
+                self.links.remove(&(node, name));
+                self.nodes[node].disconnect(name, self.now).unwrap();
+                self.collect(node);
+            }
+        }
+    }
+
+    fn collect(&mut self, node: usize) {
+        for action in self.nodes[node].take_actions() {
+            match action {
+                Action::Send(name, data) => {
+                    assert!(data.len() <= MAX_MESSAGE_BYTES);
+                    if let Some((to, name)) = self.links.get(&(node, name)) {
+                        let delay = self.delays.get(name).copied().unwrap_or(DELAY);
+                        self.sent += 1;
+                        let arrives = (self.now + delay, self.sent);
+                        self.traffic.insert(arrives, (*to, *name, data));
+                    }
+                }
+                Action::Disconnect(_, reason) => panic!("honest nodes stay connected: {reason:?}"),
+            }
+        }
+    }
+
+    fn mine(&mut self, node: usize) -> Hash256 {
+        self.mined += 1;
+        let block = mine(&self.nodes[node], self.mined, self.now);
+        let id = block.header.id();
+        self.nodes[node].submit_block(block, self.now).unwrap();
+        self.collect(node);
+        id
+    }
+
+    fn run(&mut self, ms: u64) {
+        for _ in 0..ms / 50 {
+            self.now += 50;
+            while let Some(first) = self.traffic.first_entry().filter(|e| e.key().0 <= self.now) {
+                let (node, name, data) = first.remove();
+                if !self.links.contains_key(&(node, name)) {
+                    continue;
+                }
+                let kind = format!("{:?}", Message::from_bytes(&data).unwrap());
+                let kind = kind.split([' ', '(']).next().unwrap().to_owned();
+                *self.counts.entry(kind).or_default() += 1;
+                self.nodes[node].receive(name, &data, self.now).unwrap();
+                self.collect(node);
+            }
+            for node in 0..self.nodes.len() {
+                self.nodes[node].tick(self.now).unwrap();
+                self.collect(node);
+            }
+        }
+    }
+
+    fn assert_agreement(&self) {
+        for node in &self.nodes {
+            assert_eq!(tip(node), tip(&self.nodes[0]));
+            assert_eq!(len(node), len(&self.nodes[0]));
+        }
+    }
+}
+
+/// A small, repeatable random number generator.
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, limit: usize) -> usize {
+        self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963);
+        (self.0 >> 33) as usize % limit
+    }
+}
+
+/// Blocks travel along a line of nodes, slowly enough that many are mined at the
+/// same time.
+#[test]
+fn nodes_agree_on_one_history() {
+    let mut net = Net::new(6);
+    for node in 0..5 {
+        net.link(node, node + 1);
+    }
+    let mut random = Random(1);
+    for _ in 0..200 {
+        net.mine(random.below(6));
+        net.run(50 * random.below(14) as u64);
+    }
+    net.run(3_000);
+    net.assert_agreement();
+    assert_eq!(len(&net.nodes[0]), 201);
+    // Many blocks have several parents, so there really were parallel ones.
+    let dag = net.nodes[0].chain().headers().dag();
+    let last = tip(&net.nodes[0]);
+    let merges = dag.selected_chain(&last).filter_map(|id| dag.placement(&id));
+    assert!(merges.filter(|place| place.order.len() > 1).count() > 30);
+    assert!(net.nodes.iter().all(Hub::is_caught_up));
+}
+
+/// Two halves mine on their own for a while. Then one connection comes back.
+#[test]
+fn a_split_network_reunites() {
+    let mut net = Net::new(6);
+    for (a, b) in [(0, 1), (1, 2), (3, 4), (4, 5), (2, 3)] {
+        net.link(a, b);
+    }
+    let mut random = Random(2);
+    for _ in 0..20 {
+        net.mine(random.below(6));
+        net.run(1_000);
+    }
+    net.unlink(2, 3);
+    for _ in 0..60 {
+        net.mine(random.below(3));
+        net.mine(3 + random.below(3));
+        net.mine(3 + random.below(3));
+        net.run(1_000);
+    }
+    assert_ne!(tip(&net.nodes[0]), tip(&net.nodes[5]));
+    let better = tip(&net.nodes[5]);
+    net.link(0, 5);
+    net.run(10_000);
+    net.assert_agreement();
+    assert_eq!(len(&net.nodes[0]), 1 + 20 + 180);
+    let dag = net.nodes[0].chain().headers().dag();
+    assert!(tip(&net.nodes[0]) == better || dag.is_ancestor(&better, &tip(&net.nodes[0])).unwrap());
+}
+
+/// A new node fetches thousands of blocks from two others while mining goes on.
+/// One of them disappears halfway.
+#[test]
+fn a_new_node_catches_up() {
+    let mut net = Net::new(3);
+    net.link(0, 1);
+    let blocks = 2 * STATE_INTERVAL + 100;
+    for _ in 0..blocks {
+        net.mine(0);
+        net.run(1_000);
+    }
+    net.assert_len(1, blocks as usize + 1);
+    // Miners state the hash of the unspent outputs, and state it correctly.
+    let last = net.nodes[0].chain().block(&tip(&net.nodes[0])).unwrap().unwrap();
+    assert_ne!(last.header.state_root, Hash256::default());
+    let before = last.header.parents[0];
+    let reward = OutPoint { source: before, index: REWARD_INDEX };
+    assert!(net.nodes[0].chain().utxo(&reward).unwrap().is_some());
+
+    net.counts.clear();
+    net.link(2, 0);
+    net.link(2, 1);
+    net.run(6_000);
+    let halfway = len(&net.nodes[2]);
+    assert!((500..blocks as usize).contains(&halfway), "{halfway}");
+    assert!(!net.nodes[2].is_caught_up());
+    net.unlink(2, 0);
+    for _ in 0..60 {
+        net.mine(1);
+        net.run(1_000);
+    }
+    net.run(5_000);
+    net.assert_agreement();
+    assert!(net.nodes[2].is_caught_up());
+    // Hardly anything was sent twice.
+    let sent = net.counts["Block"];
+    assert!(sent < blocks as usize + 200, "{sent}");
+}
+
+/// Payments reach miners at the other end, and blocks do not repeat them.
+#[test]
+fn payments_travel_once() {
+    let mut net = Net::new(4);
+    let rewards: Vec<_> = (0..COINBASE_MATURITY + 45)
+        .map(|_| {
+            net.now += 1_000;
+            net.mine(0)
+        })
+        .collect();
+    for node in 0..3 {
+        net.link(node, node + 1);
+    }
+    net.run(20_000);
+    net.assert_agreement();
+    // Some are sent before the others know of each other's pools.
+    let mut sent = HashSet::new();
+    net.counts.clear();
+    for (n, reward) in rewards[..40].iter().enumerate() {
+        let tx = pay(*reward);
+        sent.insert(tx.txid());
+        net.nodes[n % 4].submit_payment(tx).unwrap().unwrap();
+    }
+    net.run(2_000);
+    for node in &net.nodes {
+        assert_eq!(node.pool().len(), 40);
+    }
+    assert_eq!(net.counts["Payment"], 40 * 3);
+    net.mine(3);
+    net.run(1_000);
+    net.mine(0);
+    net.run(1_000);
+    net.assert_agreement();
+    let mined = net.nodes[1].chain().block(&tip(&net.nodes[1])).unwrap().unwrap().header.parents[0];
+    let mined = net.nodes[1].chain().block(&mined).unwrap().unwrap();
+    assert_eq!(mined.payments.iter().map(Transaction::txid).collect::<HashSet<_>>(), sent);
+    for node in &net.nodes {
+        assert!(node.pool().is_empty());
+    }
+    // Nobody had to ask for a payment again.
+    assert_eq!(net.counts["NewBlock"], 6);
+    assert_eq!(net.counts.get("Block"), None);
+    assert_eq!(net.counts.get("GetBlockPayments"), None);
+
+    // A new node learns of payments that were already waiting.
+    net.nodes[0].submit_payment(pay(rewards[41])).unwrap().unwrap();
+    net.nodes.push(hub());
+    net.link(4, 0);
+    net.run(20_000);
+    assert_eq!(net.nodes[4].pool().len(), 1);
+    // A miner's own payment that nobody knew is fetched with the block.
+    let secret = mine_with(&net.nodes[4], vec![pay(rewards[42])], net.now);
+    net.nodes[4].submit_block(secret, net.now).unwrap();
+    net.collect(4);
+    net.run(3_000);
+    assert_eq!(net.counts["GetBlockPayments"], 4);
+    net.assert_agreement();
+}
+
+/// Connections come and go at random, some of them slow. Nobody disconnects an
+/// honest node, and in the end all agree and every payment is mined.
+#[test]
+fn chaos_ends_in_agreement() {
+    for seed in 0..4 {
+        let mut random = Random(seed);
+        let mut net = Net::new(7);
+        // Everyone starts with the same coins to spend.
+        let start = chain(COINBASE_MATURITY + 60);
+        net.now += 2_000_000;
+        for node in &mut net.nodes {
+            for block in &start {
+                node.submit_block(Block::clone(block), net.now).unwrap();
+            }
+            node.take_actions();
+        }
+        let mut payments = start[..60].iter().map(|block| pay(block.header.id()));
+        let mut waiting = Vec::new();
+        for _ in 0..300 {
+            let (a, b) = (random.below(7), random.below(7));
+            match random.below(10) {
+                0..=2 if a != b && !net.links.iter().any(|(x, y)| (x.0, y.0) == (a, b)) => {
+                    let delay = [20, 100, 400, 1_500][random.below(4)];
+                    net.delays.insert(net.next_link + 1, delay);
+                    net.link(a, b);
+                }
+                3 => net.unlink(a, b),
+                4..=6 => drop(net.mine(a)),
+                7 | 8 => {
+                    if let Some(payment) = payments.next() {
+                        net.nodes[a].submit_payment(payment.clone()).unwrap().unwrap();
+                        waiting.push(payment);
+                    }
+                }
+                _ => {}
+            }
+            net.run(50 * random.below(20) as u64);
+        }
+        for node in 0..6 {
+            if !net.links.iter().any(|(x, y)| (x.0, y.0) == (node, node + 1)) {
+                net.link(node, node + 1);
+            }
+        }
+        net.run(30_000);
+        for _ in 0..5 {
+            net.mine(random.below(7));
+            net.run(15_000);
+        }
+        net.assert_agreement();
+        let chain = net.nodes[0].chain();
+        for payment in waiting {
+            let output = OutPoint { source: payment.txid(), index: 0 };
+            assert!(chain.utxo(&output).unwrap().is_some());
+        }
+    }
+}
+
+/// Mines a block with these payments and no others.
+fn mine_with(hub: &Hub<FreePow>, payments: Vec<Transaction>, now: u64) -> Block {
+    let mut block = hub.next_block(coinbase(u64::MAX), now).unwrap();
+    block.header.tx_root = tx_root(&block.coinbase, &payments);
+    block.header.witness_root = witness_root(&payments);
+    block.payments = payments;
+    solve(block)
+}
+
+impl Net {
+    fn assert_len(&self, node: usize, expected: usize) {
+        assert_eq!(len(&self.nodes[node]), expected);
+    }
+}
+
+/// One node, with a test in place of the others.
+struct Lab {
+    hub: Hub<FreePow>,
+    now: u64,
+}
+
+impl Lab {
+    /// Has the given blocks and is connected to `peers` nodes that have nothing
+    /// new.
+    fn new(blocks: &[Arc<Block>], peers: PeerId) -> Self {
+        let mut lab = Self { hub: hub(), now: START + 1_000_000_000 };
+        for block in blocks {
+            lab.hub.submit_block(Block::clone(block), lab.now).unwrap();
+        }
+        for id in 1..=peers {
+            lab.hub.connect(id, lab.now);
+            lab.tell(id, Message::Ids { ids: vec![], more: false });
+        }
+        assert_eq!(lab.hub.is_caught_up(), peers > 0);
+        lab.said();
+        lab
+    }
+
+    fn tell(&mut self, id: PeerId, message: Message) {
+        assert_eq!(Message::from_bytes(&message.to_bytes()).as_ref(), Ok(&message));
+        self.hub.receive(id, &message.to_bytes(), self.now).unwrap();
+    }
+
+    fn wait(&mut self, ms: u64) {
+        self.now += ms;
+        self.hub.tick(self.now).unwrap();
+    }
+
+    fn said(&mut self) -> Vec<(PeerId, Result<Message, Reason>)> {
+        let actions = self.hub.take_actions().into_iter();
+        let read = |action| match action {
+            Action::Send(id, data) => (id, Ok(Message::from_bytes(&data).unwrap())),
+            Action::Disconnect(id, reason) => (id, Err(reason)),
+        };
+        actions.map(read).collect()
+    }
+
+    fn is_connected(&mut self, id: PeerId) -> bool {
+        self.said();
+        self.tell(id, Message::GetIds { known: vec![] });
+        !self.said().is_empty()
+    }
+}
+
+/// A chain of blocks, one second apart.
+fn chain(len: u64) -> Vec<Arc<Block>> {
+    let mut hub = hub();
+    (1..=len)
+        .map(|n| {
+            let block = mine(&hub, n, START + n * 1_000);
+            hub.submit_block(block.clone(), START + n * 1_000).unwrap();
+            Arc::new(block)
+        })
+        .collect()
+}
+
+fn ids(blocks: &[Arc<Block>]) -> Vec<Hash256> {
+    blocks.iter().map(|block| block.header.id()).collect()
+}
+
+fn announcement(block: &Block) -> Message {
+    Message::NewBlock {
+        header: block.header.clone(),
+        coinbase: block.coinbase.clone(),
+        payments: block.payments.iter().map(Transaction::txid).collect(),
+    }
+}
+
+#[test]
+fn whoever_sends_junk_is_disconnected() {
+    let blocks = chain(3);
+    let after = |act: &dyn Fn(&mut Lab)| {
+        let mut lab = Lab::new(&blocks[..1], 2);
+        act(&mut lab);
+        let actions = lab.said();
+        assert!(lab.is_connected(2));
+        // Not a trace of it is left, and the real blocks are still welcome.
+        for block in &blocks[1..] {
+            lab.tell(2, announcement(block));
+        }
+        assert_eq!(tip(&lab.hub), blocks[2].header.id());
+        actions.into_iter().find_map(|(id, what)| what.err().map(|reason| (id, reason)))
+    };
+    let change = |change: fn(&mut Block)| {
+        let mut block = Block::clone(&blocks[1]);
+        change(&mut block);
+        block
+    };
+
+    assert_eq!(after(&|_| ()), None);
+    let unreadable: [&[u8]; 3] = [&[], &[99], &[0, 0]];
+    for data in unreadable {
+        let act = |lab: &mut Lab| lab.hub.receive(1, data, lab.now).unwrap();
+        assert_eq!(after(&act), Some((1, Reason::Unreadable)));
+    }
+    let too_much = Message::GetBlocks(vec![Hash256::default(); 17]);
+    assert_eq!(after(&|lab| lab.tell(1, too_much.clone())), Some((1, Reason::Unreadable)));
+    // Nobody asked for these.
+    let ids_unasked = Message::Ids { ids: ids(&blocks), more: false };
+    assert_eq!(after(&|lab| lab.tell(1, ids_unasked.clone())), Some((1, Reason::Unreadable)));
+    assert_eq!(after(&|lab| lab.tell(1, Message::Block(blocks[1].clone()))), None);
+
+    // No work, the wrong difficulty, or a time before earlier blocks.
+    let lazy = change(|block| {
+        while block.header.check_quickly(block.header.target).is_ok() {
+            block.header.nonce += 1;
+        }
+    });
+    let mut easy = change(|_| ());
+    easy.header.target = zero1_core::pow::CompactTarget(0x207f_ffff);
+    let mut old = change(|_| ());
+    old.header.timestamp_ms = START;
+    let false_hash = {
+        let mut block = change(|_| ());
+        block.header.mining_hash = Hash256([1; 32]);
+        block
+    };
+    // This is noticed before anything else is fetched.
+    let mut unknown = announcement(&lazy);
+    let Message::NewBlock { payments, .. } = &mut unknown else { unreachable!() };
+    payments.push(Hash256([5; 32]));
+    assert_eq!(after(&|lab| lab.tell(1, unknown.clone())), Some((1, Reason::BadBlock)));
+    for bad in [lazy, easy, solve(old), solve(false_hash)] {
+        let expected = Some((1, Reason::BadBlock));
+        assert_eq!(after(&|lab| lab.tell(1, announcement(&bad))), expected);
+    }
+    // Its clock may be right and ours wrong.
+    let mut early = change(|_| ());
+    early.header.timestamp_ms = START + 1_000_000_000 + 2 * MAX_FUTURE_MS;
+    let early = solve(early);
+    assert_eq!(after(&|lab| lab.tell(1, announcement(&early))), None);
+
+    // The contents of another block under a good header.
+    let swapped = Message::NewBlock {
+        header: blocks[1].header.clone(),
+        coinbase: blocks[2].coinbase.clone(),
+        payments: vec![],
+    };
+    let act = |lab: &mut Lab| {
+        lab.tell(1, swapped.clone());
+        // It gets a second chance to send the whole block.
+        assert_eq!(lab.said(), [(1, Ok(Message::GetBlocks(vec![blocks[1].header.id()])))]);
+        let coinbase = blocks[2].coinbase.clone();
+        let block = Block { coinbase, ..Block::clone(&blocks[1]) };
+        lab.tell(1, Message::Block(Arc::new(block)));
+    };
+    assert_eq!(after(&act), Some((1, Reason::BadBlock)));
+}
+
+#[test]
+fn whoever_does_not_deliver_is_replaced() {
+    let blocks = chain(40);
+    // Both offer the same blocks, but the first one never sends any.
+    let mut lab = Lab::new(&[], 0);
+    for id in [1, 2] {
+        lab.hub.connect(id, lab.now);
+        lab.tell(id, Message::Ids { ids: ids(&blocks), more: false });
+    }
+    let mut expelled = None;
+    for second in 0..60 {
+        for (id, what) in lab.said() {
+            match what {
+                Ok(Message::GetBlocks(wanted)) if id == 2 => {
+                    // Out of order on purpose.
+                    for id in wanted.iter().rev() {
+                        let block = blocks.iter().find(|block| block.header.id() == *id).unwrap();
+                        lab.tell(2, Message::Block(block.clone()));
+                    }
+                }
+                Err(reason) => {
+                    assert_eq!((id, reason), (1, Reason::NoAnswer));
+                    expelled.get_or_insert(second);
+                }
+                _ => {}
+            }
+        }
+        if second == 5 {
+            assert_eq!(tip(&lab.hub), blocks[39].header.id());
+        }
+        lab.wait(1_000);
+    }
+    assert!((20..=23).contains(&expelled.unwrap()), "{expelled:?}");
+
+    // The same with a new block whose payments are held back.
+    let rewards = chain(COINBASE_MATURITY + 5);
+    let mut miner = Lab::new(&rewards, 0);
+    let time = miner.now;
+    let block = mine_with(&miner.hub, vec![pay(rewards[0].header.id())], time);
+    miner.hub.submit_block(block.clone(), time).unwrap();
+    let mut lab = Lab::new(&rewards, 2);
+    lab.tell(1, announcement(&block));
+    lab.tell(2, announcement(&block));
+    assert_eq!(lab.said().len(), 1);
+    lab.wait(3_100);
+    let id = block.header.id();
+    assert!(lab.said().contains(&(2, Ok(Message::GetBlocks(vec![id])))));
+    lab.tell(2, Message::Block(Arc::new(block)));
+    assert_eq!(tip(&lab.hub), id);
+
+    // The same with a payment.
+    let payment = pay(rewards[1].header.id());
+    let offer = Message::HavePayments(vec![payment.txid()]);
+    let request = Message::GetPayments(vec![payment.txid()]);
+    lab.said();
+    lab.tell(1, offer.clone());
+    lab.tell(2, offer);
+    assert_eq!(lab.said(), [(1, Ok(request.clone()))]);
+    lab.wait(3_100);
+    assert!(lab.said().contains(&(2, Ok(request))));
+    // The first one is too late, and nobody asked for it any more.
+    lab.tell(2, Message::Payment(payment.clone()));
+    lab.tell(1, Message::Payment(payment));
+    assert_eq!(lab.hub.pool().len(), 1);
+}
+
+#[test]
+fn a_list_that_leaves_out_blocks_leads_nowhere() {
+    let blocks = chain(6);
+    let mut lab = Lab::new(&[], 0);
+    lab.hub.connect(1, lab.now);
+    let gap = [&ids(&blocks[..2])[..], &ids(&blocks[3..])].concat();
+    lab.tell(1, Message::Ids { ids: gap, more: false });
+    for block in [&blocks[..2], &blocks[3..]].concat() {
+        lab.tell(1, Message::Block(block));
+    }
+    assert_eq!(tip(&lab.hub), blocks[1].header.id());
+    assert!(lab.said().contains(&(1, Err(Reason::BadBlock))));
+}
+
+/// A block is announced while an answer that does not have it yet is on its way.
+#[test]
+fn nothing_is_missed_while_catching_up() {
+    let blocks = chain(3);
+    let mut lab = Lab::new(&[], 0);
+    lab.hub.connect(1, lab.now);
+    lab.said();
+    lab.tell(1, announcement(&blocks[2]));
+    assert_eq!(lab.said(), []);
+    lab.tell(1, Message::Ids { ids: vec![], more: false });
+    assert!(matches!(lab.said()[..], [(1, Ok(Message::GetIds { .. }))]));
+}
+
+#[test]
+fn a_forged_payment_costs_the_connection() {
+    let rewards = chain(COINBASE_MATURITY + 5);
+    let mut lab = Lab::new(&rewards, 1);
+    let mut payment = pay(rewards[0].header.id());
+    let offer = Message::HavePayments(vec![payment.txid()]);
+    // Not asked for.
+    lab.tell(1, Message::Payment(payment.clone()));
+    assert!(lab.hub.pool().is_empty());
+    // Too new to spend, which is not the sender's fault.
+    let early = pay(rewards[1_000].header.id());
+    lab.tell(1, Message::HavePayments(vec![early.txid()]));
+    lab.tell(1, Message::Payment(early));
+    assert!(lab.is_connected(1));
+
+    let Witness::Primary { signature, .. } = &mut payment.witnesses[0] else { unreachable!() };
+    signature[0] ^= 1;
+    lab.tell(1, offer);
+    lab.tell(1, Message::Payment(payment));
+    assert!(lab.said().contains(&(1, Err(Reason::BadPayment))));
+    assert!(lab.hub.pool().is_empty());
+}
+
+/// A payment can be signed in many ways. If ours differs from the one in a
+/// block, the block still gets through.
+#[test]
+fn another_signature_is_no_obstacle() {
+    let rewards = chain(COINBASE_MATURITY + 5);
+    let mut lab = Lab::new(&rewards, 1);
+    let (ours, theirs) = (pay(rewards[0].header.id()), pay(rewards[0].header.id()));
+    assert_eq!(ours.txid(), theirs.txid());
+    assert_ne!(ours, theirs);
+    lab.hub.submit_payment(ours).unwrap().unwrap();
+    let block = mine_with(&lab.hub, vec![theirs], lab.now);
+    let id = block.header.id();
+    lab.tell(1, announcement(&block));
+    assert_eq!(lab.said(), [(1, Ok(Message::GetBlocks(vec![id])))]);
+    lab.tell(1, Message::Block(Arc::new(block)));
+    assert_eq!(tip(&lab.hub), id);
+}
+
+#[test]
+fn quiet_connections_are_tested_and_dropped() {
+    let mut lab = Lab::new(&[], 1);
+    lab.wait(31_000);
+    assert_eq!(lab.said(), [(1, Ok(Message::Ping))]);
+    lab.tell(1, Message::Ping);
+    lab.wait(80_000);
+    assert!(lab.is_connected(1));
+    lab.wait(91_000);
+    assert!(lab.said().contains(&(1, Err(Reason::NoAnswer))));
+}
+
+/// The largest messages must fit through a connection.
+#[test]
+fn every_message_fits() {
+    let block = chain(1).remove(0);
+    let list = vec![Hash256::default(); MAX_IDS];
+    assert!(Message::HavePayments(list).to_bytes().len() < MAX_MESSAGE_BYTES);
+    // A block can use up its bytes with payments, but not more.
+    const { assert!(MAX_BLOCK_BYTES + 1_000 < MAX_MESSAGE_BYTES) };
+    let payments = vec![Hash256::default(); MAX_BLOCK_COINS / 2];
+    let message = Message::NewBlock {
+        header: block.header.clone(),
+        coinbase: block.coinbase.clone(),
+        payments,
+    };
+    assert_eq!(Message::from_bytes(&message.to_bytes()), Ok(message));
+}
