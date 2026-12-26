@@ -16,13 +16,22 @@ name = "zero1"
 path = "src/main.rs"
 
 [dependencies]
-eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "glow", "wayland", "x11"] }
+eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "wayland", "x11"] }
 zero1-consensus = { version = "0.1.0", path = "../consensus" }
 zero1-core = { version = "0.1.0", path = "../core" }
 zero1-miner = { version = "0.1.0", path = "../miner" }
 zero1-node = { version = "0.1.0", path = "../node" }
 zero1-wallet = { version = "0.1.0", path = "../wallet" }
 zeroize = "1.9.2"
+
+# What draws the window. Windows itself comes with DirectX 12, but with OpenGL
+# only if there is a driver for the graphics card.
+[target.'cfg(windows)'.dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["wgpu_no_default_features"] }
+wgpu = { version = "30.0", default-features = false, features = ["dx12", "std", "wgsl"] }
+
+[target.'cfg(not(windows))'.dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["glow"] }
 
 # Only to say why the window cannot open.
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]

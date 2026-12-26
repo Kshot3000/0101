@@ -34,6 +34,9 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("Error: {error}");
+            if error.is::<eframe::Error>() {
+                show_problem(&format!("The window cannot open. {error}"));
+            }
             ExitCode::FAILURE
         }
     }
@@ -70,7 +73,7 @@ fn run(mut arguments: impl Iterator<Item = String>) -> Result<(), Error> {
         .with_inner_size(vec2(520.0, 720.0))
         .with_min_inner_size(vec2(400.0, 600.0));
     let native = NativeOptions { viewport, ..NativeOptions::default() };
-    let result = eframe::run_native(
+    eframe::run_native(
         "0101",
         native,
         Box::new(|context| {
@@ -79,11 +82,8 @@ fn run(mut arguments: impl Iterator<Item = String>) -> Result<(), Error> {
             let backend = Backend::start(options, move || ctx.request_repaint());
             Ok(Box::new(App::new(backend)))
         }),
-    );
-    if let Err(error) = &result {
-        show_problem(&format!("The window cannot open. {error}"));
-    }
-    Ok(result?)
+    )?;
+    Ok(())
 }
 
 /// Without a terminal, nobody would see what is printed.

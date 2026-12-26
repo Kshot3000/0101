@@ -276,9 +276,8 @@ def open_window(app, files):
         end = time.monotonic() + 60
         # The window starts the node once it is there.
         while not (files / "local/control.json").exists():
-            if program.poll() is not None or time.monotonic() > end:
-                print("THE WINDOW DID NOT OPEN")
-                return
+            is_waiting = program.poll() is None and time.monotonic() < end
+            assert is_waiting, "the window did not open"
             time.sleep(0.5)
         print("The window opened")
     finally:
