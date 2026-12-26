@@ -28,13 +28,17 @@ pub const MEDIAN_BLOCKS: usize = 61;
 ///
 /// Difficulty falls when a chain is behind schedule. So whoever builds on a
 /// block from hours ago and claims the current time could mine there almost for
-/// free, and make every node check and store tens of thousands of blocks. On
-/// recent branches, the schedule itself allows no more than a factor of about 8.
+/// free, and make every node check and store tens of thousands of blocks.
+///
+/// A block that could be merged in time must never be refused later, or whoever
+/// sees it late would also refuse everything built on it, for good. For such
+/// blocks, the schedule itself allows a factor of about 8, or 16 if almost a
+/// quarter of all blocks are red. So this must not be lower.
 ///
 /// A branch that this refuses could hardly win, since each of its blocks adds so
 /// little work. If it does win elsewhere, the nodes that refused it will soon
 /// overtake it with their own blocks, because those weigh more.
-const MIN_WORK_FRACTION: u64 = 8;
+const MIN_WORK_FRACTION: u64 = 16;
 
 /// Miners may have merged a branch a while ago when it was still recent enough,
 /// so it counts as recent for this many more positions.

@@ -4,7 +4,7 @@
 use primitive_types::U256;
 use zero1_consensus::{
     dag::{BlockDag, Depths, K},
-    headers::{HeaderDag, HeaderError, KeyedPow},
+    headers::{HeaderDag, HeaderError, KeyedPow, MAX_FUTURE_MS},
 };
 use zero1_core::{
     block::{BLOCK_VERSION, BlockHeader},
@@ -244,9 +244,15 @@ fn new_dag(hashes: u64) -> HeaderDag {
 
 /// Mines on one block, whether or not `dag` accepts the result.
 fn mine(dag: &HeaderDag, parent: Hash256, timestamp_ms: u64) -> BlockHeader {
-    let required = dag.requirements(&[parent]).unwrap();
+    merge(dag, vec![parent], timestamp_ms)
+}
+
+/// Like [`mine`] with several parents.
+fn merge(dag: &HeaderDag, mut parents: Vec<Hash256>, timestamp_ms: u64) -> BlockHeader {
+    parents.sort_unstable();
+    let required = dag.requirements(&parents).unwrap();
     let time = required.timestamp(timestamp_ms);
-    let mut block = header(vec![parent], required.target, time);
+    let mut block = header(parents, required.target, time);
     while block.check_quickly(block.target).is_err() {
         block.nonce += 1;
     }
@@ -298,7 +304,7 @@ fn easy_branches_cannot_flood_the_network() {
             }
             parent = block.id();
         }
-        assert!(accepted <= 8 && cost >= accepted * 256 / 8, "{accepted} for {cost} hashes");
+        assert!(accepted <= 16 && cost >= accepted * 256 / 16, "{accepted} for {cost} hashes");
     }
     // What is recent enough to be merged is always accepted, since others may
     // have merged it already.
@@ -341,6 +347,40 @@ fn halves_of_unequal_power_reunite() {
     assert_eq!(weak.dag().selected_tip(), strong.dag().selected_tip());
     let parents = weak.dag().parents_for_new_block();
     assert_eq!(parents, strong.dag().parents_for_new_block());
+}
+
+/// While the network is split, someone gives one half the easiest block that it
+/// may still merge. When the halves meet, that block is too old to be merged by
+/// the other half. If it were refused, so would everything built on it, and the
+/// two would never agree again.
+#[test]
+fn an_easy_block_cannot_keep_two_halves_apart() {
+    let mut ours = new_dag(256);
+    let start = ours.dag().selected_tip();
+    let mut blocks = extend(&mut ours, start, START, 1_000, 5_000);
+    let mut theirs = new_dag(256);
+    for block in &blocks {
+        theirs.add(block, block.timestamp_ms, &FreePow).unwrap();
+    }
+    let (tip, now) = (blocks[4_999].id(), blocks[4_999].timestamp_ms);
+
+    // The first one still has the usual difficulty.
+    let first = mine(&ours, blocks[4_999 - 3_600].id(), now + MAX_FUTURE_MS);
+    ours.add(&first, now, &FreePow).unwrap();
+    let easy = mine(&ours, first.id(), now + MAX_FUTURE_MS);
+    assert!(hashes(&easy) < 256 / 8, "the test needs an easy block");
+    ours.add(&easy, now, &FreePow).unwrap();
+    let merging = merge(&ours, vec![tip, easy.id()], now + 1_000);
+    ours.add(&merging, now + 1_000, &FreePow).unwrap();
+    let later = extend(&mut ours, merging.id(), now + 1_000, 1_000, 1_000);
+    blocks = [vec![first, easy, merging], later].concat();
+
+    extend(&mut theirs, tip, now, 1_000, 900);
+    let now = blocks.last().unwrap().timestamp_ms;
+    for block in &blocks {
+        theirs.add(block, now, &FreePow).unwrap();
+    }
+    assert_eq!(theirs.dag().selected_tip(), ours.dag().selected_tip());
 }
 
 /// Someone works hard on a short chain with a high difficulty and shows it to a

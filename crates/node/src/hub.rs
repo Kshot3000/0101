@@ -28,7 +28,7 @@ use zero1_consensus::{
     state::Change,
 };
 use zero1_core::{
-    block::{BLOCK_VERSION, Block, BlockHeader, Coinbase, tx_root, witness_root},
+    block::{BLOCK_VERSION, Block, BlockHeader, Coinbase, MAX_BLOCK_BYTES, tx_root, witness_root},
     encoding::{Decode, Encode},
     hash::Hash256,
     transaction::Transaction,
@@ -55,6 +55,9 @@ const MAX_AHEAD: usize = 256;
 /// How many of those every node may have, even when others have used up the
 /// limit. Otherwise a few nodes that list made up blocks could hold up the rest.
 const MIN_AHEAD: usize = 32;
+/// How many new blocks of one node can wait for payments. Each may hold up to
+/// 1 MB, and headers are cheap to make up. Any others are fetched whole.
+const MAX_PARTIAL: usize = 8;
 /// How many payments one node is asked for at a time.
 const MAX_ASKED_PAYMENTS: usize = 2_000;
 /// After this time without an answer, another node is asked.
@@ -111,6 +114,8 @@ enum CatchUp {
 }
 
 struct Peer {
+    /// Whether we started the connection. Nobody else chose these nodes.
+    we_called: bool,
     /// Blocks and payments that it has.
     knows: HashSet<Hash256>,
     catch_up: CatchUp,
@@ -125,6 +130,8 @@ struct Peer {
     /// Blocks that it was asked for, and since when it has delivered none.
     owes: HashSet<Hash256>,
     owes_since: u64,
+    /// New blocks that wait for payments from it.
+    partial: HashMap<Hash256, Partial>,
     /// Payments that it was asked for.
     owes_payments: HashSet<Hash256>,
     /// Payments to offer to it.
@@ -156,7 +163,6 @@ pub struct Hub<P> {
     actions: Vec<Action>,
     /// Who was last asked for a block, and when.
     asked: HashMap<Hash256, (PeerId, u64)>,
-    partial: HashMap<Hash256, Partial>,
     /// Blocks that arrived before those they build on.
     early: HashMap<Hash256, (PeerId, Arc<Block>)>,
     /// Blocks not to ask for again.
@@ -186,7 +192,6 @@ impl<P: KeyedPow> Hub<P> {
             peers: BTreeMap::new(),
             actions: Vec::new(),
             asked: HashMap::new(),
-            partial: HashMap::new(),
             early: HashMap::new(),
             refused: HashSet::new(),
             refused_before: HashSet::new(),
@@ -205,9 +210,13 @@ impl<P: KeyedPow> Hub<P> {
 
     /// Whether most connected nodes have nothing more to offer. Before that,
     /// mining would be a waste.
+    ///
+    /// Only the nodes that we called count, if there are any. Otherwise someone
+    /// could call us many times and never finish.
     pub fn is_caught_up(&self) -> bool {
-        let compared = self.peers.values().filter(|peer| peer.compared).count();
-        compared * 2 > self.peers.len()
+        let we_called = self.peers.values().any(|peer| peer.we_called);
+        let peers = || self.peers.values().filter(|peer| peer.we_called == we_called);
+        peers().filter(|peer| peer.compared).count() * 2 > peers().count()
     }
 
     /// What to do now, in this order. Call this after every other call.
@@ -218,8 +227,14 @@ impl<P: KeyedPow> Hub<P> {
         std::mem::take(&mut self.actions)
     }
 
-    pub fn connect(&mut self, id: PeerId, now_ms: u64) -> Result<(), StorageError> {
+    pub fn connect(
+        &mut self,
+        id: PeerId,
+        we_called: bool,
+        now_ms: u64,
+    ) -> Result<(), StorageError> {
         let peer = Peer {
+            we_called,
             knows: HashSet::new(),
             catch_up: CatchUp::Done,
             compared: false,
@@ -228,6 +243,7 @@ impl<P: KeyedPow> Hub<P> {
             listed: VecDeque::new(),
             owes: HashSet::new(),
             owes_since: now_ms,
+            partial: HashMap::new(),
             owes_payments: HashSet::new(),
             offers: Vec::new(),
             got_pool: false,
@@ -423,7 +439,6 @@ impl<P: KeyedPow> Hub<P> {
             Message::Payment(payment) => {
                 let txid = payment.txid();
                 if peer.owes_payments.remove(&txid) && self.pool.get(&txid).is_none() {
-                    self.wanted.remove(&txid);
                     match self.submit_payment(payment)? {
                         // The other node may know a newer block, or have other
                         // fee rules.
@@ -431,7 +446,10 @@ impl<P: KeyedPow> Hub<P> {
                         | Err(PoolError::Known | PoolError::FeeTooLow { .. })
                         | Err(PoolError::Invalid(
                             TxError::MissingInput | TxError::ImmatureCoinbase,
-                        )) => {}
+                        )) => {
+                            self.wanted.remove(&txid);
+                        }
+                        // Others may have the real one, so they are asked next.
                         Err(PoolError::Invalid(_)) => self.expel(id, Reason::BadPayment),
                     }
                 }
@@ -509,10 +527,16 @@ impl<P: KeyedPow> Hub<P> {
         if self.asked.contains_key(&block) {
             return Ok(());
         }
+        let known = || payments.iter().filter_map(|txid| self.pool.get(txid));
+        let bytes: usize = known().map(|payment| payment.to_bytes().len()).sum();
+        if peer.partial.len() >= MAX_PARTIAL || bytes > MAX_BLOCK_BYTES {
+            // Soon it is asked for the whole block.
+            return Ok(());
+        }
         let payments: Vec<_> = payments.iter().map(|txid| self.pool.get(txid).cloned()).collect();
         let missing: Vec<u32> =
             (0..).zip(&payments).filter(|(_, tx)| tx.is_none()).map(|(number, _)| number).collect();
-        self.partial.insert(block, Partial { header, coinbase, payments });
+        peer.partial.insert(block, Partial { header, coinbase, payments });
         if missing.is_empty() {
             return self.complete(id, block, Vec::new(), now_ms);
         }
@@ -529,7 +553,14 @@ impl<P: KeyedPow> Hub<P> {
         rest: Vec<Transaction>,
         now_ms: u64,
     ) -> Result<(), StorageError> {
-        let Some(partial) = self.partial.remove(&block) else { return Ok(()) };
+        let peer = self.peers.get_mut(&id);
+        let Some(partial) = peer.and_then(|peer| peer.partial.remove(&block)) else {
+            return Ok(());
+        };
+        // Another node may have sent the whole block by now.
+        if self.is_settled(&block) || self.early.contains_key(&block) {
+            return Ok(());
+        }
         let mut rest = rest.into_iter();
         let payments: Option<Vec<_>> =
             partial.payments.into_iter().map(|payment| payment.or_else(|| rest.next())).collect();
@@ -554,7 +585,6 @@ impl<P: KeyedPow> Hub<P> {
     ) -> Result<(), StorageError> {
         let id = block.header.id();
         self.asked.remove(&id);
-        self.partial.remove(&id);
         if self.is_settled(&id) {
             return Ok(());
         }

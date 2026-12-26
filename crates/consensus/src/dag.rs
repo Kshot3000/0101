@@ -446,19 +446,17 @@ impl BlockDag {
         Some(self.nodes[*self.index.get(id)?].work)
     }
 
-    /// Whether `ancestor` is `block` or on its selected chain.
-    fn is_on_selected_chain(&self, ancestor: &Hash256, block: &Hash256) -> bool {
-        match (self.index.get(ancestor), self.index.get(block)) {
-            (Some(&ancestor), Some(&block)) => self.is_on_chain_of(ancestor, block),
-            _ => false,
-        }
-    }
-
     /// The last block of the current selected chain on the selected chain of
     /// another block. `None` if it is no longer in memory.
     pub fn fork_of(&self, block: &Hash256) -> Option<Hash256> {
-        let tip = self.selected_tip();
-        self.selected_chain(block).find(|id| self.is_on_selected_chain(id, &tip))
+        let mut at = *self.index.get(block)?;
+        // Once a block is on the current chain, so is everything before it.
+        while !self.is_on_chain_of(at, self.best) {
+            let above = self.above(at)?;
+            let jump = self.nodes[at].jump;
+            at = if self.is_on_chain_of(jump, self.best) { above } else { jump };
+        }
+        Some(self.nodes[at].id)
     }
 
     /// Whether new blocks could still merge a block with these parents, or
