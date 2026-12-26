@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io,
     sync::{LazyLock, Mutex},
 };
@@ -273,13 +273,17 @@ struct Contents {
 
 fn contents(chain: &Chain) -> Contents {
     let read = chain.db.begin_read().unwrap();
-    let mut utxos = BTreeMap::new();
+    let (mut utxos, mut owned) = (BTreeMap::new(), BTreeSet::new());
     for entry in read.open_table(UTXOS).unwrap().iter().unwrap() {
         let (key, value) = entry.unwrap();
         let (outpoint, entry) = decode_utxo(value.value()).unwrap();
         assert_eq!(key.value(), state_key(&outpoint).0);
         utxos.insert(outpoint, format!("{entry:?}"));
+        owned.insert((owner(&entry.output.address), key.value()));
     }
+    // Always checked here, because nothing else would notice a mistake in it.
+    let owners = read.open_table(OWNERS).unwrap();
+    assert!(owners.iter().unwrap().map(|entry| entry.unwrap().0.value()).eq(owned));
     let meta = read.open_table(META).unwrap();
     Contents {
         tip: get_meta(&meta, "tip").unwrap(),
@@ -500,6 +504,44 @@ fn the_state_tree_follows_every_change() {
         }
         assert_eq!(rows(&transaction), updated);
         assert_eq!(updated.is_empty(), known.len() < 2);
+    }
+}
+
+/// A wallet can ask for the coins of an address in parts.
+#[test]
+fn an_address_has_its_coins() {
+    let mut chain = open(&Disk::default()).unwrap();
+    let (ours, theirs) = (KEYS.address(), Seed::from_bytes([9; 32]).derive(0).address());
+    let mut expected = [0, 0];
+    for n in 0..30 {
+        let tip = chain.headers().dag().selected_tip();
+        let mut block = mine(chain.headers(), vec![tip], vec![]);
+        block.coinbase.address = if n % 3 == 0 { theirs } else { ours };
+        block.header.tx_root = tx_root(&block.coinbase, &block.payments);
+        while block.header.check_quickly(block.header.target).is_err() {
+            block.header.nonce += 1;
+        }
+        // The last block is not merged yet, so it has not earned anything.
+        expected[usize::from(n % 3 == 0)] += u64::from(n < 29);
+        add(&mut chain, &block).unwrap();
+    }
+    for (address, count) in [(ours, expected[0]), (theirs, expected[1])] {
+        let all = chain.coins_of(&address, None, 100).unwrap();
+        assert_eq!(all.len() as u64, count);
+        for (outpoint, entry) in &all {
+            assert_eq!(entry.output.address, address);
+            assert_eq!(chain.utxo(outpoint).unwrap().as_ref(), Some(entry));
+        }
+        let mut parts = Vec::new();
+        while parts.len() < all.len() {
+            let after = parts.last().map(|(outpoint, _)| *outpoint);
+            let part = chain.coins_of(&address, after.as_ref(), 4).unwrap();
+            assert!((1..=4).contains(&part.len()));
+            parts.extend(part);
+        }
+        assert_eq!(parts, all);
+        let last = all.last().map(|(outpoint, _)| outpoint);
+        assert_eq!(chain.coins_of(&address, last, 4).unwrap(), []);
     }
 }
 

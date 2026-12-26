@@ -27,13 +27,17 @@ use zero1_core::{
     encoding::Encode,
     hash::Hash256,
     network::Network,
+    transaction::OutPoint,
 };
 use zero1_pool::{Limits, Pool};
 use zero1_storage::{AddError, Chain, StorageError};
 
 use crate::{
     book::{Book, Group, canonical, group},
-    control::{self, PeerStatus, Reply, Request, Status, Template, from_text, to_reply},
+    control::{
+        self, Coin, Coins, MAX_ADDRESSES, MAX_COINS, PeerStatus, Reply, Request, Status, Template,
+        coins_reply, from_text, to_reply,
+    },
     hub::{Action, Hub, PeerId},
     keys::Pow,
     message::Message,
@@ -531,6 +535,12 @@ impl<P: Pow> Node<P> {
                 },
                 Err(error) => Err(error),
             },
+            Request::Coins { addresses, after } => {
+                match self.owners(&addresses, after.as_deref()) {
+                    Ok((owners, after)) => self.coins(&owners, after)?,
+                    Err(error) => Err(error),
+                }
+            }
             Request::Connect { node } => {
                 lock(&self.shared.book).keep(node);
                 to_reply(&())
@@ -561,6 +571,42 @@ impl<P: Pow> Node<P> {
         Ok(Coinbase { address, extra })
     }
 
+    /// Reads whose coins to list and where to go on.
+    fn owners(
+        &self,
+        addresses: &[String],
+        after: Option<&str>,
+    ) -> Result<(Vec<Address>, Option<OutPoint>), String> {
+        if addresses.len() > MAX_ADDRESSES {
+            return Err(format!("there can be at most {MAX_ADDRESSES} addresses"));
+        }
+        let network = self.config.genesis.network();
+        let read = |text: &String| Address::from_text(text, network).map_err(|e| e.to_string());
+        let owners = addresses.iter().map(read).collect::<Result<_, _>>()?;
+        Ok((owners, after.map(|coin| from_text(coin, "coin")).transpose()?))
+    }
+
+    fn coins(
+        &self,
+        owners: &[Address],
+        mut after: Option<OutPoint>,
+    ) -> Result<Reply, StorageError> {
+        let chain = self.hub.chain();
+        let mut all = Coins { position: chain.next_context().position, coins: Vec::new() };
+        for owner in owners {
+            // One more than there is room for shows that there are more.
+            let limit = MAX_COINS + 1 - all.coins.len();
+            let coins = chain.coins_of(owner, after.take().as_ref(), limit)?;
+            all.coins.extend(coins.into_iter().map(|(outpoint, entry)| Coin { outpoint, entry }));
+            if all.coins.len() > MAX_COINS {
+                break;
+            }
+        }
+        let more = all.coins.len() > MAX_COINS;
+        all.coins.truncate(MAX_COINS);
+        Ok(coins_reply(&chain.headers().dag().selected_tip(), &all, more))
+    }
+
     fn status(&self) -> Result<Status, StorageError> {
         let headers = self.hub.chain().headers();
         let next = headers.requirements(&headers.dag().parents_for_new_block());
@@ -575,6 +621,7 @@ impl<P: Pow> Node<P> {
             caught_up: self.hub.is_caught_up(),
             hashes_per_block: work.expect("the target is valid").to_string(),
             waiting_payments: self.hub.pool().len() as u64,
+            min_fee_rate: self.hub.pool().limits().min_rate.0,
             listen: self.listen,
             peers: self
                 .peers

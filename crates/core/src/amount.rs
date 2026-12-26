@@ -1,6 +1,8 @@
 //! Coin amounts, counted in the smallest unit.
 
-use std::fmt;
+use std::{fmt, str::FromStr};
+
+use thiserror::Error;
 
 /// Smallest units in one coin (8 decimal places).
 pub const COIN: u64 = 100_000_000;
@@ -45,6 +47,28 @@ impl fmt::Display for Amount {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
+#[error("not a valid amount. Write it like 12.5, with at most 8 digits after the point")]
+pub struct AmountError;
+
+impl FromStr for Amount {
+    type Err = AmountError;
+
+    /// Reads an amount in coins. Refuses anything unusual, such as "1,000",
+    /// which means one coin to some and a thousand to others.
+    fn from_str(text: &str) -> Result<Self, AmountError> {
+        let (coins, rest) = text.split_once('.').unwrap_or((text, "0"));
+        let is_number = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+        if !is_number(coins) || !is_number(rest) || rest.len() > 8 {
+            return Err(AmountError);
+        }
+        let coins: u64 = coins.parse().map_err(|_| AmountError)?;
+        let rest: u64 = format!("{rest:0<8}").parse().map_err(|_| AmountError)?;
+        let units = coins.checked_mul(COIN).and_then(|units| units.checked_add(rest));
+        units.and_then(Self::from_units).ok_or(AmountError)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -57,6 +81,38 @@ mod tests {
         assert_eq!(MAX_SUPPLY.checked_add(one), None);
         assert_eq!(Amount::ZERO.checked_sub(one), None);
         assert_eq!(Amount::checked_sum([MAX_SUPPLY, one]), None);
+    }
+
+    #[test]
+    fn reads_only_clear_amounts() {
+        let read = |text: &str| text.parse::<Amount>().ok().map(Amount::units);
+        assert_eq!(read("12.5"), Some(1_250_000_000));
+        assert_eq!(read("7"), Some(700_000_000));
+        assert_eq!(read("0.00000001"), Some(1));
+        assert_eq!(read("21000000000"), Some(MAX_SUPPLY.units()));
+        assert_eq!(read(&MAX_SUPPLY.to_string()), Some(MAX_SUPPLY.units()));
+        for text in [
+            "",
+            ".",
+            "1.",
+            ".5",
+            "1,5",
+            "1,000",
+            "-1",
+            "+1",
+            " 1",
+            "1e3",
+            "0x1",
+            "1.2.3",
+            "1.+5",
+            "0.000000001",
+            "21000000000.00000001",
+            "99999999999999999999",
+            "184467440738",
+            "١",
+        ] {
+            assert_eq!(read(text), None, "{text}");
+        }
     }
 
     #[test]

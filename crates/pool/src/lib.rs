@@ -74,8 +74,13 @@ impl FeeRate {
 /// inputs and outputs too. A payment with very many of them uses that up first,
 /// so it counts as if it were larger.
 pub fn room(tx: &Transaction) -> u64 {
-    let coins = tx.inputs.len() + tx.outputs.len();
-    tx.to_bytes().len().max(coins * (MAX_BLOCK_BYTES / MAX_BLOCK_COINS)) as u64
+    room_for(tx.to_bytes().len(), tx.inputs.len() + tx.outputs.len())
+}
+
+/// Like [`room`], for a payment that is not signed yet. `bytes` is its size with
+/// signatures, and `coins` how many inputs and outputs it has.
+pub fn room_for(bytes: usize, coins: usize) -> u64 {
+    bytes.max(coins * (MAX_BLOCK_BYTES / MAX_BLOCK_COINS)) as u64
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
@@ -116,6 +121,10 @@ impl Pool {
             by_rate: BTreeSet::new(),
             bytes: 0,
         }
+    }
+
+    pub fn limits(&self) -> &Limits {
+        &self.limits
     }
 
     pub fn len(&self) -> usize {

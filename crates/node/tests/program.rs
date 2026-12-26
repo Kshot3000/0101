@@ -13,6 +13,7 @@ use std::{
 use tempfile::TempDir;
 use zero1_consensus::{genesis::Genesis, headers::KeyedPow, state::REWARD_INDEX};
 use zero1_core::{
+    address::Address,
     amount::{Amount, COIN},
     block::Block,
     encoding::{Decode, Encode},
@@ -166,6 +167,7 @@ fn nodes_find_each_other_and_agree() {
     }
     let again = c.client.submit_payment(&payment);
     assert!(matches!(again, Err(ClientError::Refused(_))));
+    long_lists_of_coins_are_complete(&mut a.client, &keys, &rewards[1..6]);
 
     // B misses some blocks and catches up. It remembers the others by itself.
     b.stop();
@@ -177,6 +179,57 @@ fn nodes_find_each_other_and_agree() {
     let mut b = Running::start(folders[1].path(), start_ms, &[]);
     wait_for(&mut b.client, "the missed blocks", |s| s.tip == tip);
     [a, b, c].into_iter().for_each(Running::stop);
+}
+
+/// Splits a few rewards into so many coins, at so many addresses, that they do
+/// not fit in one answer.
+fn long_lists_of_coins_are_complete(client: &mut Client, keys: &KeySet, rewards: &[Block]) {
+    let other = |n: usize| {
+        let hash = Hash256(std::array::from_fn(|at| n.to_le_bytes().get(at).copied().unwrap_or(9)));
+        Address::from_key_hashes(&hash, &hash)
+    };
+    let payments: Vec<_> = rewards
+        .iter()
+        .map(|reward| {
+            let amount = Amount::from_units(COIN / 10).unwrap();
+            // One address has more coins than fit in an answer.
+            let place = |n: usize| if n < 430 { 700 } else { 3 * n };
+            let outputs = (0..499).map(|n| TxOutput { amount, address: other(place(n)) });
+            let input = OutPoint { source: reward.header.id(), index: REWARD_INDEX };
+            let mut tx = Transaction::payment(vec![input], outputs.collect());
+            let spent = TxOutput {
+                amount: Amount::from_units(84 * COIN).unwrap(),
+                address: keys.address(),
+            };
+            tx.sign(Network::Local, &[spent], &[keys], KeyChoice::Primary).unwrap();
+            client.submit_payment(&tx).unwrap();
+            tx
+        })
+        .collect();
+    let address = keys.address().to_text(Network::Local);
+    for number in 0..5 {
+        mine(client, &address, 25_000 + number, &FreePow);
+    }
+    let addresses: Vec<_> = (0..1_600).map(other).collect();
+    let found = client.coins(Network::Local, &addresses).unwrap();
+    let mut expected: Vec<_> = payments
+        .iter()
+        .flat_map(|tx| {
+            let source = tx.txid();
+            (0..).zip(&tx.outputs).map(move |(index, output)| (OutPoint { source, index }, *output))
+        })
+        .collect();
+    assert_eq!(found.coins.len(), 5 * 499);
+    let place = |address| addresses.iter().position(|known| *known == address);
+    assert!(found.coins.iter().map(|coin| place(coin.entry.output.address)).is_sorted());
+    let mut coins: Vec<_> =
+        found.coins.iter().map(|coin| (coin.outpoint, coin.entry.output)).collect();
+    coins.sort_by_key(|(outpoint, _)| *outpoint);
+    expected.sort_by_key(|(outpoint, _)| *outpoint);
+    assert_eq!(coins, expected);
+    // Without addresses, there is still a position.
+    let nothing = client.coins(Network::Local, &[]).unwrap();
+    assert_eq!((nothing.position, nothing.coins.len()), (found.position, 0));
 }
 
 #[test]

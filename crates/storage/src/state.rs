@@ -15,7 +15,10 @@ use zero1_core::{
 
 use crate::{
     StorageError,
-    tables::{APPLIED, BLOCKS, META, ROOTS, TREE, UTXOS, decode_utxo, get_meta, set_meta},
+    tables::{
+        APPLIED, BLOCKS, META, OWNERS, Owner, ROOTS, TREE, UTXOS, decode_utxo, get_meta, owner,
+        set_meta,
+    },
     tree::{TreeTable, update_tree},
 };
 
@@ -102,6 +105,7 @@ fn read_utxo(
 pub struct DiskState<'t> {
     meta: Table<'t, &'static str, &'static [u8]>,
     utxos: Bytes<'t>,
+    owners: Table<'t, (Owner, [u8; 32]), ()>,
     tree: TreeTable<'t>,
     applied: Bytes<'t>,
     roots: Table<'t, [u8; 32], [u8; 32]>,
@@ -127,6 +131,7 @@ impl<'t> DiskState<'t> {
             changed: BTreeSet::new(),
             meta,
             utxos: transaction.open_table(UTXOS)?,
+            owners: transaction.open_table(OWNERS)?,
             tree: transaction.open_table(TREE)?,
             applied: transaction.open_table(APPLIED)?,
             roots: transaction.open_table(ROOTS)?,
@@ -154,16 +159,22 @@ impl UtxoStore for DiskState<'_> {
         let value = (outpoint, entry).to_bytes();
         let key = state_key(&outpoint);
         self.changed.insert(key);
-        let result = self.utxos.insert(key.0, value.as_slice());
-        self.failure.catch(result.map(drop).map_err(StorageError::from));
+        let mut insert = || {
+            self.utxos.insert(key.0, value.as_slice())?;
+            self.owners.insert((owner(&entry.output.address), key.0), ())?;
+            Ok(())
+        };
+        self.failure.catch(insert());
     }
 
     fn remove(&mut self, outpoint: &OutPoint) -> Option<UtxoEntry> {
         let key = state_key(outpoint);
         self.changed.insert(key);
-        let mut remove = || match self.utxos.remove(key.0)? {
-            Some(bytes) => Ok(Some(decode_utxo(bytes.value())?.1)),
-            None => Ok(None),
+        let mut remove = || {
+            let Some(bytes) = self.utxos.remove(key.0)? else { return Ok(None) };
+            let entry = decode_utxo(bytes.value())?.1;
+            self.owners.remove((owner(&entry.output.address), key.0))?;
+            Ok(Some(entry))
         };
         self.failure.catch(remove())?
     }

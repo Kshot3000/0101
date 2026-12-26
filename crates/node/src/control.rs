@@ -34,13 +34,23 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use thiserror::Error;
 use zero1_core::{
+    address::Address,
     block::{Block, MAX_BLOCK_BYTES},
-    encoding::{Decode, Encode},
+    encoding::{Decode, DecodeError, Encode, Reader},
     hash::Hash256,
-    transaction::Transaction,
+    network::Network,
+    transaction::{OutPoint, Transaction},
+    utxo::UtxoEntry,
 };
 
 pub const FILE_NAME: &str = "control.json";
+
+/// How many addresses one [`Request::Coins`] can name.
+pub const MAX_ADDRESSES: usize = 1_000;
+/// How many coins one answer lists.
+pub(crate) const MAX_COINS: usize = 2_000;
+/// How often [`Client::coins`] starts again because a new block came between.
+const COINS_TRIES: usize = 20;
 
 /// Room for the largest block in hexadecimal.
 const MAX_LINE: u64 = 2 * MAX_BLOCK_BYTES as u64 + 100_000;
@@ -67,6 +77,14 @@ pub enum Request {
     SubmitPayment {
         payment: String,
     },
+    /// Asks for the unspent coins of up to [`MAX_ADDRESSES`] addresses, in the
+    /// order given. If the answer says that there are `more`, ask again without
+    /// the addresses before that of the last coin, and give that coin in `after`.
+    Coins {
+        addresses: Vec<String>,
+        #[serde(default)]
+        after: Option<String>,
+    },
     /// Connects to another node, and again whenever that connection ends.
     Connect {
         node: SocketAddr,
@@ -91,6 +109,9 @@ pub struct Status {
     /// How many hashes the next block takes on average.
     pub hashes_per_block: String,
     pub waiting_payments: u64,
+    /// The lowest fee that the node accepts, in smallest units for every 1,000
+    /// bytes of a payment.
+    pub min_fee_rate: u64,
     /// Where other nodes can connect.
     pub listen: Option<SocketAddr>,
     pub peers: Vec<PeerStatus>,
@@ -122,6 +143,43 @@ struct TemplateText {
     caught_up: bool,
 }
 
+/// One unspent coin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Coin {
+    pub outpoint: OutPoint,
+    pub entry: UtxoEntry,
+}
+
+impl Encode for Coin {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.outpoint.encode(out);
+        self.entry.encode(out);
+    }
+}
+
+impl Decode for Coin {
+    fn decode(input: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        Ok(Self { outpoint: OutPoint::decode(input)?, entry: UtxoEntry::decode(input)? })
+    }
+}
+
+/// The coins of some addresses at one moment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Coins {
+    /// The position that the next block will have. A coin has existed for this
+    /// minus [`UtxoEntry::created_at`] blocks.
+    pub position: u64,
+    pub coins: Vec<Coin>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct CoinsText {
+    tip: String,
+    position: u64,
+    coins: Vec<String>,
+    more: bool,
+}
+
 /// The answer to a request, or what went wrong.
 pub type Reply = Result<Value, String>;
 
@@ -130,6 +188,12 @@ impl Template {
         let (block, key) = (to_text(&self.block), self.key.to_string());
         to_reply(&TemplateText { block, key, caught_up: self.caught_up })
     }
+}
+
+/// `tip` is the block as of which these are unspent.
+pub(crate) fn coins_reply(tip: &Hash256, coins: &Coins, more: bool) -> Reply {
+    let (tip, position) = (tip.to_string(), coins.position);
+    to_reply(&CoinsText { tip, position, coins: coins.coins.iter().map(to_text).collect(), more })
 }
 
 pub(crate) fn to_reply(value: &impl Serialize) -> Reply {
@@ -273,6 +337,8 @@ pub enum ClientError {
     NotRunning,
     #[error("the connection to the node failed: {0}")]
     Io(#[from] io::Error),
+    #[error("the node adds blocks faster than it can list the coins. Try again later")]
+    Busy,
     #[error("the node sent an answer that cannot be read")]
     Unreadable,
     /// The node's own words.
@@ -327,6 +393,54 @@ impl Client {
     /// Hands in a signed payment and returns its id.
     pub fn submit_payment(&mut self, payment: &Transaction) -> Result<Hash256, ClientError> {
         self.ask_id(Request::SubmitPayment { payment: to_text(payment) })
+    }
+
+    /// Gets the unspent coins of any number of addresses, all as of the same
+    /// block.
+    pub fn coins(&mut self, network: Network, addresses: &[Address]) -> Result<Coins, ClientError> {
+        for _ in 0..COINS_TRIES {
+            if let Some(coins) = self.try_coins(network, addresses)? {
+                return Ok(coins);
+            }
+        }
+        Err(ClientError::Busy)
+    }
+
+    /// `None` if a new block came between two parts of the answer.
+    fn try_coins(
+        &mut self,
+        network: Network,
+        addresses: &[Address],
+    ) -> Result<Option<Coins>, ClientError> {
+        let mut tip = None;
+        let mut all = Coins { position: 0, coins: Vec::new() };
+        // Even without addresses, the answer has the position.
+        let parts = addresses.len().div_ceil(MAX_ADDRESSES).max(1);
+        for part in 0..parts {
+            let left = &addresses[part * MAX_ADDRESSES..];
+            let (mut left, mut after) = (&left[..left.len().min(MAX_ADDRESSES)], None);
+            loop {
+                let texts = left.iter().map(|address| address.to_text(network)).collect();
+                let request = Request::Coins { addresses: texts, after };
+                let answer: CoinsText = self.ask(request)?;
+                if tip.get_or_insert_with(|| answer.tip.clone()) != &answer.tip {
+                    return Ok(None);
+                }
+                all.position = answer.position;
+                for coin in &answer.coins {
+                    let coin: Coin = from_text(coin, "").map_err(|_| ClientError::Unreadable)?;
+                    all.coins.push(coin);
+                }
+                if !answer.more {
+                    break;
+                }
+                let last = all.coins.last().ok_or(ClientError::Unreadable)?;
+                let owner = left.iter().position(|address| *address == last.entry.output.address);
+                left = &left[owner.ok_or(ClientError::Unreadable)?..];
+                after = Some(to_text(&last.outpoint));
+            }
+        }
+        Ok(Some(all))
     }
 
     pub fn connect(&mut self, node: SocketAddr) -> Result<(), ClientError> {

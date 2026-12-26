@@ -15,7 +15,7 @@ mod tests;
 pub use state::DiskView;
 mod tree;
 
-use std::{collections::HashSet, path::Path, sync::Arc};
+use std::{collections::HashSet, ops::Bound, path::Path, sync::Arc};
 
 use redb::{
     Builder, Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, StorageBackend,
@@ -29,9 +29,11 @@ use zero1_consensus::{
     state::{ChainState, Change, StateError},
 };
 use zero1_core::{
+    address::Address,
     block::{Block, BlockError},
     encoding::{Decode, DecodeError, Encode},
     hash::Hash256,
+    state_root::state_key,
     transaction::{OutPoint, Transaction},
     utxo::{UtxoEntry, UtxoView},
     validation::SpendContext,
@@ -40,7 +42,8 @@ use zero1_core::{
 use crate::{
     state::{DiskBlocks, DiskState, Failure},
     tables::{
-        BLOCKS, CHAIN, FORMAT, HEADERS, HISTORY, META, POSITIONS, ROOTS, UTXOS, get_meta, set_meta,
+        BLOCKS, CHAIN, FORMAT, HEADERS, HISTORY, META, OWNERS, POSITIONS, ROOTS, UTXOS,
+        decode_utxo, get_meta, owner, set_meta,
     },
 };
 
@@ -287,6 +290,31 @@ impl Chain {
     /// An unspent output, as seen from the tip.
     pub fn utxo(&self, outpoint: &OutPoint) -> Result<Option<UtxoEntry>, StorageError> {
         self.with_utxos(|utxos| utxos.get(outpoint))
+    }
+
+    /// Unspent outputs of an address as seen from the tip, at most `limit` of
+    /// them. They always come in the same order, and `after` is where an earlier
+    /// call ended.
+    pub fn coins_of(
+        &self,
+        address: &Address,
+        after: Option<&OutPoint>,
+        limit: usize,
+    ) -> Result<Vec<(OutPoint, UtxoEntry)>, StorageError> {
+        let read = self.db.begin_read()?;
+        let (owners, utxos) = (read.open_table(OWNERS)?, read.open_table(UTXOS)?);
+        let owner = owner(address);
+        let start = match after {
+            Some(outpoint) => Bound::Excluded((owner, state_key(outpoint).0)),
+            None => Bound::Included((owner, [0; 32])),
+        };
+        let mut coins = Vec::new();
+        for entry in owners.range((start, Bound::Included((owner, [0xff; 32]))))?.take(limit) {
+            let key = entry?.0.value().1;
+            let missing = StorageError::Damaged("the list of owners is wrong");
+            coins.push(decode_utxo(utxos.get(key)?.ok_or(missing)?.value())?);
+        }
+        Ok(coins)
     }
 
     /// Runs `action` on the unspent outputs as seen from the tip.

@@ -62,7 +62,7 @@ Every signature, address and network connection avoids the elliptic-curve math t
 
 **The backup key is the insurance.** ML-DSA rests on lattice math, which is younger than hash functions. Each address therefore commits to two keys, and the backup adds nothing to a normal payment. If ML-DSA were ever broken, the network could switch it off and owners would move coins with the backup key. That signature is [29,792 bytes](https://openquantumsafe.org/liboqs/algorithms/sig/slh-dsa), acceptable for an emergency but too large for daily use.
 
-The backup has a limit: coins could be stolen between a break and the switch-off. Addresses hide the public key until first use, and wallets will use a new address each time to reduce that exposure.
+The backup has a limit: coins could be stolen between a break and the switch-off. Addresses hide the public key until first use, and the wallet uses a new address each time to reduce that exposure.
 
 **Why not smaller signatures?** FN-DSA signatures are about 666 bytes, but as of April 2026 [NIST had not published the draft standard](https://groups.google.com/a/list.nist.gov/g/pqc-forum/c/1HXzjlMUU6Y/m/HUXz-ml0AQAJ), and signing is [hard to implement safely](https://blog.cloudflare.com/ml-dsa-will-have-to-do/). Addresses carry a version number so new schemes can be added.
 
@@ -86,10 +86,21 @@ Payments should first appear in a block in about one second. Safe settlement tak
 - **Storage.** Permanently full blocks would produce about 32 TB a year. Signatures are 98% of that, so ordinary nodes can drop old ones after checking and keep about 0.6 TB. Archive nodes keep everything for anyone who wants to verify the full history.
 - **Memory.** Once it is up to date, a node keeps the headers of only about the last 17 hours in memory, which is enough to check any new block. In a test with 200,000 blocks this took less than 160 MB. A year of headers would take about 16 GB. Older ones stay on disk for nodes that are catching up.
 - **Surviving a power failure.** A node saves each block, and everything it changes, in one step. After a crash it continues from the last saved block without repairs. With a million unspent coins, saving the changes of a full block took about 0.06 seconds in a test on a 4-core cloud server.
-- **A limit on tiny payments.** The payments of one block can spend and create at most 1,000 coin entries together, and one payment at most 500. Otherwise a block could hold 24,000 tiny ones, which took a full second to save in the same test. Now the worst case took about 0.11 seconds. A block full of ordinary payments needs about 400.
+- **A limit on tiny payments.** The payments of one block can spend and create at most 1,000 coin entries together, and one payment at most 500. Otherwise a block could hold 24,000 tiny ones, which took a full second to save in the same test. Now the worst case takes about 0.13 seconds, including a list of whose coins they are. A block full of ordinary payments needs about 400.
 - **Starting a new node.** Each block states a hash of all unspent coins as they were 68 to 137 minutes earlier. A new node can download the coins from anyone and compare them with that hash instead of replaying years of payments. A miner who states it wrongly is not paid.
 
 Two later steps raise capacity. Payment channels settle small payments off-chain, with only the opening and closing on-chain. Combining signatures into one compact proof is the larger gain, but it is still research, and creating the proofs must not require data-center hardware.
+
+## Wallet
+
+The first wallet is a program for the command line. It asks a node on the same computer about its coins and never shows it a key.
+
+- **24 words bring everything back.** The backup phrase uses the common BIP 39 word list and holds the full 256-bit secret. Every address is derived from it.
+- **A password protects the file.** Each guess takes about 256 MB of memory (Argon2id), which makes trying many passwords at once expensive. The secret is encrypted with XChaCha20-Poly1305. A password is optional.
+- **Finding coins after a loss.** A phrase does not say how many addresses were used, and an emptied address looks like an unused one. A restored wallet therefore stops looking after 100 addresses in a row without coins. When a payment would leave a longer gap, the wallet also pays 0.00000001 coins to one of its own addresses in between, about once every hundred payments. Those markers are never spent.
+- **Paying once.** A signed payment is saved before it is sent. If the node stops, forgets it, or the block with it is replaced, the wallet sends the same payment again and never makes a second one.
+- **Limits.** One payment can spend from about 13 addresses, because each needs a signature of about 7 KB with its key. Someone who is paid at hundreds of addresses first has to join the coins, for which there is a command.
+- **How long to wait.** The wallet marks coins that arrived less than about a minute ago, since very new payments can still be undone.
 
 ## Supply
 

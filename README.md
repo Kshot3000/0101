@@ -33,7 +33,17 @@ There is no public network yet. You can run a private one to try things out:
 cargo run --release -p zero1-node
 ```
 
-It prints the options with which a second node can join. On the same computer, the second one also needs its own `--folder` and `--listen 127.0.0.1:0`. Use `zero1-node status` to see what a node is doing, and `zero1-node --help` for the rest. The wallet and the miner are still to come.
+It prints the options with which a second node can join. On the same computer, the second one also needs its own `--folder` and `--listen 127.0.0.1:0`. Use `zero1-node status` to see what a node is doing, and `zero1-node --help` for the rest. The miner is still to come.
+
+## Use the wallet
+
+The coins of a local network have no value, but the wallet already works with them:
+
+```sh
+cargo run --release -p zero1-wallet -- create
+```
+
+This shows 24 words that bring the wallet back on any computer, and your first address. `zero1-wallet balance` shows your coins, `zero1-wallet send <address> <amount>` pays someone, and `zero1-wallet --help` lists the rest. All but the simplest commands need a running node.
 
 ## License
 
@@ -41,4 +51,4 @@ It prints the options with which a second node can join. On the same computer, t
 
 Unless you say otherwise, any contribution you submit for inclusion is licensed under both, with no extra terms. Every dependency must be open source too, which CI checks.
 
-The bundled copy of [RandomX](crates/randomx/README.md) keeps its own BSD 3-clause license.
+The [words](crates/wallet/src/words.txt) of the backup phrase come from [BIP 39](https://github.com/bitcoin/bips/blob/master/bip-0039.mediawiki) under the MIT license. The bundled copy of [RandomX](crates/randomx/README.md) keeps its own BSD 3-clause license.
