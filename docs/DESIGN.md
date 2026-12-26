@@ -98,7 +98,7 @@ The first wallet is a program for the command line. It asks a node on the same c
 - **24 words bring everything back.** The backup phrase uses the common BIP 39 word list and holds the full 256-bit secret. Every address is derived from it.
 - **A password protects the file.** Each guess takes about 256 MB of memory (Argon2id), which makes trying many passwords at once expensive. The secret is encrypted with XChaCha20-Poly1305. A password is optional.
 - **Finding coins after a loss.** A phrase does not say how many addresses were used, and an emptied address looks like an unused one. A restored wallet therefore stops looking after 100 addresses in a row without coins. When a payment would leave a longer gap, the wallet also pays 0.00000001 coins to one of its own addresses in between, about once every hundred payments. Those markers are never spent.
-- **Paying once.** A signed payment is saved before it is sent. If the node stops, forgets it, or the block with it is replaced, the wallet sends the same payment again and never makes a second one.
+- **Paying once.** A signed payment is saved before it is sent. If the node stops, forgets it, or the block with it is replaced, the wallet sends the same payment again and never makes a second one. If its coins disappear for more than about three minutes, the payment counts as failed and is not sent again.
 - **Limits.** One payment can spend from about 13 addresses, because each needs a signature of about 7 KB with its key. Someone who is paid at hundreds of addresses first has to join the coins, for which there is a command.
 - **How long to wait.** The wallet marks coins that arrived less than about a minute ago, since very new payments can still be undone.
 

@@ -33,7 +33,8 @@ Commands:
   combine                  Join small coins into larger ones.
   phrase                   Show the backup phrase again.
   search                   Look for coins that the wallet does not know about.
-                           Needed only if \"restore\" could not reach a node.
+                           Needed if \"restore\" could not reach a node, or if
+                           the same wallet is used on two computers.
 
 Options:
   --wallet <file>  Where the wallet is. Default: .0101/local-wallet.json in your
@@ -199,6 +200,12 @@ fn warn(view: &View) {
     if view.is_behind {
         println!("The node has not caught up with the others yet, so this may be incomplete.");
     }
+    if view.needs_search {
+        println!(
+            "This wallet is used somewhere else too, or was not fully restored. There may be\n\
+             more coins. Use the command \"search\" to find them."
+        );
+    }
     for (id, why) in &view.refused {
         println!("The node refuses payment {id}: {why}");
     }
@@ -278,7 +285,10 @@ fn history(options: &Options) -> Result<(), Error> {
         let state = match sent.state {
             State::Waiting => "waiting",
             State::Done(_) => "done",
-            State::Failed(_) => "failed, its coins are gone",
+            State::Failed(_) if wallet.is_settled(sent) => "failed, its coins are gone",
+            State::Failed(_) => {
+                "its coins are gone, but may come back. Wait a few minutes before you pay again"
+            }
         };
         let [amount, fee] =
             [sent.amount, sent.fee].map(|units| Amount::from_units(units).unwrap_or_default());

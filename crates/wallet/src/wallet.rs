@@ -44,6 +44,11 @@ const TOLERANCE: u64 = 100;
 /// Coins that arrived fewer blocks ago could still be taken back rather easily.
 const FRESH: u64 = 60;
 
+/// Coins that are gone may come back while the newest blocks are replaced, or
+/// while the node still lacks a few. A payment that has failed for longer than
+/// this is not sent again, because the owner may have paid in another way.
+const SETTLED: u64 = 200;
+
 const VERSION: u32 = 1;
 
 #[derive(Debug, Error)]
@@ -153,6 +158,9 @@ struct Contents {
     genesis: Option<String>,
     /// How far the chain was when last seen.
     position: u64,
+    /// See [`View::needs_search`].
+    #[serde(default)]
+    needs_search: bool,
     sent: Vec<Sent>,
 }
 
@@ -181,6 +189,10 @@ pub struct View {
     pub change: Amount,
     /// Waiting payments that the node refused, and why.
     pub refused: Vec<(String, String)>,
+    /// Whether coins turned up at an address that this wallet never used. Then it
+    /// is used somewhere else too, or was restored while the node lacked blocks,
+    /// and there may be more that only [`Wallet::search`] can find.
+    pub needs_search: bool,
     kept: BTreeSet<usize>,
 }
 
@@ -242,6 +254,7 @@ impl Wallet {
             funded: 0,
             genesis: None,
             position: 0,
+            needs_search: false,
             sent: Vec::new(),
         };
         let mut wallet = Self {
@@ -319,6 +332,12 @@ impl Wallet {
         Ok(to_phrase(&*self.contents.secret.open(password)?))
     }
 
+    /// Whether the state is unlikely to change by itself. If not, it is too early
+    /// to replace a failed payment by another.
+    pub fn is_settled(&self, sent: &Sent) -> bool {
+        !matches!(sent.state, State::Failed(since) if self.contents.position <= since + SETTLED)
+    }
+
     /// All payments, oldest first.
     pub fn sent(&self) -> &[Sent] {
         &self.contents.sent
@@ -364,9 +383,11 @@ impl Wallet {
             let funded = spendable.map(|coin| places[&coin.entry.output.address]);
             let last = funded.chain(view.kept.iter().copied()).max();
             self.contents.funded = last.map_or(0, |last| last + 1);
+            self.contents.needs_search |= self.contents.funded > self.contents.used;
             self.contents.used = self.contents.used.max(self.contents.funded);
             self.save()?;
         }
+        view.needs_search = self.contents.needs_search;
         Ok(view)
     }
 
@@ -390,7 +411,10 @@ impl Wallet {
         let mut refused = Vec::new();
         for (number, payment) in payments {
             let sent = &mut self.contents.sent[number];
-            if payment.inputs.iter().all(|input| unspent.contains(input)) {
+            let left = payment.inputs.iter().filter(|input| unspent.contains(input)).count();
+            let has_failed =
+                matches!(sent.state, State::Failed(since) if found.position > since + SETTLED);
+            if left == payment.inputs.len() && !has_failed {
                 sent.state = State::Waiting;
                 match node.submit_payment(&payment) {
                     Ok(_) => {}
@@ -406,10 +430,18 @@ impl Wallet {
                 .filter(|(_, output)| ours.contains(&output.address))
                 .map(|(index, _)| OutPoint { source: txid, index })
                 .peekable();
-            let took_effect = own.peek().is_none() || own.any(|output| existed.contains(&output));
+            // It spends all of its coins or none.
+            let took_effect = left == 0
+                && match (sent.state, own.peek()) {
+                    // By now, another copy of the wallet may have spent the change.
+                    (State::Done(_), _) => true,
+                    (_, None) => !has_failed,
+                    _ => own.any(|output| existed.contains(&output)),
+                };
             let since = match sent.state {
-                State::Waiting => found.position,
-                State::Done(since) | State::Failed(since) => since,
+                State::Done(since) if took_effect => since,
+                State::Failed(since) if !took_effect => since,
+                _ => found.position,
             };
             sent.state = if took_effect { State::Done(since) } else { State::Failed(since) };
             if found.position > since + KEEP {
@@ -430,6 +462,7 @@ impl Wallet {
             unripe: Vec::new(),
             change: Amount::ZERO,
             refused: Vec::new(),
+            needs_search: false,
             kept: BTreeSet::new(),
         };
         let mut reserved = BTreeSet::new();
@@ -500,7 +533,17 @@ impl Wallet {
         to: Address,
     ) -> Result<String, Error> {
         let Plan { mut payment, spent, amount, fee, uses_next } = plan;
-        let keys = self.keys(&spent.iter().map(|output| output.address).collect())?;
+        // The addresses in the file are not protected by the password. So those
+        // that get change are worked out again, in case someone replaced them.
+        let places = self.places();
+        let outputs = payment.outputs.iter().map(|output| output.address);
+        let mut ours: BTreeSet<_> =
+            outputs.filter(|address| places.contains_key(address)).collect();
+        ours.extend(spent.iter().map(|output| output.address));
+        let keys = self.keys(&ours)?;
+        if !keys.iter().map(KeySet::address).eq(ours) {
+            return Err(Error::Damaged);
+        }
         let keys: Vec<_> = keys.iter().collect();
         payment
             .sign(self.network, &spent, &keys, KeyChoice::Primary)
@@ -544,8 +587,10 @@ impl Wallet {
             }
             Err(error) => return Err(Error::Unconfirmed(error)),
         }
-        if self.prepare(self.contents.used + READY)? {
-            self.save()?;
+        // The payment is made, so an error here must not look as if it was not.
+        // Whatever is missing is worked out again next time.
+        if matches!(self.prepare(self.contents.used + READY), Ok(true)) {
+            let _ = self.save();
         }
         Ok(id)
     }
@@ -568,13 +613,15 @@ impl Wallet {
         mut report: impl FnMut(usize),
     ) -> Result<View, Error> {
         loop {
-            let view = self.update(node)?;
+            let mut view = self.update(node)?;
             if view.is_behind {
                 return Err(Error::Behind);
             }
             report(self.addresses.len());
             let wanted = self.contents.funded + GAP;
             if !self.prepare(wanted)? {
+                (view.needs_search, self.contents.needs_search) = (false, false);
+                self.save()?;
                 return Ok(view);
             }
             self.save()?;

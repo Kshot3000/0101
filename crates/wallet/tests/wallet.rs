@@ -371,6 +371,116 @@ fn two_copies_of_a_wallet_do_not_get_confused() {
     assert_eq!(view.balance(), units(COIN - first.sent()[0].fee));
 }
 
+/// Otherwise the owner might pay a second time.
+#[test]
+fn a_payment_stays_done_when_another_copy_spends_its_change() {
+    let files = Files::new();
+    let (mut first, mut node, nobody) = rich(&files);
+    let id = pay(&mut first, &mut node, &nobody, 100).unwrap();
+    node.mine(&nobody, 2);
+    first.update(&mut node).unwrap();
+    assert!(matches!(state(&first, &id), State::Done(_)));
+
+    let mut second = files.create("copy.json", 1, "");
+    let view = second.update(&mut node).unwrap();
+    let plan = second.plan(&view, Target::PayAll(read(&nobody)), 1).unwrap();
+    second.pay(&mut node, plan, read(&nobody)).unwrap();
+    node.mine(&nobody, 2);
+    assert_eq!(total(&first.update(&mut node).unwrap()), 0);
+    assert!(matches!(state(&first, &id), State::Done(_)));
+}
+
+/// A payment without change leaves no coin that shows whether it took effect.
+#[test]
+fn a_payment_that_lost_some_of_its_coins_has_failed() {
+    let files = Files::new();
+    let mut node = TestNode::new(START);
+    let mut first = files.create("first.json", 1, "");
+    let nobody = files.create("nobody.json", NOBODY, "").new_address().unwrap();
+    for _ in 0..2 {
+        node.mine(&first.new_address().unwrap(), 1);
+    }
+    node.mine(&nobody, COINBASE_MATURITY as usize + 1);
+    let before = node.blocks.len();
+    let mut elsewhere = node.copy(before);
+    let mut second = files.create("second.json", 1, "");
+    let view = second.update(&mut elsewhere).unwrap();
+    let plan = second.plan(&view, Target::PayAll(read(&nobody)), 1).unwrap();
+    let id = second.pay(&mut elsewhere, plan, read(&nobody)).unwrap();
+
+    // The other copy spends only one of the two coins.
+    pay(&mut first, &mut node, &nobody, 10).unwrap();
+    node.mine(&nobody, 2);
+    let view = second.update(&mut node).unwrap();
+    assert!(matches!(state(&second, &id), State::Failed(_)));
+    assert!(!second.is_settled(&second.sent()[0]));
+    // The other coin is free again.
+    assert!(view.balance() > units(84 * COIN));
+
+    // If the coins come back soon, it goes on.
+    let mut rival = node.copy(before);
+    rival.mine(&nobody, 10);
+    second.update(&mut rival).unwrap();
+    assert_eq!(state(&second, &id), State::Waiting);
+    assert_eq!(rival.hub.pool().len(), 1);
+    // Later, the owner may have paid in another way already.
+    second.update(&mut node).unwrap();
+    let mut rival = node.copy(before);
+    rival.mine(&nobody, 500);
+    second.update(&mut rival).unwrap();
+    assert!(matches!(state(&second, &id), State::Failed(_)));
+    assert!(second.is_settled(&second.sent()[0]));
+    assert!(rival.hub.pool().is_empty());
+}
+
+/// Someone who can change the file, but does not know the password, puts in an
+/// address of their own for the change.
+#[test]
+fn change_never_goes_to_a_foreign_address() {
+    let files = Files::new();
+    let mut node = TestNode::new(START);
+    let mut wallet = files.create("wallet.json", 1, "secret");
+    let nobody = files.create("nobody.json", NOBODY, "").new_address().unwrap();
+    node.mine(&wallet.new_address().unwrap(), 1);
+    node.mine(&nobody, COINBASE_MATURITY as usize + 1);
+    let change = wallet.next_address().unwrap().to_text(Network::Local);
+    drop(wallet);
+    let path = files.path("wallet.json");
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(text.contains(&change));
+    let thief = files.create("thief.json", 4, "").new_address().unwrap();
+    fs::write(&path, text.replace(&change, &thief)).unwrap();
+
+    let mut wallet = files.open("wallet.json");
+    wallet.unlock("secret").unwrap();
+    let result = pay(&mut wallet, &mut node, &nobody, 1);
+    assert!(matches!(result, Err(Error::Damaged)), "{result:?}");
+    assert!(wallet.sent().is_empty() && node.hub.pool().is_empty());
+}
+
+/// A wallet was restored while its node still lacked blocks, or is used on two
+/// computers. Then there may be coins that it does not know how to find.
+#[test]
+fn a_wallet_notices_that_it_should_search() {
+    let files = Files::new();
+    let mut node = TestNode::new(START);
+    let mut first = files.create("first.json", 1, "");
+    let mut second = files.create("second.json", 1, "secret");
+    second.search(&mut node, |_| ()).unwrap();
+    for _ in 0..3 {
+        let address = first.new_address().unwrap();
+        node.mine(&address, 2);
+    }
+    assert!(!first.update(&mut node).unwrap().needs_search);
+    assert!(second.update(&mut node).unwrap().needs_search);
+    drop(second);
+    let mut second = files.open("second.json");
+    assert!(second.update(&mut node).unwrap().needs_search);
+    second.unlock("secret").unwrap();
+    assert!(!second.search(&mut node, |_| ()).unwrap().needs_search);
+    assert!(!second.update(&mut node).unwrap().needs_search);
+}
+
 #[test]
 fn a_node_that_knows_less_is_not_believed() {
     let files = Files::new();
