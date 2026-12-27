@@ -5,8 +5,9 @@
 //! others whether they are on the same chain. If one is not, it takes the
 //! headers from that one too, and goes on with the chain that took more work.
 //! Next come the unspent outputs of a block that is about 12 hours old. If the
-//! node that sends them fails, another one goes on. In the end the new chain
-//! replaces the old one, and the node catches up from there as usual.
+//! node that sends them fails, another one goes on. In the end it asks nodes that
+//! it has met since then about their chains too. Then the new chain replaces the
+//! old one, and the node catches up from there as usual.
 //!
 //! If the chain is too short for this, or no other node can help, the node
 //! fetches all blocks instead.
@@ -27,6 +28,10 @@ use crate::message::Message;
 const FAR_BEHIND_MS: u64 = 20 * 60 * 60 * 1_000;
 /// How long to wait for more nodes to compare with.
 const WAIT_MS: u64 = 10_000;
+/// If the tip of a chain is older than this and another node has much more, the
+/// chain ends too early to start from. Whoever sent it is behind, or left out the
+/// rest.
+const STALE_MS: u64 = 2 * 60 * 60 * 1_000;
 /// How many mining hashes to check at a time. Each takes about 20 milliseconds,
 /// and the node cannot do anything else meanwhile.
 const CHECK_AT_ONCE: usize = 4;
@@ -171,6 +176,8 @@ impl<P: KeyedPow> Hub<P> {
                         }
                         break;
                     }
+                    // Soon there may be a node that can help more.
+                    let is_early = !late(join.since, WAIT_MS) && !self.peers.is_empty();
                     let Some(best) = &mut join.best else {
                         // The next connection starts all of this again.
                         if self.peers.is_empty() {
@@ -178,13 +185,12 @@ impl<P: KeyedPow> Hub<P> {
                         }
                         return self.catch_up_as_usual(now_ms);
                     };
-                    if !best.can_start {
-                        return self.catch_up_as_usual(now_ms);
-                    }
-                    if !late(join.since, WAIT_MS) {
+                    if is_early {
                         break;
                     }
-                    if !self.choose_start(&mut best.sync)? {
+                    if !best.is_finished
+                        && (!best.can_start || !self.choose_start(&mut best.sync)?)
+                    {
                         return self.catch_up_as_usual(now_ms);
                     }
                     join.step = Step::Fetch(Fetch::default());
@@ -202,6 +208,13 @@ impl<P: KeyedPow> Hub<P> {
                 Step::Fetch(fetch) => {
                     let best = join.best.as_mut().expect("this is about the best chain");
                     if best.is_finished {
+                        // From now on, the start is final. So this is the last
+                        // moment to hear of a better chain from nodes that came
+                        // later.
+                        if self.next_to_consult(&join.consulted).is_some() {
+                            join.step = Step::Choose;
+                            continue;
+                        }
                         let place = best.place;
                         drop(join);
                         self.replace_chain(place)?;
@@ -338,10 +351,19 @@ impl<P: KeyedPow> Hub<P> {
         match mem::replace(&mut join.step, Step::Choose) {
             Step::Compare { peer, .. } if peer == id => {
                 let best = join.best.as_ref().expect("there is one to compare with");
-                let dag = best.sync.headers().dag();
+                let known = best.sync.headers();
+                let dag = known.dag();
+                let is_ours = best.sync.has_on_chain(&after)?;
+                // It has nothing that is not here.
+                if is_ours && headers.is_empty() && !more {
+                    return Ok(());
+                }
                 let last_final = dag.position(&dag.final_block());
+                let time = known.timestamp(&dag.selected_tip()).unwrap_or(0);
+                // A finished chain may be older, because that took a while.
+                let is_stale = more && !best.is_finished && now_ms.saturating_sub(time) > STALE_MS;
                 // Whatever is not final yet is settled later, as usual.
-                if dag.position(&after) < last_final || !best.sync.has_on_chain(&after)? {
+                if !is_ours || is_stale || dag.position(&after) < last_final {
                     self.fetch_headers(join, id, now_ms)?;
                 }
             }

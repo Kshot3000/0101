@@ -479,6 +479,51 @@ fn liars_and_silent_nodes_are_replaced() {
     }
 }
 
+/// Someone who is behind, or just joining too, must not make others believe that
+/// there is not more.
+#[test]
+fn a_node_that_is_behind_does_not_hold_up_others() {
+    for behind in [chain("short"), File::default()] {
+        let mut world = World::new(None, &[]);
+        for file in [behind, chain("main")] {
+            world.others.push((open(&file), honest));
+            world.connect(world.others.len() - 1);
+        }
+        world.until_joined = true;
+        world.run(60_000);
+        world.others.remove(0);
+        assert!(world.has_joined());
+        assert!(world.ended.is_empty(), "{:?}", world.ended);
+    }
+}
+
+/// The first node may be the only one for a while. What it says is final only
+/// once all others that came later were asked too.
+#[test]
+fn a_late_connection_still_counts() {
+    static HELD: Mutex<Option<Message>> = Mutex::new(None);
+    let hold: Lie = |message| match message {
+        Message::Block(_) => {
+            *HELD.lock().unwrap() = Some(message);
+            None
+        }
+        message => Some(message),
+    };
+    let mut world = World::new(None, &[("rival", hold)]);
+    while HELD.lock().unwrap().is_none() {
+        world.run(100);
+    }
+    world.others.push((open(&chain("main")), honest));
+    world.connect(1);
+    world.others[0].1 = honest;
+    let block = HELD.lock().unwrap().take().unwrap();
+    world.node.receive(0, &block.to_bytes(), world.now).unwrap();
+    world.pass_on();
+    world.run(60_000);
+    assert_eq!(tip(&world.node), tip(&world.others[1].0));
+    assert!(world.has_joined());
+}
+
 #[test]
 fn a_node_that_was_away_for_long_joins_again() {
     // Its own chain is part of the real one.
@@ -509,8 +554,9 @@ fn a_better_connection_starts_a_first_sync() {
     assert!(world.node.joining().is_some());
     world.run(40_000);
     world.assert_same_as(1);
-    world.assert_same_as(0);
-    // It had all blocks up to there, and needs none again.
+    // It started anew, although the first node has nothing to start from. That
+    // one now needs blocks that this node has thrown away.
+    assert!(world.has_joined());
     assert!(world.asked_for_blocks < (LENGTH + 100) as usize);
     // Once is enough: afterwards the others send new payments by themselves.
     assert_eq!(world.asked_for_pool, 2);
