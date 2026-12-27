@@ -674,6 +674,8 @@ fn the_program_survives_being_killed() {
     let tip = a.client.status().unwrap().tip;
     wait_for(&mut b.client, "the blocks", |s| s.tip == tip);
 
+    // It saves new blocks every ten seconds.
+    thread::sleep(Duration::from_secs(20));
     drop(b);
     for number in 10..15 {
         mine(&mut a.client, &address, number, &pow);
@@ -699,6 +701,10 @@ fn the_program_survives_being_killed() {
     assert!(run(&["stop"]).status.success());
     assert!(b.child.wait().unwrap().success());
     assert!(!run(&["status"]).status.success());
+    // When it is told to stop, it saves everything.
+    drop(a);
+    let mut b = Program::start(folders[1].path(), start_ms, None);
+    assert_eq!(b.client.status().unwrap().blocks, 15);
 }
 
 #[test]

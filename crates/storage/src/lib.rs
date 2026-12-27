@@ -29,8 +29,8 @@ pub use state::DiskView;
 use std::{collections::HashSet, io, ops::Bound, path::Path, sync::Arc};
 
 use redb::{
-    Builder, Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, StorageBackend,
-    WriteTransaction, backends::InMemoryBackend,
+    Builder, Database, Durability, ReadableDatabase, ReadableTable, ReadableTableMetadata,
+    StorageBackend, WriteTransaction, backends::InMemoryBackend,
 };
 use thiserror::Error;
 use zero1_consensus::{
@@ -139,6 +139,10 @@ pub struct Chain {
     kept_signatures: Option<u64>,
     /// Set while memory may be ahead of the disk.
     stopped: bool,
+    /// Whether changes reach the disk only with [`Chain::save`].
+    saves_later: bool,
+    /// Whether there are changes for [`Chain::save`].
+    is_unsaved: bool,
 }
 
 impl Chain {
@@ -207,7 +211,15 @@ impl Chain {
         transaction.open_table(SIGNED)?;
         DiskState::open(&transaction, &Failure::default())?;
         transaction.commit()?;
-        Ok(Self { db, genesis, headers, kept_signatures: None, stopped: false })
+        Ok(Self {
+            db,
+            genesis,
+            headers,
+            kept_signatures: None,
+            stopped: false,
+            saves_later: false,
+            is_unsaved: false,
+        })
     }
 
     pub fn genesis(&self) -> &Genesis {
@@ -228,9 +240,31 @@ impl Chain {
         self.kept_signatures = positions;
     }
 
+    /// From now on, blocks are safe on disk only after [`Chain::save`]. If the
+    /// power fails before that, the chain is as it was at the last one.
+    ///
+    /// Several blocks together need fewer writes than one by one, and nobody has
+    /// to wait for the disk before a block can be passed on.
+    pub fn save_later(&mut self) {
+        self.saves_later = true;
+    }
+
+    /// Makes sure that everything is safe on disk. This also happens when the
+    /// chain is dropped.
+    pub fn save(&mut self) -> Result<(), StorageError> {
+        self.check_running()?;
+        if self.is_unsaved {
+            self.stopped = true;
+            begin(&self.db)?.commit()?;
+            self.is_unsaved = false;
+            self.stopped = false;
+        }
+        Ok(())
+    }
+
     /// Checks a block, stores it and moves to the new tip, if there is one. Once
-    /// this returns, the block is safe on disk. `now_ms` is this computer's
-    /// clock.
+    /// this returns, the block is safe on disk, unless [`Chain::save_later`] says
+    /// otherwise. `now_ms` is this computer's clock.
     pub fn add(
         &mut self,
         block: &Block,
@@ -243,7 +277,7 @@ impl Chain {
 
         self.stopped = true;
         self.headers.insert_checked(&block.header)?;
-        let transaction = begin(&self.db)?;
+        let transaction = self.begin()?;
         let id = block.header.id();
         let position = self.headers.dag().position(&id).expect("it was just added");
         put_contents(&transaction, &id, position, block)?;
@@ -256,8 +290,19 @@ impl Chain {
         // catches up.
         snapshot::discard_old(&transaction)?;
         transaction.commit().map_err(StorageError::from)?;
+        self.is_unsaved = self.saves_later;
         self.stopped = false;
         Ok(change)
+    }
+
+    fn begin(&self) -> Result<WriteTransaction, StorageError> {
+        let mut transaction = begin(&self.db)?;
+        if self.saves_later {
+            // This lets the database keep the changes in memory.
+            transaction.set_quick_repair(false);
+            transaction.set_durability(Durability::None).expect("there are no savepoints");
+        }
+        Ok(transaction)
     }
 
     /// Makes old history final, see [`BlockDag::finalize`] for when to do so.
@@ -273,7 +318,7 @@ impl Chain {
         self.stopped = true;
         let block = self.headers.finalize();
         if block != before {
-            let transaction = begin(&self.db)?;
+            let transaction = self.begin()?;
             self.with_state(&transaction, |state, _| {
                 if state.finalize(&block) { Ok(()) } else { Err(StateError::Damaged) }
             })?;
@@ -289,6 +334,7 @@ impl Chain {
                 discard_signatures(&transaction, self.headers.dag(), kept)?;
             }
             transaction.commit()?;
+            self.is_unsaved = self.saves_later;
         }
         self.stopped = false;
         Ok(block)
@@ -468,6 +514,13 @@ impl Chain {
         // reason comes first.
         failure.check()?;
         result.map_err(|_| StorageError::Damaged("the balances do not fit the blocks"))
+    }
+}
+
+impl Drop for Chain {
+    fn drop(&mut self) {
+        // If this fails, the file is still as it was at the last time.
+        let _ = self.save();
     }
 }
 
