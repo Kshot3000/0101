@@ -3,7 +3,8 @@
 
 use eframe::egui::{
     self, Align2, Button, Color32, Context, CornerRadius, FontData, FontDefinitions, FontFamily,
-    FontId, Frame, Margin, Rect, Response, RichText, Sense, Stroke, TextStyle, Ui, Vec2, Visuals,
+    FontId, Frame, Margin, ProgressBar, Rect, Response, RichText, Sense, Stroke, TextStyle, Ui,
+    Vec2, Visuals,
     epaint::text::{FontTweak, VariationCoords},
     pos2, vec2,
 };
@@ -113,6 +114,11 @@ pub fn card<R>(ui: &mut Ui, content: impl FnOnce(&mut Ui) -> R) -> R {
         content(ui)
     });
     result.inner
+}
+
+pub fn progress(ui: &mut Ui, percent: u8) {
+    let bar = ProgressBar::new(f32::from(percent) / 100.0).fill(LEMON).corner_radius(4);
+    ui.add(bar.text(format!("{percent} %")));
 }
 
 /// The name in lit windows, as on the website. They are dark while the computer

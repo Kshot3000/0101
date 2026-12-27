@@ -6,6 +6,7 @@
 
 use std::{
     cell::Cell,
+    net::SocketAddr,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
@@ -13,15 +14,15 @@ use std::{
         mpsc::{self, Receiver, RecvTimeoutError, Sender},
     },
     thread::{self, JoinHandle},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use zero1_consensus::genesis::Genesis;
 use zero1_core::{address::Address, amount::Amount, network::Network};
 use zero1_miner::{Event as MinerEvent, Miner, Mode, Settings};
 use zero1_node::{
-    Config, KEEP_SIGNATURES, MiningKeys, Node,
-    control::{Client, ClientError},
+    Config, Joining, KEEP_SIGNATURES, MiningKeys, Node,
+    control::{Client, ClientError, Status},
     start_time,
 };
 use zero1_wallet::{
@@ -49,6 +50,28 @@ pub struct Options {
     /// Whether mining uses much memory or little. `None` decides by what is free.
     pub mode: Option<Mode>,
     pub threads: usize,
+    /// How to take part in a network with others. Without this, there is only the
+    /// private one of this computer.
+    pub shared: Option<SharedNetwork>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SharedNetwork {
+    pub genesis: Genesis,
+    pub listen: Option<SocketAddr>,
+    pub ask_router: bool,
+    pub connect: Vec<SocketAddr>,
+    pub first_nodes: Vec<String>,
+}
+
+impl Options {
+    pub fn network(&self) -> Network {
+        self.shared.as_ref().map_or(Network::Local, |shared| shared.genesis.network())
+    }
+
+    fn node_folder(&self) -> PathBuf {
+        self.folder.join(self.network().name())
+    }
 }
 
 /// What the window shows.
@@ -70,8 +93,42 @@ pub enum NodeState {
     Running {
         blocks: u64,
         connections: usize,
+        progress: Progress,
+        /// What the router at home said about letting others in.
+        router: Option<String>,
     },
     Failed(String),
+}
+
+/// How far the node is with what the others have.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Progress {
+    /// It has everything, or it is the only one of a private network.
+    UpToDate,
+    NoConnection,
+    /// The first of two steps for a new node. The numbers are percentages.
+    Headers(u8),
+    /// The second one.
+    Coins(u8),
+    /// It was away for a while, or is close to the end.
+    Blocks(u8),
+}
+
+impl Progress {
+    fn new(status: &Status, now_ms: u64) -> Self {
+        // The network aims for one block per second, so nobody has to say how
+        // many there are.
+        let expected = (now_ms.saturating_sub(status.start_ms) / 1_000).max(1);
+        // It is not done as long as this is shown.
+        let percent = |count: u64| (count.saturating_mul(100) / expected).min(99) as u8;
+        match status.joining {
+            _ if status.peers.is_empty() => Self::NoConnection,
+            Some(Joining::Headers(count)) => Self::Headers(percent(count)),
+            Some(Joining::Coins(done)) => Self::Coins(done.min(99)),
+            None if status.caught_up => Self::UpToDate,
+            None => Self::Blocks(percent(status.blocks)),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -118,11 +175,11 @@ pub struct Payment {
     pub amount: Amount,
     pub fee: Amount,
     pub time_ms: u64,
-    pub progress: Progress,
+    pub stage: Stage,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Progress {
+pub enum Stage {
     Waiting,
     Done,
     /// Its coins are gone, but may come back.
@@ -257,13 +314,14 @@ impl Backend {
         let (commands, receiver) = mpsc::channel();
         let (sender, events) = mpsc::channel();
         let node = {
-            let (folder, state) = (options.folder.join("local"), state.clone());
+            let (options, state) = (options.clone(), state.clone());
             let (stop, wake) = (stop.clone(), wake.clone());
-            thread::spawn(move || run_node(&folder, &state, &stop, &wake))
+            thread::spawn(move || run_node(&options, &state, &stop, &wake))
         };
         let keeper = Keeper {
-            path: options.folder.join("local-wallet.json"),
-            node: options.folder.join("local"),
+            network: options.network(),
+            path: options.folder.join(format!("{}-wallet.json", options.network().name())),
+            node: options.node_folder(),
             state: state.clone(),
             events: sender,
             wake: wake.clone(),
@@ -282,6 +340,15 @@ impl Backend {
             stop_mining: Arc::default(),
             threads: vec![node, wallet],
         }
+    }
+
+    pub fn network(&self) -> Network {
+        self.options.network()
+    }
+
+    /// Whether other computers take part.
+    pub fn is_shared(&self) -> bool {
+        self.options.shared.is_some()
     }
 
     pub fn state(&self) -> State {
@@ -312,12 +379,12 @@ impl Backend {
         let mode = self.options.mode;
         let mode = mode.unwrap_or(if Mode::Fast.fits() { Mode::Fast } else { Mode::Light });
         let settings = Settings {
-            node: self.options.folder.join("local"),
+            node: self.options.node_folder(),
             address: purse.address.clone(),
             threads: self.options.threads,
             mode,
-            // So far, the only network is the private one of this computer.
-            alone: true,
+            // Blocks that build on old ones would earn nothing.
+            alone: !self.is_shared(),
         };
         state.mining = Mining::Preparing;
         drop(state);
@@ -355,24 +422,39 @@ impl Drop for Backend {
 
 /// Keeps a node running until `stop` is set. If someone has started one with the
 /// same folder already, that one is used.
-fn run_node(folder: &Path, state: &Shared, stop: &Arc<AtomicBool>, wake: &Wake) {
+fn run_node(options: &Options, state: &Shared, stop: &Arc<AtomicBool>, wake: &Wake) {
+    let folder = options.node_folder();
+    let folder = folder.as_path();
+    let is_shared = options.shared.is_some();
     let is_stopping = || stop.load(Ordering::Relaxed);
     while !is_stopping() {
         if Client::open(folder).is_ok() {
-            watch_node(folder, state, stop, wake);
+            watch_node(folder, is_shared, state, stop, wake);
             continue;
         }
         let start = || -> Result<_, String> {
-            let start_ms = start_time(folder, None).map_err(|error| error.to_string())?;
-            let genesis = Genesis::new(Network::Local, start_ms, "");
+            let shared = match &options.shared {
+                Some(shared) => shared.clone(),
+                None => {
+                    let start_ms = start_time(folder, None).map_err(|error| error.to_string())?;
+                    let genesis = Genesis::new(Network::Local, start_ms, "");
+                    SharedNetwork {
+                        genesis: genesis.map_err(|error| error.to_string())?,
+                        listen: None,
+                        ask_router: false,
+                        connect: Vec::new(),
+                        first_nodes: Vec::new(),
+                    }
+                }
+            };
             let config = Config {
                 folder: folder.to_owned(),
-                genesis: genesis.map_err(|error| error.to_string())?,
-                listen: None,
-                ask_router: false,
+                genesis: shared.genesis,
+                listen: shared.listen,
+                ask_router: shared.ask_router,
                 control_port: 0,
-                connect: Vec::new(),
-                first_nodes: Vec::new(),
+                connect: shared.connect,
+                first_nodes: shared.first_nodes,
                 keep_signatures: Some(KEEP_SIGNATURES),
                 verbose: false,
             };
@@ -386,7 +468,7 @@ fn run_node(folder: &Path, state: &Shared, stop: &Arc<AtomicBool>, wake: &Wake) 
                 let has_ended = has_ended.clone();
                 thread::spawn(move || {
                     while !has_ended.load(Ordering::Relaxed) {
-                        watch_node(&folder, &state, &stop, &wake);
+                        watch_node(&folder, is_shared, &state, &stop, &wake);
                         if stop.load(Ordering::Relaxed) {
                             // If it cannot be reached, it is tried again.
                             let _ = Client::open(&folder).and_then(|mut node| node.stop());
@@ -412,11 +494,21 @@ fn run_node(folder: &Path, state: &Shared, stop: &Arc<AtomicBool>, wake: &Wake) 
 }
 
 /// Shows what the node does until it can no longer be reached or `stop` is set.
-fn watch_node(folder: &Path, state: &Shared, stop: &AtomicBool, wake: &Wake) {
+fn watch_node(folder: &Path, is_shared: bool, state: &Shared, stop: &AtomicBool, wake: &Wake) {
     let Ok(mut client) = Client::open(folder) else { return };
     while !stop.load(Ordering::Relaxed) {
         let Ok(status) = client.status() else { break };
-        let new = NodeState::Running { blocks: status.blocks, connections: status.peers.len() };
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+        let progress = match is_shared {
+            true => Progress::new(&status, now.as_millis() as u64),
+            false => Progress::UpToDate,
+        };
+        let new = NodeState::Running {
+            blocks: status.blocks,
+            connections: status.peers.len(),
+            progress,
+            router: status.router,
+        };
         let mut state = lock(state);
         if state.node != new {
             state.node = new;
@@ -457,6 +549,9 @@ fn mine(settings: Settings, state: &Shared, stop: &AtomicBool, wake: &Wake) -> R
         };
         let result = miner.step(&mut |event| match event {
             MinerEvent::NoNode => pause(Mining::Waiting("Waiting for the node")),
+            MinerEvent::Behind { has_connections: false } => {
+                pause(Mining::Waiting("Waiting for a connection to others"))
+            }
             MinerEvent::Behind { .. } => pause(Mining::Waiting("Waiting for the newest blocks")),
             MinerEvent::NoMemory => {
                 pause(Mining::Waiting("Waiting for other programs to free some memory"))
@@ -539,6 +634,7 @@ fn in_plain_words(error: &WalletError) -> String {
 
 /// Owns the wallet.
 struct Keeper {
+    network: Network,
     path: PathBuf,
     node: PathBuf,
     state: Shared,
@@ -619,11 +715,11 @@ impl Keeper {
             amount: amount(sent.amount),
             fee: amount(sent.fee),
             time_ms: sent.time_ms,
-            progress: match sent.state {
-                SentState::Waiting => Progress::Waiting,
-                SentState::Done(_) => Progress::Done,
-                SentState::Failed(_) if wallet.is_settled(sent) => Progress::Failed,
-                SentState::Failed(_) => Progress::InDoubt,
+            stage: match sent.state {
+                SentState::Waiting => Stage::Waiting,
+                SentState::Done(_) => Stage::Done,
+                SentState::Failed(_) if wallet.is_settled(sent) => Stage::Failed,
+                SentState::Failed(_) => Stage::InDoubt,
             },
         });
         let purse = Purse {
@@ -718,7 +814,7 @@ impl Keeper {
         is_old: bool,
     ) -> Result<Event, Trouble> {
         let mut wallet =
-            Wallet::create(&self.path, Network::Local, secret, password, Cost::default())?;
+            Wallet::create(&self.path, self.network, secret, password, Cost::default())?;
         if !is_old {
             wallet.address()?;
         }
@@ -781,5 +877,52 @@ impl Keeper {
             let _ = wallet.new_address();
         }
         Ok(Event::Paid)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use zero1_node::control::PeerStatus;
+
+    use super::*;
+
+    #[test]
+    fn progress_is_never_said_to_be_complete_too_early() {
+        let status = |joining, blocks, caught_up, connections| {
+            let peer = PeerStatus { node: ([1, 2, 3, 4], 5).into(), outgoing: true };
+            Status {
+                version: String::new(),
+                network: "test".into(),
+                start_ms: 1_000_000,
+                genesis: String::new(),
+                tip: String::new(),
+                blocks,
+                caught_up,
+                joining,
+                hashes_per_block: String::new(),
+                waiting_payments: 0,
+                min_fee_rate: 0,
+                listen: None,
+                router: None,
+                peers: vec![peer; connections],
+                known_nodes: 0,
+            }
+        };
+        // 1,000 blocks after the start.
+        let progress = |status| Progress::new(&status, 2_000_000);
+        let headers = |count| status(Some(Joining::Headers(count)), 0, false, 1);
+        assert_eq!(progress(headers(0)), Progress::Headers(0));
+        assert_eq!(progress(headers(500)), Progress::Headers(50));
+        assert_eq!(progress(headers(5_000)), Progress::Headers(99));
+        assert_eq!(progress(headers(u64::MAX)), Progress::Headers(99));
+        let coins = |percent| status(Some(Joining::Coins(percent)), 0, true, 1);
+        assert_eq!(progress(coins(7)), Progress::Coins(7));
+        assert_eq!(progress(coins(100)), Progress::Coins(99));
+        assert_eq!(progress(status(None, 250, false, 1)), Progress::Blocks(25));
+        assert_eq!(progress(status(None, 250, true, 1)), Progress::UpToDate);
+        assert_eq!(progress(status(None, 250, true, 0)), Progress::NoConnection);
+        assert_eq!(progress(status(Some(Joining::Coins(1)), 0, true, 0)), Progress::NoConnection);
+        // The clock of this computer may be wrong.
+        assert_eq!(Progress::new(&status(None, 0, false, 1), 0), Progress::Blocks(0));
     }
 }

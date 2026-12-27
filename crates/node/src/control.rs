@@ -43,6 +43,8 @@ use zero1_core::{
     utxo::UtxoEntry,
 };
 
+use crate::hub::Joining;
+
 pub const FILE_NAME: &str = "control.json";
 
 /// How many addresses one [`Request::Coins`] can name.
@@ -106,6 +108,8 @@ pub struct Status {
     /// Whether there is nothing left to fetch from other nodes. A node without
     /// connections cannot know.
     pub caught_up: bool,
+    /// How far the first sync is, during one. `blocks` does not grow until it ends.
+    pub joining: Option<Joining>,
     /// How many hashes the next block takes on average.
     pub hashes_per_block: String,
     pub waiting_payments: u64,

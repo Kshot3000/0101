@@ -859,6 +859,7 @@ impl<P: Pow> Node<P> {
             tip: headers.dag().selected_tip().to_string(),
             blocks: self.hub.chain().block_count()?,
             caught_up: self.hub.is_caught_up(),
+            joining: self.hub.joining(),
             hashes_per_block: work.expect("the target is valid").to_string(),
             waiting_payments: self.hub.pool().len() as u64,
             min_fee_rate: self.hub.pool().limits().min_rate.0,
