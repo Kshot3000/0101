@@ -104,6 +104,7 @@ impl NodeLink for TestNode {
             tip: String::new(),
             blocks: self.blocks.len() as u64,
             caught_up: false,
+            joining: None,
             hashes_per_block: String::new(),
             waiting_payments: self.hub.pool().len() as u64,
             min_fee_rate: self.hub.pool().limits().min_rate.0,

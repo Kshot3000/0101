@@ -11,21 +11,36 @@ use eframe::{
 };
 use zero1_app::{
     App,
-    backend::{Backend, Options},
+    backend::{Backend, Options, SharedNetwork},
     look,
 };
+use zero1_consensus::genesis::Genesis;
+use zero1_core::network::Network;
 use zero1_miner::{Mode, cores};
+use zero1_node::{default_listen, first_nodes, network_option};
 
 const HELP: &str = "\
-Opens a window that runs a 0101 node, keeps a wallet and mines. There is no
-public network yet, only a private one on this computer to try things out.
+Opens a window that runs a 0101 node, keeps a wallet and mines. It joins the
+public test network once that has started. Until then, there is only a private
+network on this computer to try things out.
 
 Usage: zero1 [options]
 
 Options:
   --folder <path>  Where to keep all files. Default: .0101 in your home folder.
   --light          Mine with 0.3 GB of memory instead of 2.1 GB, which is more
-                   than ten times slower.";
+                   than ten times slower.
+  --network <name> \"local\" for the private network, or \"test\" for the public
+                   test network.
+
+To rehearse the test network with \"--network test\" and a --folder of its own:
+  --start <time>   When it started, as the first node prints it.
+  --listen <address>
+                   Where others can connect. Default: 0.0.0.0:10102.
+  --connect <node> Stay connected to this node, such as 192.168.1.5:10102.";
+
+const NOT_STARTED: &str = "the public test network has not started yet. \
+    Watch https://github.com/Kshot3000/0101 for the date, and get the newest version then";
 
 type Error = Box<dyn std::error::Error>;
 
@@ -43,8 +58,10 @@ fn main() -> ExitCode {
 }
 
 fn run(mut arguments: impl Iterator<Item = String>) -> Result<(), Error> {
-    let (mut folder, mut mode) = (None, None);
+    let (mut folder, mut mode, mut network, mut start) = (None, None, None, None);
+    let (mut listen, mut connect) = (default_listen(Network::Test), Vec::new());
     while let Some(argument) = arguments.next() {
+        let mut value = || arguments.next().ok_or(format!("{argument} needs a value"));
         match argument.as_str() {
             "--help" | "-h" | "help" => {
                 println!("{HELP}");
@@ -55,17 +72,40 @@ fn run(mut arguments: impl Iterator<Item = String>) -> Result<(), Error> {
                 return Ok(());
             }
             "--folder" => {
-                folder = Some(PathBuf::from(arguments.next().ok_or("--folder needs a value")?));
+                folder = Some(PathBuf::from(value()?));
             }
             "--light" => mode = Some(Mode::Light),
+            "--network" => network = Some(network_option(&value()?)?),
+            "--start" => start = Some(value()?.parse::<u64>()?),
+            "--listen" => listen = value()?.parse()?,
+            "--connect" => connect.push(value()?.parse()?),
             other => return Err(format!("{other} is not known. Try --help").into()),
         }
     }
+    let shared = match (network, start) {
+        (Some(Network::Test), Some(_)) if folder.is_none() => {
+            return Err("a rehearsal of the test network needs a --folder of its own".into());
+        }
+        (Some(Network::Test), Some(start)) => {
+            Some((Genesis::new(Network::Test, start, "rehearsal")?, false))
+        }
+        (_, Some(_)) => return Err("--start is only for \"--network test\"".into()),
+        (Some(Network::Local), None) => None,
+        (Some(_), None) => Some((Genesis::test_network().ok_or(NOT_STARTED)?, true)),
+        (None, None) => Genesis::test_network().map(|genesis| (genesis, true)),
+    };
+    let shared = shared.map(|(genesis, is_public)| SharedNetwork {
+        listen: Some(listen),
+        ask_router: is_public,
+        first_nodes: if is_public { first_nodes(genesis.network()) } else { Vec::new() },
+        genesis,
+        connect,
+    });
     let folder = match folder {
         Some(folder) => folder,
         None => env::home_dir().ok_or("use --folder to say where to keep files")?.join(".0101"),
     };
-    let options = Options { folder, mode, threads: cores() };
+    let options = Options { folder, mode, threads: cores(), shared };
 
     let viewport = ViewportBuilder::default()
         .with_title("0101")

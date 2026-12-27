@@ -2,8 +2,13 @@
 
 use std::{
     fs,
+    io::{BufRead, BufReader, Write},
+    net::TcpListener,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -15,15 +20,19 @@ use egui_kittest::{
 use tempfile::TempDir;
 use zero1_app::{
     App,
-    backend::{Backend, Options, WalletState},
+    backend::{Backend, Options, SharedNetwork, WalletState},
     look,
 };
 use zero1_consensus::{genesis::Genesis, headers::KeyedPow};
 use zero1_core::{
     address::Address, hash::Hash256, keys::Seed, network::Network, validation::COINBASE_MATURITY,
 };
-use zero1_miner::Mode;
-use zero1_node::{Config, Node, Pow, control::Client, start_time};
+use zero1_miner::{Event, Miner, Mode, Settings};
+use zero1_node::{
+    Config, Joining, MiningKeys, Node, Pow,
+    control::{Client, FILE_NAME, PeerStatus, Status},
+    start_time,
+};
 
 /// A mining hash that costs nothing.
 struct FreePow;
@@ -60,7 +69,12 @@ struct Window {
 
 impl Window {
     fn open(folder: &Path) -> Self {
-        let options = Options { folder: folder.to_owned(), mode: Some(Mode::Light), threads: 2 };
+        Self::open_in(folder, None)
+    }
+
+    fn open_in(folder: &Path, shared: Option<SharedNetwork>) -> Self {
+        let folder = folder.to_owned();
+        let options = Options { folder, mode: Some(Mode::Light), threads: 2, shared };
         let app = App::new(Backend::start(options, || {}));
         let mut harness = Harness::builder()
             .with_size([520.0, 1_400.0])
@@ -74,7 +88,7 @@ impl Window {
         self.harness.query_all_by_label_contains(text).next().is_some()
     }
 
-    fn wait_for(&mut self, what: &str, is_done: impl Fn(&Self) -> bool) {
+    fn wait_for(&mut self, what: &str, mut is_done: impl FnMut(&Self) -> bool) {
         let start = Instant::now();
         while !is_done(self) {
             assert!(start.elapsed() < Duration::from_secs(60), "{what}: {:?}", self.texts());
@@ -379,4 +393,157 @@ fn the_window_mines_with_its_own_node() {
     window.wait_to_see("more were mined");
     let blocks_now = Client::open(&local).unwrap().status().unwrap().blocks;
     assert!(blocks_now >= blocks);
+}
+
+#[test]
+fn the_window_joins_others() {
+    let folders = [(); 2].map(|()| TempDir::new().unwrap());
+    // The rules of a local network make mining easy.
+    let genesis = Genesis::new(Network::Local, old_start(), "").unwrap();
+    let config = Config {
+        folder: folders[0].path().to_owned(),
+        genesis: genesis.clone(),
+        listen: Some(([127, 0, 0, 1], 0).into()),
+        ask_router: false,
+        control_port: 0,
+        connect: Vec::new(),
+        first_nodes: Vec::new(),
+        keep_signatures: None,
+        verbose: false,
+    };
+    let node = Node::start(config, MiningKeys::default()).unwrap();
+    let other = node.listen().unwrap();
+    let node = thread::spawn(move || node.run());
+    let friend = Seed::from_bytes([9; 32]).derive(0).address().to_text(Network::Local);
+    let settings = Settings {
+        node: folders[0].path().to_owned(),
+        address: friend,
+        threads: 2,
+        mode: Mode::Light,
+        alone: true,
+    };
+    let mut miner = Miner::new(settings).unwrap();
+    let mut found = 0;
+    while found < 3 {
+        miner.step(&mut |event| found += u64::from(matches!(event, Event::Found(_)))).unwrap();
+    }
+    drop(miner);
+    let mut client = Client::open(folders[0].path()).unwrap();
+    let blocks = client.status().unwrap().blocks;
+
+    let shared = SharedNetwork {
+        genesis,
+        listen: Some(([127, 0, 0, 1], 0).into()),
+        ask_router: false,
+        connect: vec![other],
+        first_nodes: Vec::new(),
+    };
+    let mut window = Window::open_in(folders[1].path(), Some(shared));
+    window.wait_to_see("This is the test network");
+    window.create_wallet("");
+    window.wait_to_see(&format!("{blocks} blocks, 1 connection"));
+    window.wait_for("the end", |window| !window.sees("Joining the network"));
+    assert!(window.sees("This network is for testing."));
+    window.press("More");
+    assert!(window.sees("Connected to 1 other computer."));
+    window.press("Home");
+
+    // What is mined here arrives there.
+    window.press("Start mining");
+    window.wait_to_see("found");
+    window.wait_for("the block", |_| client.status().unwrap().blocks > blocks);
+
+    // Without the others, mining would be a waste.
+    client.stop().unwrap();
+    node.join().unwrap().unwrap();
+    window.wait_to_see("Looking for other computers");
+    window.wait_to_see("Waiting for a connection to others");
+    assert!(window.sees("0 connections"));
+}
+
+/// Stands for a node without any coins that says whatever a test wants.
+fn pretend_node(folder: &Path, status: Arc<Mutex<Status>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    fs::create_dir_all(folder).unwrap();
+    let file = format!("{{\"port\":{port},\"secret\":\"\"}}");
+    fs::write(folder.join(FILE_NAME), file).unwrap();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let (mut stream, status) = (stream.unwrap(), status.clone());
+            thread::spawn(move || {
+                let reader = BufReader::new(stream.try_clone().unwrap());
+                for line in reader.lines().map_while(Result::ok) {
+                    let answer = if line.contains("\"coins\"") {
+                        r#"{"tip":"","position":0,"coins":[],"more":false}"#.to_owned()
+                    } else {
+                        serde_json::to_string(&*status.lock().unwrap()).unwrap()
+                    };
+                    if writeln!(stream, "{{\"ok\":{answer}}}").is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn a_first_sync_shows_how_far_it_is() {
+    let folder = TempDir::new().unwrap();
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
+    let genesis = Genesis::new(Network::Test, now - 10_000_000_000, "").unwrap();
+    let status = Arc::new(Mutex::new(Status {
+        version: String::new(),
+        network: "test".into(),
+        start_ms: genesis.block().header.timestamp_ms,
+        genesis: genesis.id().to_string(),
+        tip: genesis.id().to_string(),
+        blocks: 0,
+        caught_up: false,
+        joining: Some(Joining::Headers(4_250_000)),
+        hashes_per_block: "1".into(),
+        waiting_payments: 0,
+        min_fee_rate: 1,
+        listen: None,
+        router: Some("no router answered".into()),
+        peers: vec![PeerStatus { node: ([1, 2, 3, 4], 5).into(), outgoing: true }; 2],
+        known_nodes: 2,
+    }));
+    pretend_node(&folder.path().join("test"), status.clone());
+    let shared = SharedNetwork {
+        genesis,
+        listen: None,
+        ask_router: false,
+        connect: Vec::new(),
+        first_nodes: Vec::new(),
+    };
+    let mut window = Window::open_in(folder.path(), Some(shared));
+    window.create_wallet("");
+    assert!(folder.path().join("test-wallet.json").exists());
+    window.wait_to_see("Step 1 of 2");
+    window.wait_to_see("42 %");
+    status.lock().unwrap().joining = Some(Joining::Coins(60));
+    window.wait_to_see("Step 2 of 2");
+    window.wait_to_see("60 %");
+    // Not "0 coins", which would frighten people.
+    window.wait_for("the coins", |window| {
+        let state = window.harness.state().backend().state();
+        matches!(state.wallet, WalletState::Open(purse) if purse.funds.is_some())
+    });
+    window.harness.run_steps(2);
+    assert!(window.sees("Counting") && !window.sees("0 coins"));
+    window.press("More");
+    assert!(window.sees("Connected to 2 other computers."));
+    assert!(window.sees("Your router: no router answered."));
+    window.press("Home");
+    {
+        let mut status = status.lock().unwrap();
+        (status.joining, status.blocks) = (None, 9_900_000);
+    }
+    window.wait_to_see("Fetching the newest blocks.");
+    window.wait_to_see("0 coins");
+    status.lock().unwrap().caught_up = true;
+    window.wait_for("the end", |window| !window.sees("Joining the network"));
+    window.wait_to_see("9,900,000 blocks, 2 connections");
 }

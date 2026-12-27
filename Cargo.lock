@@ -4774,6 +4774,7 @@ dependencies = [
  "eframe",
  "egui_kittest",
  "rfd",
+ "serde_json",
  "tempfile",
  "wgpu",
  "zero1-consensus",

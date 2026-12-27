@@ -5,8 +5,8 @@ use std::{env, net::SocketAddr, path::PathBuf, process::ExitCode};
 use zero1_consensus::genesis::Genesis;
 use zero1_core::network::Network;
 use zero1_node::{
-    Config, KEEP_SIGNATURES, MiningKeys, Node, control::Client, first_nodes, network_option,
-    node_folder, start_time,
+    Config, KEEP_SIGNATURES, MiningKeys, Node, control::Client, default_listen, first_nodes,
+    network_option, node_folder, start_time,
 };
 
 const HELP: &str = "\
@@ -138,10 +138,7 @@ fn run(mut arguments: impl Iterator<Item = String>) -> Result<(), Error> {
                 _ => Genesis::new(network, start_time(&folder, start)?, "")?,
             };
             let start_ms = genesis.block().header.timestamp_ms;
-            let listen = listen.unwrap_or(Some(match network {
-                Network::Local => ([127, 0, 0, 1], 10_101).into(),
-                _ => ([0, 0, 0, 0], 10_102).into(),
-            }));
+            let listen = listen.unwrap_or(Some(default_listen(network)));
             let config = Config {
                 folder,
                 genesis,

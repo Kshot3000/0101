@@ -9,14 +9,14 @@ use eframe::egui::{
     CentralPanel, Context, Frame, Grid, Id, Key, Margin, Modal, Panel, RichText, ScrollArea,
     TextEdit, Ui, vec2,
 };
-use zero1_core::{address::Address, amount::Amount, network::Network};
+use zero1_core::{address::Address, amount::Amount};
 use zero1_miner::duration;
 use zero1_wallet::{from_phrase, new_secret, to_phrase};
 use zeroize::Zeroizing;
 
 use crate::{
     backend::{
-        Backend, Command, Event, Mining, NodeState, Payment, Progress, Purse, Quote, State,
+        Backend, Command, Event, Mining, NodeState, Payment, Progress, Purse, Quote, Stage, State,
         WalletState,
     },
     look,
@@ -168,11 +168,18 @@ impl App {
                     let line = |ui: &mut Ui, text: String| {
                         ui.label(RichText::new(text).color(look::PEACH).size(15.0));
                     };
-                    line(ui, "Private test network".into());
+                    let is_shared = self.backend.is_shared();
+                    let name = if is_shared { "Test network" } else { "Private test network" };
+                    line(ui, name.into());
                     match &state.node {
                         NodeState::Starting => line(ui, "Starting the node".into()),
-                        NodeState::Running { blocks, .. } => {
-                            line(ui, format!("{} blocks", grouped(*blocks)));
+                        NodeState::Running { blocks, connections, .. } => {
+                            let mut text = format!("{} blocks", grouped(*blocks));
+                            if is_shared {
+                                let plural = if *connections == 1 { "" } else { "s" };
+                                text += &format!(", {connections} connection{plural}");
+                            }
+                            line(ui, text);
                         }
                         NodeState::Failed(why) => line(ui, format!("The node cannot run: {why}")),
                     }
@@ -203,7 +210,7 @@ impl App {
     fn show_setup(&mut self, ui: &mut Ui, state: &State) {
         let is_free = state.working.is_none();
         let next = match &mut self.setup {
-            Setup::Welcome => show_welcome(ui),
+            Setup::Welcome => show_welcome(ui, self.backend.is_shared()),
             Setup::Words { secret, phrase } => show_words(ui, secret, phrase),
             Setup::Check { secret, phrase, answers, problem } => {
                 show_check(ui, secret, phrase, answers, problem)
@@ -233,12 +240,20 @@ impl App {
     // The places to go to.
 
     fn show_home(&mut self, ui: &mut Ui, state: &State, purse: &Purse) {
+        let mut funds = purse.funds;
+        if let NodeState::Running { progress, .. } = &state.node {
+            show_progress(ui, *progress);
+            if matches!(progress, Progress::Headers(_) | Progress::Coins(_)) {
+                // Nothing is known yet, and "0 coins" would frighten people.
+                funds = None;
+            }
+        }
         look::card(ui, |ui| {
             look::quiet(ui, "You have");
-            let coins = purse.funds.map(|funds| format!("{} coins", in_coins(funds.spendable)));
+            let coins = funds.map(|funds| format!("{} coins", in_coins(funds.spendable)));
             let coins = coins.unwrap_or("Counting".into());
             ui.label(RichText::new(coins).size(36.0).family(look::bold()));
-            if let Some(funds) = purse.funds {
+            if let Some(funds) = funds {
                 for (amount, meaning) in [
                     (funds.fresh, "of these arrived less than a minute ago"),
                     (funds.change, "more are change of a payment on its way"),
@@ -259,8 +274,12 @@ impl App {
         look::card(ui, |ui| self.show_mining(ui, state));
         look::quiet(
             ui,
-            "There is no public network yet. These coins exist only on this computer, to try \
-             things out, and have no value.",
+            if self.backend.is_shared() {
+                "This network is for testing. Its coins have no value."
+            } else {
+                "This is a private network. These coins exist only on this computer, to try \
+                 things out, and have no value."
+            },
         );
     }
 
@@ -357,7 +376,7 @@ impl App {
         if to.is_empty() {
             return Err("Enter the address of whoever gets the coins.".into());
         }
-        let to = Address::from_text(&to, Network::Local)
+        let to = Address::from_text(&to, self.backend.network())
             .map_err(|error| format!("This address cannot be used: {error}."))?;
         let amount = if self.everything {
             None
@@ -421,6 +440,21 @@ impl App {
                 self.backend.send(Command::Combine);
             }
         });
+        if let NodeState::Running { connections, router, .. } = &state.node
+            && self.backend.is_shared()
+        {
+            look::card(ui, |ui| {
+                look::heading(ui, "Connections");
+                ui.label(match connections {
+                    0 => "Not connected to other computers yet.".into(),
+                    1 => "Connected to 1 other computer.".into(),
+                    count => format!("Connected to {count} other computers."),
+                });
+                if let Some(router) = router {
+                    look::quiet(ui, format!("Your router: {router}."));
+                }
+            });
+        }
         look::quiet(
             ui,
             format!(
@@ -517,6 +551,26 @@ fn choose(ui: &mut Ui, text: &str, is_ready: bool, has_entered: bool) -> Option<
     .inner
 }
 
+/// Says what is missing before coins can be seen, sent and mined.
+fn show_progress(ui: &mut Ui, progress: Progress) {
+    let (what, percent) = match progress {
+        Progress::UpToDate => return,
+        Progress::NoConnection => ("Looking for other computers of the network.", None),
+        Progress::Headers(percent) => ("Step 1 of 2: checking the history.", Some(percent)),
+        Progress::Coins(percent) => ("Step 2 of 2: fetching who owns what.", Some(percent)),
+        Progress::Blocks(percent) => ("Fetching the newest blocks.", Some(percent)),
+    };
+    look::card(ui, |ui| {
+        look::heading(ui, "Joining the network");
+        ui.label(what);
+        match percent {
+            Some(percent) => look::progress(ui, percent),
+            None => _ = ui.spinner(),
+        }
+        look::quiet(ui, "Your coins and mining have to wait until this is done.");
+    });
+}
+
 fn show_working(ui: &mut Ui, state: &State) {
     if let Some(what) = &state.working {
         ui.horizontal(|ui| {
@@ -526,7 +580,7 @@ fn show_working(ui: &mut Ui, state: &State) {
     }
 }
 
-fn show_welcome(ui: &mut Ui) -> Option<Setup> {
+fn show_welcome(ui: &mut Ui, is_shared: bool) -> Option<Setup> {
     let mut next = None;
     look::card(ui, |ui| {
         look::heading(ui, "Welcome to 0101");
@@ -536,8 +590,13 @@ fn show_welcome(ui: &mut Ui) -> Option<Setup> {
         );
         look::quiet(
             ui,
-            "There is no public network yet. For now, you try it out on a private one that \
-             exists only on this computer. Its coins have no value.",
+            if is_shared {
+                "This is the test network, where people try 0101 out together. Its coins have \
+                 no value."
+            } else {
+                "For now, you try it out on a private network that exists only on this \
+                 computer. Its coins have no value."
+            },
         );
         if look::main_button(ui, "Make a new wallet", true).clicked()
             && let Ok(secret) = new_secret()
@@ -733,11 +792,11 @@ fn show_quote(ui: &mut Ui, quote: &Quote) {
 
 fn show_payment(ui: &mut Ui, payment: &Payment) {
     ui.separator();
-    let progress = match payment.progress {
-        Progress::Waiting => "Waiting to be mined",
-        Progress::Done => "Done",
-        Progress::Failed => "Failed, its coins are gone",
-        Progress::InDoubt => {
+    let progress = match payment.stage {
+        Stage::Waiting => "Waiting to be mined",
+        Stage::Done => "Done",
+        Stage::Failed => "Failed, its coins are gone",
+        Stage::InDoubt => {
             "Its coins are gone, but may come back. Wait a few minutes before you pay again"
         }
     };

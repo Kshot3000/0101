@@ -19,6 +19,7 @@
 
 use std::{collections::HashSet, mem};
 
+use serde::{Deserialize, Serialize};
 use zero1_consensus::headers::{HeaderError, KeyedPow, states_true_hash};
 use zero1_core::{block::BlockHeader, encoding::Encode, hash::Hash256, state_root::PARTS};
 use zero1_pool::Pool;
@@ -66,7 +67,8 @@ pub trait ChainFiles: Send {
 }
 
 /// How far a first sync is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Joining {
     /// Fetches and checks headers. So many are here.
     Headers(u64),

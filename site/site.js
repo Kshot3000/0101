@@ -352,7 +352,7 @@ None of this starts one. Its coins will have no value.
 - [x] A test network setting for the node, the wallet and the miner, with files of its own. Until the start is announced, the node says so instead of running
 - [x] Finding the first nodes without typing an address: a built-in list, tried only when no other node can be reached. It is empty until there are first nodes
 - [x] Taking connections at home: ask the router to let them in, and make room for new nodes when all places are taken
-- [ ] The test network in the program with a window: join others, share blocks, and show how far the first sync is
+- [x] The test network in the program with a window: join others, share blocks, and show how far the first sync is
 - [ ] Dress rehearsal on one computer: many real nodes with the delays and bandwidth of home connections, and full blocks for hours
 - [ ] Guide and settings for running one of the first nodes on a rented server
 - [ ] Guide for people who want to join, ready to publish with the announcement

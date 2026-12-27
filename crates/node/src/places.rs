@@ -1,7 +1,7 @@
 //! Where to find things if not told otherwise: the files of each network, which
 //! the programs have to agree on, and its first nodes.
 
-use std::{env, path::PathBuf};
+use std::{env, net::SocketAddr, path::PathBuf};
 
 use zero1_core::network::Network;
 
@@ -17,6 +17,15 @@ pub fn first_nodes(network: Network) -> Vec<String> {
     match network {
         Network::Test => FIRST_TEST_NODES.iter().map(|node| node.to_string()).collect(),
         Network::Main | Network::Local => Vec::new(),
+    }
+}
+
+/// Where a node takes connections. Those of a local network come only from this
+/// computer.
+pub fn default_listen(network: Network) -> SocketAddr {
+    match network {
+        Network::Local => ([127, 0, 0, 1], 10_101).into(),
+        Network::Main | Network::Test => ([0, 0, 0, 0], 10_102).into(),
     }
 }
 
