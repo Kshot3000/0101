@@ -16,6 +16,9 @@ const MAX_ENTRIES: usize = 2_000;
 /// Nodes that call us can only add others up to this many. Anyone can call as
 /// often as they like, and made-up addresses would leave no room for real ones.
 const MAX_FROM_CALLERS: usize = 500;
+/// Nodes near each other can only add this many others. Otherwise one that we
+/// call could name made-up nodes, hang up, and do the same at our next call.
+const MAX_FROM_GROUP: usize = 200;
 const MAX_IN_GROUP: usize = 32;
 /// After a failure, a node is tried again after this time, then after twice as
 /// long, and so on.
@@ -63,6 +66,8 @@ struct Entry {
     worked: bool,
     failures: u32,
     next_try_ms: u64,
+    /// Who named it, unless it was itself or the owner.
+    source: Option<Group>,
 }
 
 pub struct Book {
@@ -121,10 +126,22 @@ impl Book {
 
     /// Adds the nodes that another one named. `we_called` says whether we chose
     /// to talk to that one.
-    pub fn suggest_all(&mut self, nodes: &[SocketAddr], we_called: bool) {
+    pub fn suggest_all(&mut self, nodes: &[SocketAddr], from: IpAddr, we_called: bool) {
+        let source = group(from);
+        let named = |entry: &&Entry| source.is_some() && entry.source == source;
+        let mut count = self.entries.values().filter(named).count();
         for node in nodes {
-            if we_called || self.entries.len() < MAX_FROM_CALLERS {
-                self.suggest(*node);
+            let len = self.entries.len();
+            if count >= MAX_FROM_GROUP || !we_called && len >= MAX_FROM_CALLERS {
+                return;
+            }
+            self.suggest(*node);
+            if self.entries.len() > len
+                && source.is_some()
+                && let Some(entry) = self.entries.get_mut(&canonical(*node))
+            {
+                entry.source = source;
+                count += 1;
             }
         }
     }
@@ -289,21 +306,32 @@ mod tests {
     }
 
     #[test]
-    fn callers_cannot_fill_the_book() {
-        let mut book = Book::new(false);
+    fn others_cannot_fill_the_book() {
+        let ip = |number: usize| IpAddr::from([50, number as u8, 1, 1]);
         let made_up = (0..5_000u32).map(|number| {
             let [.., a, b] = number.to_be_bytes();
             SocketAddr::from(([20 + a, b, 1, 1], 1))
         });
         let made_up: Vec<_> = made_up.collect();
+        // However often one is called, and from whichever address nearby.
+        let mut book = Book::new(false);
         for part in made_up.chunks(100) {
-            book.suggest_all(part, false);
+            book.suggest_all(part, ip(1), true);
+        }
+        assert_eq!(book.len(), MAX_FROM_GROUP);
+        book.suggest_all(&[node("8.8.8.8:1")], ip(2), true);
+        assert_eq!(book.len(), MAX_FROM_GROUP + 1);
+
+        // Many callers together.
+        let mut book = Book::new(false);
+        for (number, part) in made_up.chunks(100).enumerate() {
+            book.suggest_all(part, ip(number), false);
         }
         assert_eq!(book.len(), MAX_FROM_CALLERS);
         // There is still room for the callers themselves, and for the nodes
         // that those we chose tell about.
         book.suggest(node("9.9.9.9:1"));
-        book.suggest_all(&[node("8.8.8.8:1")], true);
+        book.suggest_all(&[node("8.8.8.8:1")], ip(100), true);
         assert_eq!(book.len(), MAX_FROM_CALLERS + 2);
     }
 
