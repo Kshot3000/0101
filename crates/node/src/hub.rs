@@ -470,11 +470,18 @@ impl<P: KeyedPow> Hub<P> {
                 }
             }
             Message::NoBlock(block) => {
+                let we_called = peer.we_called;
                 if peer.owes.contains(&block) && !self.start_joining(MISSES_BLOCKS_MS, now_ms) {
                     // Everything after it would be missing too. If this node
                     // stayed, we would seem to have caught up with it.
                     self.expel(id, Reason::NoHistory);
-                    self.replaying = false;
+                    // Others may still have it. If each such answer allowed
+                    // another first sync, a few nodes could keep us from ever
+                    // finishing. Those that called us count only if there are
+                    // no others.
+                    if !self.peers.values().any(|peer| peer.we_called || !we_called) {
+                        self.replaying = false;
+                    }
                 }
             }
             Message::NewBlock { header, coinbase, payments } => {
