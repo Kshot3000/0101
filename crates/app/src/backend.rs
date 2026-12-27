@@ -1,8 +1,8 @@
 //! What works behind the window: a node, a wallet and a miner.
 //!
 //! Each has a thread of its own, so the window never has to wait for them. The one
-//! of the node only watches a program of its own. They keep a [`State`] up to date, which the window shows, and answer its
-//! [`Command`]s with [`Event`]s.
+//! of the node only watches a program of its own. They keep a [`State`] up to date,
+//! which the window shows, and answer its [`Command`]s with [`Event`]s.
 
 use std::{
     cell::Cell,
