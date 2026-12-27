@@ -110,6 +110,7 @@ impl NodeLink for TestNode {
             min_fee_rate: self.hub.pool().limits().min_rate.0,
             listen: None,
             router: None,
+            directory: None,
             peers: if self.is_fetching { vec![peer] } else { vec![] },
             known_nodes: 0,
         })

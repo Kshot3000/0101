@@ -21,11 +21,12 @@ pub fn first_nodes(network: Network) -> Vec<String> {
 }
 
 /// Where a node takes connections. Those of a local network come only from this
-/// computer.
-pub fn default_listen(network: Network) -> SocketAddr {
+/// computer. On a network with strangers, a node takes none unless its owner
+/// wants it to be public.
+pub fn default_listen(network: Network, is_public: bool) -> Option<SocketAddr> {
     match network {
-        Network::Local => ([127, 0, 0, 1], 10_101).into(),
-        Network::Main | Network::Test => ([0, 0, 0, 0], 10_102).into(),
+        Network::Local => Some(([127, 0, 0, 1], 10_101).into()),
+        Network::Main | Network::Test => is_public.then_some(([0, 0, 0, 0], 10_102).into()),
     }
 }
 
@@ -38,6 +39,15 @@ pub fn network_option(name: &str) -> Result<Network, String> {
     }
 }
 
+/// Reads an option that is either on or off.
+pub fn yes_or_no(option: &str, value: &str) -> Result<bool, String> {
+    match value {
+        "yes" => Ok(true),
+        "no" => Ok(false),
+        other => Err(format!("{option} takes yes or no, not {other}")),
+    }
+}
+
 /// The folder of the node. `None` if the system does not say where home is.
 pub fn node_folder(network: Network) -> Option<PathBuf> {
     Some(env::home_dir()?.join(".0101").join(network.name()))
@@ -45,4 +55,20 @@ pub fn node_folder(network: Network) -> Option<PathBuf> {
 
 pub fn wallet_file(network: Network) -> Option<PathBuf> {
     Some(env::home_dir()?.join(".0101").join(format!("{}-wallet.json", network.name())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nobody_is_reachable_without_having_agreed() {
+        for network in [Network::Test, Network::Main] {
+            assert_eq!(default_listen(network, false), None);
+            assert!(default_listen(network, true).unwrap().ip().is_unspecified());
+        }
+        for is_public in [false, true] {
+            assert!(default_listen(Network::Local, is_public).unwrap().ip().is_loopback());
+        }
+    }
 }

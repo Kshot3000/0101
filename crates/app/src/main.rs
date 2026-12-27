@@ -17,7 +17,7 @@ use zero1_app::{
 use zero1_consensus::genesis::Genesis;
 use zero1_core::network::Network;
 use zero1_miner::{Mode, cores};
-use zero1_node::{default_listen, first_nodes, network_option};
+use zero1_node::{default_listen, entrances, first_nodes, network_option, yes_or_no};
 
 const HELP: &str = "\
 Opens a window that runs a 0101 node, keeps a wallet and mines. It joins the
@@ -32,11 +32,21 @@ Options:
                    than ten times slower.
   --network <name> \"local\" for the private network, or \"test\" for the public
                    test network.
+  --public <yes|no>
+                   On the test network, let strangers call this node, so that new
+                   ones find others. It opens a port of the router at your home
+                   and lists the node in the public address book of BitTorrent
+                   programs. Anyone can then see your internet address and that
+                   you run 0101. Default: \"no\". The node then only calls others,
+                   and takes no calls.
+  --router <yes|no>
+                   Whether to ask that router. Default: \"yes\" for a public node.
 
 To rehearse the test network with \"--network test\" and a --folder of its own:
   --start <time>   When it started, as the first node prints it.
   --listen <address>
-                   Where others can connect. Default: 0.0.0.0:10102.
+                   Where others can connect, such as 0.0.0.0:10102. Default:
+                   nowhere.
   --connect <node> Stay connected to this node, such as 192.168.1.5:10102.";
 
 const NOT_STARTED: &str = "the public test network has not started yet. \
@@ -59,7 +69,8 @@ fn main() -> ExitCode {
 
 fn run(mut arguments: impl Iterator<Item = String>) -> Result<(), Error> {
     let (mut folder, mut mode, mut network, mut start) = (None, None, None, None);
-    let (mut listen, mut connect) = (default_listen(Network::Test), Vec::new());
+    let (mut listen, mut connect) = (None, Vec::new());
+    let (mut is_public, mut router) = (false, None);
     while let Some(argument) = arguments.next() {
         let mut value = || arguments.next().ok_or(format!("{argument} needs a value"));
         match argument.as_str() {
@@ -77,7 +88,9 @@ fn run(mut arguments: impl Iterator<Item = String>) -> Result<(), Error> {
             "--light" => mode = Some(Mode::Light),
             "--network" => network = Some(network_option(&value()?)?),
             "--start" => start = Some(value()?.parse::<u64>()?),
-            "--listen" => listen = value()?.parse()?,
+            "--listen" => listen = Some(value()?.parse()?),
+            "--public" => is_public = yes_or_no(&argument, &value()?)?,
+            "--router" => router = Some(yes_or_no(&argument, &value()?)?),
             "--connect" => connect.push(value()?.parse()?),
             other => return Err(format!("{other} is not known. Try --help").into()),
         }
@@ -94,10 +107,13 @@ fn run(mut arguments: impl Iterator<Item = String>) -> Result<(), Error> {
         (Some(_), None) => Some((Genesis::test_network().ok_or(NOT_STARTED)?, true)),
         (None, None) => Genesis::test_network().map(|genesis| (genesis, true)),
     };
-    let shared = shared.map(|(genesis, is_public)| SharedNetwork {
-        listen: Some(listen),
-        ask_router: is_public,
-        first_nodes: if is_public { first_nodes(genesis.network()) } else { Vec::new() },
+    let shared = shared.map(|(genesis, is_real)| SharedNetwork {
+        listen: listen.or(default_listen(Network::Test, is_public)),
+        // A rehearsal has to stay among those who know of it.
+        ask_router: router.unwrap_or(is_public && is_real),
+        first_nodes: if is_real { first_nodes(genesis.network()) } else { Vec::new() },
+        directory: if is_real { entrances() } else { Vec::new() },
+        is_public,
         genesis,
         connect,
     });

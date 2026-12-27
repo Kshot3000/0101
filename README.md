@@ -51,7 +51,7 @@ There is no public network yet. A public test network, whose coins will have no 
 cargo run --release -p zero1-node
 ```
 
-It prints the options with which a second node can join. On the same computer, the second one also needs its own `--folder` and `--listen 127.0.0.1:0`. A node discards signatures older than two days, because they take up most of the disk space of a busy network. With `--keep-signatures all` it keeps everything. On the public test network, a node will ask the router at your home to let other nodes in, unless you start it with `--router no`. Use `zero1-node status` to see what a node is doing, and `zero1-node --help` for the rest.
+It prints the options with which a second node can join. On the same computer, the second one also needs its own `--folder` and `--listen 127.0.0.1:0`. A node discards signatures older than two days, because they take up most of the disk space of a busy network. With `--keep-signatures all` it keeps everything. On the public test network, a node will only call others and take no calls. With `--public yes` you volunteer to help new nodes find the network. This opens a port of the router at your home, and anyone can then see your internet address and that you run 0101. Use `zero1-node status` to see what a node is doing, and `zero1-node --help` for the rest.
 
 ## Use the wallet
 

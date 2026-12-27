@@ -33,6 +33,10 @@ const MAX_FAILURES: u32 = 5;
 /// One that worked before gets about a day.
 const MAX_FAILURES_AFTER_SUCCESS: u32 = 30;
 
+/// Stands for the public address book as the one who named a node. No group of
+/// addresses is written like this.
+const DIRECTORY: Group = [0; 5];
+
 /// Addresses that probably belong to the same owner.
 pub type Group = [u8; 5];
 
@@ -127,12 +131,22 @@ impl Book {
     /// Adds the nodes that another one named. `we_called` says whether we chose
     /// to talk to that one.
     pub fn suggest_all(&mut self, nodes: &[SocketAddr], from: IpAddr, we_called: bool) {
-        let source = group(from);
+        let limit = if we_called { MAX_ENTRIES } else { MAX_FROM_CALLERS };
+        self.suggest_from(nodes, group(from), limit);
+    }
+
+    /// Adds nodes that the public address book named, where anyone can write.
+    pub fn suggest_listed(&mut self, nodes: &[SocketAddr]) {
+        self.suggest_from(nodes, Some(DIRECTORY), MAX_ENTRIES);
+    }
+
+    /// Adds nothing once the book has `limit` entries.
+    fn suggest_from(&mut self, nodes: &[SocketAddr], source: Option<Group>, limit: usize) {
         let named = |entry: &&Entry| source.is_some() && entry.source == source;
         let mut count = self.entries.values().filter(named).count();
         for node in nodes {
             let len = self.entries.len();
-            if count >= MAX_FROM_GROUP || !we_called && len >= MAX_FROM_CALLERS {
+            if count >= MAX_FROM_GROUP || len >= limit {
                 return;
             }
             self.suggest(*node);
