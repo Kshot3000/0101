@@ -184,6 +184,11 @@ impl HeaderDag {
         Some(pruned)
     }
 
+    /// When a block in memory says it was mined.
+    pub fn timestamp(&self, id: &Hash256) -> Option<u64> {
+        self.timestamps.get(id).copied()
+    }
+
     pub fn dag(&self) -> &BlockDag {
         &self.dag
     }

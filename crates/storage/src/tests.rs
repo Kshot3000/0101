@@ -25,7 +25,7 @@ use zero1_core::{
 
 use super::*;
 use crate::{
-    tables::{APPLIED, TREE, decode_utxo},
+    tables::{APPLIED, BLOCKS, TREE, decode_utxo},
     tree::update_tree,
 };
 
@@ -318,7 +318,7 @@ fn contents(chain: &Chain) -> Contents {
         signatures,
         tip: get_meta(&meta, "tip").unwrap(),
         root: get_meta(&meta, "root").unwrap(),
-        blocks: read.open_table(BLOCKS).unwrap().iter().unwrap().count() as u64,
+        blocks: read.open_table(BLOCK_HEADERS).unwrap().iter().unwrap().count() as u64,
         utxos,
     }
 }
@@ -342,16 +342,16 @@ fn worked_out(chain: &Chain) -> ChainState {
 /// The headers of all blocks on disk, put in order again from genesis.
 fn all_headers(chain: &Chain) -> HeaderDag {
     let mut headers = genesis().header_dag();
-    let table = chain.db.begin_read().unwrap().open_table(BLOCKS).unwrap();
-    let mut left: Vec<Block> = table
+    let table = chain.db.begin_read().unwrap().open_table(BLOCK_HEADERS).unwrap();
+    let mut left: Vec<BlockHeader> = table
         .iter()
         .unwrap()
-        .map(|entry| Block::from_bytes(entry.unwrap().1.value()).unwrap())
+        .map(|entry| BlockHeader::from_bytes(entry.unwrap().1.value()).unwrap())
         .collect();
     while !left.is_empty() {
-        left.retain(|block| {
-            let is_ready = block.header.parents.iter().all(|id| headers.dag().contains(id));
-            is_ready.then(|| headers.insert_checked(&block.header).unwrap()).is_none()
+        left.retain(|header| {
+            let is_ready = header.parents.iter().all(|id| headers.dag().contains(id));
+            is_ready.then(|| headers.insert_checked(header).unwrap()).is_none()
         });
     }
     headers

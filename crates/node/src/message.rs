@@ -6,9 +6,11 @@ use zero1_core::{
     block::{Block, BlockHeader, Coinbase, MAX_BLOCK_BYTES, MAX_BLOCK_COINS},
     encoding::{Decode, DecodeError, Encode, Reader, encode_list},
     hash::Hash256,
+    state_root::StateParts,
     transaction::Transaction,
     validation::MAX_TX_BYTES,
 };
+use zero1_storage::CoinPage;
 
 /// How many ids fit in a message.
 pub const MAX_IDS: usize = 2_500;
@@ -17,6 +19,10 @@ pub const MAX_IDS: usize = 2_500;
 const MAX_LANDMARKS: usize = 100;
 /// Each payment has at least one input and one output.
 const MAX_PAYMENTS: usize = MAX_BLOCK_COINS / 2;
+/// About how large a page of unspent outputs is.
+pub const COINS_BYTES: usize = 500_000;
+/// Each takes at least 86 bytes.
+const MAX_COINS: usize = COINS_BYTES / 80;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Message {
@@ -59,6 +65,36 @@ pub enum Message {
     /// Answers `GetBlocks` for a block that the node does not have, usually
     /// because it has discarded the signatures.
     NoBlock(Hash256),
+    /// Like `GetIds`, but asks for the headers.
+    GetHeaders {
+        known: Vec<Hash256>,
+    },
+    /// Answers `GetHeaders` with what comes after the block `after`, in the same
+    /// order as `Ids`.
+    Headers {
+        after: Hash256,
+        headers: Vec<BlockHeader>,
+        more: bool,
+    },
+    /// Asks for the hashes of all parts of the unspent outputs as seen from a
+    /// block.
+    GetParts(Hash256),
+    Parts {
+        block: Hash256,
+        parts: StateParts,
+    },
+    /// Asks for some of these outputs, starting with a key.
+    GetCoins {
+        block: Hash256,
+        from: Hash256,
+    },
+    Coins {
+        block: Hash256,
+        page: CoinPage,
+    },
+    /// Answers `GetParts` and `GetCoins` if the node does not know the unspent
+    /// outputs as seen from this block.
+    NoCoins(Hash256),
 }
 
 impl Message {
@@ -66,7 +102,7 @@ impl Message {
     /// into questions whose answers are at most about 1 MB each. A node can
     /// then answer them one by one, as fast as the other side takes them.
     pub fn split_question(data: &[u8]) -> Option<Vec<Self>> {
-        if !matches!(data.first(), Some(1 | 3 | 6 | 10)) {
+        if !matches!(data.first(), Some(1 | 3 | 6 | 10 | 13 | 15 | 17)) {
             return None;
         }
         let split = |ids: Vec<Hash256>, size, kind: fn(Vec<Hash256>) -> Self| {
@@ -96,11 +132,19 @@ impl Encode for Message {
             Self::GetPayments(_) => 10,
             Self::Payment(_) => 11,
             Self::NoBlock(_) => 12,
+            Self::GetHeaders { .. } => 13,
+            Self::Headers { .. } => 14,
+            Self::GetParts(_) => 15,
+            Self::Parts { .. } => 16,
+            Self::GetCoins { .. } => 17,
+            Self::Coins { .. } => 18,
+            Self::NoCoins(_) => 19,
         };
         tag.encode(out);
         match self {
             Self::Ping | Self::GetPool => {}
             Self::GetIds { known: ids }
+            | Self::GetHeaders { known: ids }
             | Self::GetBlocks(ids)
             | Self::HavePayments(ids)
             | Self::GetPayments(ids) => encode_list(ids, out),
@@ -123,7 +167,25 @@ impl Encode for Message {
                 encode_list(payments, out);
             }
             Self::Payment(payment) => payment.encode(out),
-            Self::NoBlock(id) => id.encode(out),
+            Self::NoBlock(id) | Self::GetParts(id) | Self::NoCoins(id) => id.encode(out),
+            Self::Headers { after, headers, more } => {
+                after.encode(out);
+                encode_list(headers, out);
+                u8::from(*more).encode(out);
+            }
+            Self::Parts { block, parts } => {
+                block.encode(out);
+                parts.encode(out);
+            }
+            Self::GetCoins { block, from } => {
+                block.encode(out);
+                from.encode(out);
+            }
+            Self::Coins { block, page } => {
+                block.encode(out);
+                encode_list(&page.coins, out);
+                u8::from(page.more).encode(out);
+            }
         }
     }
 }
@@ -133,14 +195,7 @@ impl Decode for Message {
         Ok(match u8::decode(input)? {
             0 => Self::Ping,
             1 => Self::GetIds { known: input.list(MAX_LANDMARKS)? },
-            2 => Self::Ids {
-                ids: input.list(MAX_IDS)?,
-                more: match u8::decode(input)? {
-                    0 => false,
-                    1 => true,
-                    _ => return Err(DecodeError::Invalid("mark for more ids")),
-                },
-            },
+            2 => Self::Ids { ids: input.list(MAX_IDS)?, more: decode_more(input)? },
             3 => Self::GetBlocks(input.list(MAX_IDS)?),
             4 => Self::Block(Arc::new(Block::decode(input)?)),
             5 => Self::NewBlock {
@@ -161,7 +216,29 @@ impl Decode for Message {
             10 => Self::GetPayments(input.list(MAX_IDS)?),
             11 => Self::Payment(Transaction::decode(input)?),
             12 => Self::NoBlock(Hash256::decode(input)?),
+            13 => Self::GetHeaders { known: input.list(MAX_LANDMARKS)? },
+            14 => Self::Headers {
+                after: Hash256::decode(input)?,
+                headers: input.list(MAX_IDS)?,
+                more: decode_more(input)?,
+            },
+            15 => Self::GetParts(Hash256::decode(input)?),
+            16 => Self::Parts { block: Hash256::decode(input)?, parts: StateParts::decode(input)? },
+            17 => Self::GetCoins { block: Hash256::decode(input)?, from: Hash256::decode(input)? },
+            18 => Self::Coins {
+                block: Hash256::decode(input)?,
+                page: CoinPage { coins: input.list(MAX_COINS)?, more: decode_more(input)? },
+            },
+            19 => Self::NoCoins(Hash256::decode(input)?),
             _ => return Err(DecodeError::Invalid("message kind")),
         })
+    }
+}
+
+fn decode_more(input: &mut Reader<'_>) -> Result<bool, DecodeError> {
+    match u8::decode(input)? {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(DecodeError::Invalid("mark for more")),
     }
 }
