@@ -355,8 +355,9 @@ None of this starts one. Its coins will have no value.
 - [x] The test network in the program with a window: join others, share blocks, and show how far the first sync is
 - [ ] Dress rehearsal on one computer: many real nodes with the delays and bandwidth of home connections, and full blocks for hours
 - [x] Finding the first nodes without any servers: volunteers list theirs in the public address book of BitTorrent programs. Every other node stays unlisted, takes no calls and leaves the router closed
-- [ ] Protecting the computer: run the node apart from the wallet, with access only to its own folder, so that a hole in it cannot reach anything else
-- [ ] Protecting privacy: make it hard to tell which node a payment came from
+- [x] Protecting the computer on Linux and macOS: the node runs apart from the wallet, with access only to its own folder and the network, so that a hole in it cannot reach anything else
+- [ ] The same protection on Windows
+- [x] Protecting privacy: payments first travel quietly from node to node, so that it is hard to tell which one they came from
 - [ ] Screen readers on Linux again, once the window library uses a fixed version of zbus
 - [ ] Guide for people who want to join, ready to publish with the announcement
 ## 5. Needs Kshot

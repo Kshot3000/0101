@@ -1255,3 +1255,130 @@ fn floods_of_junk_do_not_stop_the_network() {
         assert!(chain.utxo(&output).unwrap().is_some());
     }
 }
+
+/// Whoever is connected to many nodes must not see who made a payment.
+#[test]
+fn only_one_node_hears_of_an_own_payment_at_first() {
+    let rewards = chain(COINBASE_MATURITY + 5);
+    let mut lab = Lab::new(&rewards, 4);
+    // This one called us, perhaps to watch.
+    lab.hub.connect(5, false, lab.now).unwrap();
+    lab.tell(5, Message::Ids { ids: vec![], more: false });
+    lab.said();
+    let mut ways = HashSet::new();
+    let mut watched = Vec::new();
+    for reward in &rewards[..4] {
+        let payment = pay(reward.header.id());
+        lab.hub.submit_own_payment(payment.clone(), lab.now).unwrap().unwrap();
+        let said = lab.said();
+        let [(way, Ok(Message::QuietPayment(sent)))] = &said[..] else { panic!("{said:?}") };
+        assert_eq!(sent, &payment);
+        ways.insert(*way);
+        watched.push(payment);
+    }
+    // More payments from here do not show more nodes that they come from here.
+    assert_eq!(ways.len(), 1);
+    assert!(!ways.contains(&5));
+
+    // Asking does not help.
+    let txids: Vec<_> = watched.iter().map(Transaction::txid).collect();
+    lab.tell(5, Message::GetPool);
+    lab.tell(5, Message::GetPayments(txids.clone()));
+    lab.hub.tick(lab.now).unwrap();
+    assert_eq!(lab.said(), []);
+    assert_eq!(lab.hub.pool().len(), 4);
+    let block = lab.hub.next_block(coinbase(9), lab.now).unwrap();
+    assert!(block.payments.is_empty());
+
+    // Once someone else offers one, there is nothing left to hide.
+    let way = *ways.iter().next().unwrap();
+    let other = (1..=4).find(|id| *id != way).unwrap();
+    lab.tell(other, Message::HavePayments(vec![txids[0]]));
+    lab.wait(100);
+    let offered = |said: Vec<(PeerId, Result<Message, Reason>)>, txid| {
+        let is_offer = |what: &Result<Message, Reason>| match what {
+            Ok(Message::HavePayments(ids)) => ids.contains(&txid),
+            _ => false,
+        };
+        said.iter().filter(|(_, what)| is_offer(what)).count()
+    };
+    assert_eq!(offered(lab.said(), txids[0]), 4);
+    let block = lab.hub.next_block(coinbase(9), lab.now).unwrap();
+    assert_eq!(block.payments, [watched[0].clone()]);
+
+    // The next one keeps the others for itself, but not for long.
+    for id in 1..=5 {
+        lab.tell(id, Message::Ping);
+    }
+    lab.wait(60_000);
+    let said = lab.said();
+    for txid in &txids[1..] {
+        assert_eq!(offered(said.clone(), *txid), 5);
+    }
+}
+
+#[test]
+fn without_a_node_of_our_choice_nothing_is_hidden() {
+    let rewards = chain(COINBASE_MATURITY + 5);
+    let mut lab = Lab::new(&rewards, 0);
+    lab.hub.connect(1, false, lab.now).unwrap();
+    lab.tell(1, Message::Ids { ids: vec![], more: false });
+    lab.said();
+    let payment = pay(rewards[0].header.id());
+    lab.hub.submit_own_payment(payment.clone(), lab.now).unwrap().unwrap();
+    lab.wait(100);
+    assert_eq!(lab.said(), [(1, Ok(Message::HavePayments(vec![payment.txid()])))]);
+}
+
+#[test]
+fn forged_quiet_payments_cost_the_connection() {
+    let rewards = chain(COINBASE_MATURITY + 5);
+    let mut lab = Lab::new(&rewards, 2);
+    // Too new to spend, which is not the sender's fault.
+    lab.tell(1, Message::QuietPayment(pay(rewards[1_000].header.id())));
+    assert!(lab.is_connected(1));
+    let mut payment = pay(rewards[0].header.id());
+    let Witness::Primary { signature, .. } = &mut payment.witnesses[0] else { unreachable!() };
+    signature[0] ^= 1;
+    lab.tell(1, Message::QuietPayment(payment));
+    assert_eq!(lab.said(), [(1, Err(Reason::BadPayment))]);
+    assert!(lab.hub.pool().is_empty());
+}
+
+/// In a real network, quiet payments reach everyone soon, and mostly from others.
+#[test]
+fn quiet_payments_reach_everyone_from_somewhere_else() {
+    let mut net = Net::new(12);
+    let rewards: Vec<_> = (0..COINBASE_MATURITY + 45)
+        .map(|_| {
+            net.now += 1_000;
+            net.mine(0)
+        })
+        .collect();
+    for node in 0..12 {
+        for step in [1, 3, 4] {
+            net.link(node, (node + step) % 12);
+        }
+    }
+    net.run(20_000);
+    net.assert_agreement();
+    net.counts.clear();
+    for (n, reward) in rewards[..36].iter().enumerate() {
+        let now = net.now;
+        net.nodes[n % 12].submit_own_payment(pay(*reward), now).unwrap().unwrap();
+        net.collect(n % 12);
+    }
+    net.run(1_000);
+    assert!(net.counts["QuietPayment"] > 36, "{:?}", net.counts);
+    // Even if one goes in a circle or is kept, it does not take longer than this.
+    net.run(60_000);
+    for node in &net.nodes {
+        assert_eq!(node.pool().len(), 36);
+    }
+    net.mine(3);
+    net.run(2_000);
+    net.mine(4);
+    net.run(2_000);
+    assert!(net.nodes.iter().all(|node| node.pool().is_empty()));
+    net.assert_agreement();
+}
