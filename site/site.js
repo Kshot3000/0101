@@ -359,7 +359,7 @@ None of this starts one. Its coins will have no value.
 - [ ] The same protection on Windows
 - [x] Protecting privacy: payments first travel quietly from node to node, so that it is hard to tell which one they came from
 - [x] Writing less to the disk: new blocks are saved every ten seconds, not one by one
-- [ ] Enough places for everyone when there are few volunteers
+- [x] Enough places while there are few volunteers: each takes 96 connections, not 32
 - [ ] Connections between nodes at home that are not listed anywhere, because volunteers alone cannot pass on full blocks to everyone
 - [ ] Screen readers on Linux again, once the window library uses a fixed version of zbus
 - [x] Guide for people who want to join, ready for the announcement
