@@ -44,7 +44,7 @@ If your router says no, you can open TCP port 10102 there yourself. If your prov
 
 ## How your computer is protected
 
-- The node runs apart from your wallet. On Linux and macOS it can use only its own folder and the network, so someone who finds a hole in it can't reach your files or your keys. Windows doesn't have these limits yet.
+- The node runs apart from your wallet. It can use only its own folder and the network, so someone who finds a hole in it can't reach your files or your keys.
 - Give your wallet a password, so that a stolen file is of no use.
 - All code is open, and every change is tested. But nobody outside the project has examined it yet. Don't run it on a computer on which your livelihood depends.
 

@@ -12,11 +12,13 @@
 //!   draws the screen, which could do for it what it cannot do itself.
 //! - macOS does it only for programs that are started inside, so this one starts
 //!   itself again through `sandbox-exec`.
-//! - On Windows, nothing is limited yet.
+//! - Windows also does it only for programs that are started inside. So this one
+//!   starts itself again, waits for that program, and passes on what it prints. See
+//!   the crate `zero1-confine`.
 //!
 //! [Landlock]: https://docs.kernel.org/userspace-api/landlock.html
 
-use std::path::Path;
+use std::path::{self, Path};
 
 /// How well it worked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,10 +31,12 @@ pub enum Confined {
 }
 
 /// Gives up everything but `folder`, which has to exist, and the network. This has
-/// to come before other threads start, because those would keep what they can do.
+/// to come before other threads start, because those would keep what they can do. On
+/// macOS and Windows, it returns only in the program that starts inside.
 pub fn confine(folder: &Path) -> Result<Confined, String> {
-    let folder = folder.canonicalize().map_err(|error| error.to_string())?;
-    system::confine(&folder)
+    // Windows has a second form for paths, which not every part of it understands.
+    let folder = if cfg!(windows) { path::absolute(folder) } else { folder.canonicalize() };
+    system::confine(&folder.map_err(|error| error.to_string())?)
 }
 
 #[cfg(target_os = "linux")]
@@ -210,7 +214,30 @@ mod system {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(windows)]
+mod system {
+    use std::{env, process};
+
+    use zero1_confine::Limits;
+
+    use super::*;
+
+    pub fn confine(folder: &Path) -> Result<Confined, String> {
+        match zero1_confine::limits(folder).map_err(|error| error.to_string())? {
+            Limits::All => return Ok(Confined::Fully),
+            Limits::Most => return Ok(Confined::Partly),
+            Limits::None => {}
+        }
+        // It starts in the folder, because it couldn't use the current one. So a path
+        // that depends on that would mislead it. The last one counts.
+        let mut arguments: Vec<_> = env::args_os().skip(1).collect();
+        arguments.extend(["--folder".into(), folder.into()]);
+        let code = zero1_confine::run(folder, &arguments);
+        process::exit(code.map_err(|error| error.to_string())?)
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 mod system {
     use super::*;
 
