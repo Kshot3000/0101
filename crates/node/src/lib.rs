@@ -19,4 +19,4 @@ pub use book::Book;
 pub use hub::{Action, ChainFiles, Hub, Joining, PeerId, Reason};
 pub use keys::{MiningKeys, Pow};
 pub use message::{MAX_IDS, Message};
-pub use program::{Config, Node, NodeError, start_time};
+pub use program::{Config, KEEP_SIGNATURES, Node, NodeError, start_time};

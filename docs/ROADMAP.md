@@ -33,7 +33,7 @@ Items are built in order. Each one is finished when its tests pass in CI and it 
 - [x] Discarding old signatures to save disk space
 - [x] Groundwork for a faster first sync: every node can offer the unspent coins as they were at a recent block, and a new one can check them and all headers without replaying payments
 - [x] Faster first sync between nodes: compare the chains of several nodes, then download headers and coins
-- [ ] Discard old signatures by default, and send old blocks without them
+- [x] Discard old signatures by default. New nodes no longer need old blocks, so they are not sent without signatures either
 
 ## 4. Needs Kshot
 

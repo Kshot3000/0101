@@ -4,7 +4,7 @@ use std::{env, net::SocketAddr, path::PathBuf, process::ExitCode};
 
 use zero1_consensus::genesis::Genesis;
 use zero1_core::network::Network;
-use zero1_node::{Config, MiningKeys, Node, control::Client, start_time};
+use zero1_node::{Config, KEEP_SIGNATURES, MiningKeys, Node, control::Client, start_time};
 
 const HELP: &str = "\
 Runs a 0101 node. There is no public network yet, only local ones for testing.
@@ -30,10 +30,11 @@ Options:
                       Can be given more than once.
   --keep-signatures <days>
                       Discard the signatures of payments that are older than
-                      this. They take up most of the disk space, but new nodes
-                      still need them, and can then not get old blocks from
-                      this one. The file does not shrink, but the space is used
-                      again. Default: keep all.
+                      this, because they take up most of the disk space. The
+                      file does not shrink, but the space is used again.
+                      Default: 2. With \"all\", the node keeps everything. It
+                      then also checks all payments since the start, which only
+                      works if it finds other nodes that keep everything.
   --control-port <n>  The port for wallets and miners on this computer.
                       By default, the system picks a free one.
 
@@ -58,7 +59,7 @@ fn run(mut arguments: impl Iterator<Item = String>) -> Result<(), Error> {
     let mut words = Vec::new();
     let (mut folder, mut start, mut connect) = (None, None, Vec::new());
     let mut listen: Option<SocketAddr> = Some(([127, 0, 0, 1], 10_101).into());
-    let (mut control_port, mut keep_signatures) = (0, None);
+    let (mut control_port, mut keep_signatures) = (0, Some(KEEP_SIGNATURES));
     while let Some(argument) = arguments.next() {
         let mut value = || arguments.next().ok_or(format!("{argument} needs a value"));
         match argument.as_str() {
@@ -78,11 +79,16 @@ fn run(mut arguments: impl Iterator<Item = String>) -> Result<(), Error> {
             }
             "--connect" => connect.push(parse(&value()?, "node")?),
             "--keep-signatures" => {
-                let days: u64 = parse(&value()?, "number of days")?;
-                if days == 0 {
-                    return Err("signatures have to be kept for at least one day".into());
-                }
-                keep_signatures = Some(days.saturating_mul(BLOCKS_PER_DAY));
+                let value = value()?;
+                keep_signatures = if value == "all" {
+                    None
+                } else {
+                    let days: u64 = parse(&value, "number of days")?;
+                    if days == 0 {
+                        return Err("signatures have to be kept for at least one day".into());
+                    }
+                    Some(days.saturating_mul(BLOCKS_PER_DAY))
+                };
             }
             "--control-port" => control_port = parse(&value()?, "port")?,
             option if option.starts_with('-') => {
