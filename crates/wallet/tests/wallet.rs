@@ -95,7 +95,8 @@ impl TestNode {
 
 impl NodeLink for TestNode {
     fn status(&mut self) -> Result<Status, ClientError> {
-        let peer = PeerStatus { node: ([127, 0, 0, 1], 1).into(), outgoing: true };
+        let peer =
+            PeerStatus { node: ([127, 0, 0, 1], 1).into(), outgoing: true, is_direct: false };
         Ok(Status {
             version: String::new(),
             network: "local".into(),

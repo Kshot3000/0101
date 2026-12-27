@@ -77,6 +77,7 @@ class Home:
         self.up_free = self.down_free = 0.0
         self.sent = self.received = self.dropped = 0
         self.programs = {}
+        self.is_watched = True
         run("ip", "netns", "add", self.name)
         self.space = os.open(f"/run/netns/{self.name}", os.O_RDONLY)
         with self:
@@ -222,7 +223,8 @@ def summarize(folder, homes, since_ms, until_ms, away):
     # Nodes do not announce blocks that they fetch while catching up.
     slowest, fetched = [], 0
     for block, nodes in done.items():
-        expected = {home.number for home in homes}
+        # The watcher does not see the others.
+        expected = {home.number for home in homes if home.is_watched}
         if away and away[1] - 60_000 <= first[block] < away[2]:
             expected.discard(away[0])
         fetched += len(expected - nodes.keys())
@@ -256,6 +258,8 @@ def summarize(folder, homes, since_ms, until_ms, away):
         result["homes"] = [
             {
                 "place": home.place,
+                "connections": y["connections"],
+                "direct": y["direct"],
                 "up_mbit": round((y["sent"] - x["sent"]) * 8 / time_ms / 1_000, 2),
                 "of_up_mbit": home.up / 125_000,
                 "down_mbit": round((y["received"] - x["received"]) * 8 / time_ms / 1_000, 2),
@@ -283,6 +287,7 @@ def sample(folder, homes):
                 "tip": status.get("tip"),
                 "caught_up": status.get("caught_up"),
                 "connections": len(status.get("peers", [])),
+                "direct": sum(peer["is_direct"] for peer in status.get("peers", [])),
                 "waiting": status.get("waiting_payments"),
                 "sent": home.sent,
                 "received": home.received,
@@ -313,6 +318,8 @@ def main():
     parser.add_argument("--minutes", type=float, default=60, help="how long to measure")
     parser.add_argument("--homes", type=int, default=10)
     parser.add_argument("--miners", type=int, help="how many homes mine and pay, by default all")
+    parser.add_argument("--volunteers", type=int, help="how many homes take calls, by default all")
+    parser.add_argument("--direct", choices=["yes", "no"], default="yes", help="whether the others connect to each other")
     parser.add_argument("--rate", type=float, default=150, help="payments per second")
     parser.add_argument("--up", type=float, default=25, help="upload of a home in Mbit/s")
     parser.add_argument("--down", type=float, default=50, help="download of a home in Mbit/s")
@@ -344,16 +351,25 @@ def main():
         part = PROGRAMS / "examples/rehearsal"
 
         def start_node(home):
-            others = random.sample([other for other in homes if other is not home], 2)
+            others = [other for other in volunteers if other is not home]
+            others = random.sample(others, min(2, len(others)))
             others = [f"{other.address}:{PORT}" for other in others]
             place = folder / home.name
-            listen = f"0.0.0.0:{PORT}"
+            listen = f"0.0.0.0:{PORT}" if home in volunteers else "none"
             log = folder / f"node{home.number}.log"
-            home.start("node", part, "node", place, start_ms, listen, *others, log=log)
+            command = [part, "node", place, start_ms, listen, options.direct, *others]
+            home.start("node", *command, log=log)
 
+        volunteers = homes[: options.volunteers or count]
         for home in homes:
+            if home not in volunteers:
+                home.is_watched = False
+                # Like a router at home, it lets in only answers.
+                rule = "INPUT -i line -m conntrack --ctstate NEW -j DROP"
+                run("ip", "netns", "exec", home.name, "iptables", "-A", *rule.split())
             start_node(home)
-        nodes = [f"{home.address}:{PORT}" for home in homes]
+        # It can call only these.
+        nodes = [f"{home.address}:{PORT}" for home in volunteers]
         watcher.start("watch", part, "watch", start_ms, *nodes, log=folder / "watch.log")
         time.sleep(5)
         for home in homes[: miners]:

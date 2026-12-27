@@ -965,7 +965,8 @@ mod tests {
     #[test]
     fn progress_is_never_said_to_be_complete_too_early() {
         let status = |joining, blocks, caught_up, connections| {
-            let peer = PeerStatus { node: ([1, 2, 3, 4], 5).into(), outgoing: true };
+            let peer =
+                PeerStatus { node: ([1, 2, 3, 4], 5).into(), outgoing: true, is_direct: false };
             Status {
                 version: String::new(),
                 network: "test".into(),

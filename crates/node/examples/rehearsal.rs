@@ -49,17 +49,18 @@ fn genesis(start_ms: u64) -> Result<Genesis, Error> {
 fn main() -> Result<(), Error> {
     let arguments: Vec<String> = env::args().skip(1).collect();
     match &arguments.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-        ["node", folder, start, listen, others @ ..] => {
+        ["node", folder, start, listen, direct, others @ ..] => {
             let config = Config {
                 folder: PathBuf::from(folder),
                 genesis: genesis(start.parse()?)?,
-                listen: Some(listen.parse()?),
+                listen: if *listen == "none" { None } else { Some(listen.parse()?) },
                 ask_router: false,
                 control_port: 0,
                 connect: others.iter().map(|node| node.parse()).collect::<Result<_, _>>()?,
                 first_nodes: Vec::new(),
                 directory: Vec::new(),
                 is_public: false,
+                is_direct: *direct == "yes",
                 keep_signatures: Some(FINALITY),
                 verbose: true,
             };

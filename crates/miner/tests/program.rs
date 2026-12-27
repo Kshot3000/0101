@@ -35,6 +35,7 @@ impl Running {
             first_nodes: Vec::new(),
             directory: Vec::new(),
             is_public: false,
+            is_direct: false,
             keep_signatures: None,
             verbose: false,
         };

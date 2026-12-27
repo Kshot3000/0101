@@ -22,7 +22,7 @@ The same works in a terminal with `zero1-node`, `zero1-wallet` and `zero1-miner`
 
 ## What others can see
 
-- **Your internet address.** The nodes that yours connects to, usually eight, see it, as with every website that you visit. It tells roughly where you live. Your node takes no calls from strangers and is on no list.
+- **Your internet address.** The nodes that yours connects to see it, as with every website that you visit. It tells roughly where you live. Usually these are eight volunteers and up to four other homes, to which the volunteers introduce you. Your node takes no other calls and is on no list. If you run the node in a terminal, `--direct no` leaves the other homes out.
 - **Your payments.** Amounts and addresses are public for everyone, forever. Use a new address for each person who pays you. Which computer a payment came from is hidden as well as possible, but not perfectly.
 - **That you mine.** The nodes that yours connects to can guess it from the blocks that you find.
 
