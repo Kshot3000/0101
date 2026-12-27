@@ -63,6 +63,9 @@ const LOOK: Duration = Duration::from_secs(1);
 const ALONE: Duration = Duration::from_secs(15);
 /// How long until the next one is asked.
 const NEXT_FIRST: Duration = Duration::from_secs(30);
+/// A node that knows no others asks this many at once. If it asked only one and
+/// that one lied, it would never hear of anybody honest.
+const FIRST_AT_START: usize = 3;
 /// How many addresses of one first node to try. Names often have two, an old and
 /// a new kind.
 const MAX_ADDRESSES_OF_FIRST: usize = 2;
@@ -141,8 +144,9 @@ pub struct Config {
     pub control_port: u16,
     /// Nodes to stay connected to.
     pub connect: Vec<SocketAddr>,
-    /// Nodes to ask for others, but only when no other node can be reached. Each
-    /// is an address or a name, with a port. If all nodes relied on these, whoever
+    /// Nodes to ask for others, but only when no other node can be reached: a few
+    /// at the very start, later one at a time. Each is an address or a name, with
+    /// a port. If all nodes relied on these, whoever
     /// controls them could deceive everyone.
     pub first_nodes: Vec<String>,
     /// Discards signatures of blocks that are more than this many positions, so
@@ -253,6 +257,8 @@ pub struct Node<P> {
     /// Which of the first nodes to ask next, and not before when.
     next_first: usize,
     first_pause: Instant,
+    /// How many of them to ask without waiting, because this node is new.
+    first_at_start: usize,
     stop: bool,
 }
 
@@ -329,6 +335,8 @@ impl<P: Pow> Node<P> {
         let (peers, calling) = (BTreeMap::new(), HashSet::new());
         // Not everyone should ask the same one.
         let next_first = usize::from_le_bytes(name) % config.first_nodes.len().max(1);
+        let is_new = lock(&shared.book).is_empty();
+        let first_at_start = if is_new { FIRST_AT_START.min(config.first_nodes.len()) } else { 0 };
         Ok(Self {
             config,
             listen,
@@ -342,6 +350,7 @@ impl<P: Pow> Node<P> {
             alone_since: Instant::now(),
             next_first,
             first_pause: Instant::now(),
+            first_at_start,
             stop: false,
         })
     }
@@ -426,7 +435,7 @@ impl<P: Pow> Node<P> {
                     book.forget(node);
                     return Ok(());
                 }
-                book.suggest_all(&greeting.nodes, true);
+                book.suggest_all(&greeting.nodes, node.ip(), true);
                 book.worked(node, now_ms());
                 book.useless(node, now_ms());
             }
@@ -497,7 +506,7 @@ impl<P: Pow> Node<P> {
             } else if greeting.port != 0 {
                 book.suggest(node);
             }
-            book.suggest_all(&greeting.nodes, we_called);
+            book.suggest_all(&greeting.nodes, node.ip(), we_called);
         }
 
         // Two nodes may call each other at the same time. Both keep the call of
@@ -602,20 +611,29 @@ impl<P: Pow> Node<P> {
         }
     }
 
-    /// Calls one of the first nodes if no other can be reached.
+    /// Calls some of the first nodes if this node is new, or the next one if no
+    /// other can be reached.
     fn ask_first_node(&mut self) {
         let now = Instant::now();
         if self.peers.values().any(|peer| peer.we_called) {
             self.alone_since = now;
         }
-        let first = &self.config.first_nodes;
+        for _ in 0..std::mem::take(&mut self.first_at_start) {
+            self.call_first_node();
+            self.first_pause = now + NEXT_FIRST;
+        }
         let can_wait = now - self.alone_since < ALONE && !lock(&self.shared.book).is_empty();
-        if first.is_empty() || can_wait || now < self.first_pause {
+        if self.config.first_nodes.is_empty() || can_wait || now < self.first_pause {
             return;
         }
+        self.call_first_node();
+        self.first_pause = now + NEXT_FIRST;
+    }
+
+    fn call_first_node(&mut self) {
+        let first = &self.config.first_nodes;
         let node = first[self.next_first].clone();
         self.next_first = (self.next_first + 1) % first.len();
-        self.first_pause = now + NEXT_FIRST;
         let shared = self.shared.clone();
         // To look up a name can take a while.
         thread::spawn(move || {

@@ -319,6 +319,20 @@ fn new_nodes_find_others_through_the_first() {
     }
 }
 
+/// One of the first nodes may lie, so a new node must not stop at the first one
+/// that answers.
+#[test]
+fn a_new_node_asks_several_first_nodes() {
+    let folders = [(); 4].map(|()| TempDir::new().unwrap());
+    let start_ms = old_start();
+    let first = [0, 1, 2].map(|i| Running::start(folders[i].path(), start_ms, &[]));
+    let names = first.each_ref().map(|node| node.listen.to_string());
+    let mut new = Running::start_with(folders[3].path(), start_ms, &[], &names);
+    wait_for(&mut new.client, "all first nodes", |s| s.peers.len() == 3);
+    new.stop();
+    first.into_iter().for_each(Running::stop);
+}
+
 #[test]
 fn a_full_node_names_others() {
     let folders = [(); 3].map(|()| TempDir::new().unwrap());
