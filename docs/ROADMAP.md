@@ -48,6 +48,8 @@ None of this starts one. Its coins will have no value.
 - [x] Protecting the computer on Linux and macOS: the node runs apart from the wallet, with access only to its own folder and the network, so that a hole in it cannot reach anything else
 - [ ] The same protection on Windows
 - [x] Protecting privacy: payments first travel quietly from node to node, so that it is hard to tell which one they came from
+- [ ] Writing less to the disk: with full blocks, a node writes about five times as much as it receives, which is too much for old hard disks
+- [ ] Enough places for everyone when there are few volunteers
 - [ ] Screen readers on Linux again, once the window library uses a fixed version of zbus
 - [x] Guide for people who want to join, ready for the announcement
 

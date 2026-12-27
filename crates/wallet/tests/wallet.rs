@@ -505,6 +505,35 @@ fn a_wallet_notices_that_it_should_search() {
     assert!(!second.update(&mut node).unwrap().needs_search);
 }
 
+/// The node is often new too when a wallet is restored. If the first addresses
+/// have no coins, nothing else would tell that some are missing.
+#[test]
+fn a_restored_wallet_remembers_that_it_has_to_search() {
+    let files = Files::new();
+    let mut node = TestNode::new(START);
+    let mut old = files.create("old.json", 1, "");
+    let mut address = String::new();
+    for _ in 0..8 {
+        old.unlock("").unwrap();
+        address = old.new_address().unwrap();
+    }
+    node.mine(&address, 2);
+
+    let mut new = files.create("new.json", 1, "");
+    new.set_restored().unwrap();
+    node.is_fetching = true;
+    assert!(matches!(new.search(&mut node, |_| ()), Err(Error::Behind)));
+    drop(new);
+    node.is_fetching = false;
+    let mut new = files.open("new.json");
+    let view = new.update(&mut node).unwrap();
+    assert!(view.needs_search && total(&view) == 0);
+    new.unlock("").unwrap();
+    let view = new.search(&mut node, |_| ()).unwrap();
+    assert!(!view.needs_search && total(&view) > 0);
+    assert!(!new.update(&mut node).unwrap().needs_search);
+}
+
 #[test]
 fn a_node_that_knows_less_is_not_believed() {
     let files = Files::new();
