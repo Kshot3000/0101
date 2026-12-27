@@ -1,3 +1,5 @@
+mod first_sync;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,
@@ -124,11 +126,16 @@ impl Disk {
         if let Some(left) = &mut contents.writes_left {
             *left = left.checked_sub(1).ok_or(io::Error::other("the power failed"))?;
         }
+        // Keeping track of what is safe takes long, so only if it matters.
+        let can_fail = contents.writes_left.is_some();
         match step {
             Some(step) => {
                 step.apply(&mut contents.now);
-                contents.unsafe_steps.push(step);
+                if can_fail {
+                    contents.unsafe_steps.push(step);
+                }
             }
+            None if !can_fail => {}
             None => {
                 contents.safe = contents.now.clone();
                 contents.unsafe_steps.clear();
@@ -166,17 +173,31 @@ fn genesis() -> Genesis {
     Genesis::new(Network::Local, START, "").unwrap()
 }
 
-/// Opens a chain on which history is final after 30 blocks.
-fn open(disk: &Disk) -> Result<Chain, StorageError> {
+/// Rules by which history is final after 30 blocks.
+fn rules() -> HeaderDag {
     let easiest = CompactTarget::from_target(primitive_types::U256::MAX);
     // Short enough for old headers to leave the memory in these tests.
     let depths = Depths { history: 150, ..Depths::new(25, 30) };
-    let headers = HeaderDag::new(&genesis().block().header, easiest, depths).unwrap();
-    Chain::load(Builder::new().create_with_backend(disk.clone())?, genesis(), headers)
+    HeaderDag::new(&genesis().block().header, easiest, depths).unwrap()
+}
+
+/// Opens a chain with these [`rules`].
+fn open(disk: &Disk) -> Result<Chain, StorageError> {
+    Chain::load(Builder::new().create_with_backend(disk.clone())?, genesis(), rules())
 }
 
 /// Mines a block for [`KEYS`] on the given parents.
-fn mine(headers: &HeaderDag, mut parents: Vec<Hash256>, payments: Vec<Transaction>) -> Block {
+fn mine(headers: &HeaderDag, parents: Vec<Hash256>, payments: Vec<Transaction>) -> Block {
+    mine_stating(headers, parents, payments, |_| Hash256::default())
+}
+
+/// `root` gives the hash of the unspent outputs as seen from a block.
+fn mine_stating(
+    headers: &HeaderDag,
+    mut parents: Vec<Hash256>,
+    payments: Vec<Transaction>,
+    root: impl FnOnce(&Hash256) -> Hash256,
+) -> Block {
     parents.sort_unstable();
     let required = headers.requirements(&parents).unwrap();
     // Every block is different, even with the same parents.
@@ -186,7 +207,7 @@ fn mine(headers: &HeaderDag, mut parents: Vec<Hash256>, payments: Vec<Transactio
         version: BLOCK_VERSION,
         tx_root: tx_root(&coinbase, &payments),
         witness_root: witness_root(&payments),
-        state_root: Hash256::default(),
+        state_root: root(&required.state_block),
         timestamp_ms: START + required.placement.blue_score * STEP,
         target: required.target,
         parents,
@@ -233,7 +254,7 @@ static STORY: LazyLock<Story> = LazyLock::new(|| {
     }
     chain.finalize().unwrap();
     drop(chain);
-    let bytes = disk.0.lock().unwrap().safe.clone();
+    let bytes = disk.0.lock().unwrap().now.clone();
 
     let mut chain = open(&Disk::from_bytes(bytes.clone(), None)).unwrap();
     let mut random = Random(1);

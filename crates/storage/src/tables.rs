@@ -13,14 +13,15 @@ use zero1_core::{
 use crate::StorageError;
 
 /// Goes up whenever the tables change.
-pub const FORMAT: u32 = 4;
+pub const FORMAT: u32 = 5;
 
 type Id = [u8; 32];
 /// An encoded address.
 pub type Owner = [u8; 33];
 
 /// `format`, `genesis`, `tip`, `base`, `final` and `root`, which is the hash of
-/// the unspent outputs.
+/// the unspent outputs. Also `start` if a [`crate::FirstSync`] made the file: the
+/// block that the node started with.
 pub const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 /// A [`zero1_consensus::headers::HeaderRecord`] for each block that the node
 /// keeps in memory.
@@ -34,6 +35,9 @@ pub const CHAIN: TableDefinition<u64, u64> = TableDefinition::new("chain");
 pub const POSITIONS: TableDefinition<Id, u64> = TableDefinition::new("positions");
 /// Blocks without their signatures, by id.
 pub const BLOCKS: TableDefinition<Id, &[u8]> = TableDefinition::new("blocks");
+/// The headers of blocks whose contents this node never had, because it started
+/// with the unspent outputs of a later block. By id.
+pub const OLD_HEADERS: TableDefinition<Id, &[u8]> = TableDefinition::new("old headers");
 /// The signatures of all payments in a block, by its id. Blocks without payments
 /// have no entry, and neither have those whose signatures were discarded.
 pub const SIGNATURES: TableDefinition<Id, &[u8]> = TableDefinition::new("signatures");
@@ -53,6 +57,15 @@ pub const TREE: TableDefinition<(u8, Id), &[u8]> = TableDefinition::new("tree");
 pub const APPLIED: TableDefinition<Id, &[u8]> = TableDefinition::new("applied");
 /// Hashes of all unspent outputs, by block.
 pub const ROOTS: TableDefinition<Id, Id> = TableDefinition::new("roots");
+
+/// The blocks whose view of the unspent outputs can still be downloaded, numbered
+/// in order.
+pub const SNAPSHOTS: TableDefinition<u64, Id> = TableDefinition::new("snapshots");
+/// The [`zero1_core::state_root::StateParts`] of each snapshot.
+pub const PARTS: TableDefinition<u64, &[u8]> = TableDefinition::new("parts");
+/// Entries of [`UTXOS`] as they were at a snapshot, if they changed before the
+/// next one. Empty if there was none.
+pub const CHANGED: TableDefinition<(u64, Id), &[u8]> = TableDefinition::new("changed");
 
 pub fn get_meta<T: Decode>(
     table: &impl ReadableTable<&'static str, &'static [u8]>,

@@ -254,6 +254,9 @@ pub struct BlockDag {
     best: Index,
     /// The newest block that can no longer be undone.
     final_block: Index,
+    /// Whether to accept blocks that do not have the final block behind them. See
+    /// [`BlockDag::accept_parallel_to_final`].
+    accepts_parallel: bool,
 }
 
 /// The oldest block in memory. Before anything is forgotten, this is genesis.
@@ -304,6 +307,7 @@ impl BlockDag {
             depths,
             best: OLDEST,
             final_block: OLDEST,
+            accepts_parallel: false,
         };
         records.into_iter().for_each(|record| dag.link(record));
         dag
@@ -353,6 +357,16 @@ impl BlockDag {
         Some(self.record_at(*self.index.get(id)?))
     }
 
+    /// The records of a block and of everything in memory behind it. With these,
+    /// [`BlockDag::restore`] goes back to when it was the only tip. `None` if it
+    /// is not in memory.
+    pub fn records_behind(&self, id: &Hash256) -> Option<Vec<Record>> {
+        let block = *self.index.get(id)?;
+        // A block always comes after those behind it.
+        let behind = (0..=block).filter(|&other| other == block || self.is_before(other, block));
+        Some(behind.map(|block| self.record_at(block)).collect())
+    }
+
     fn record_at(&self, block: Index) -> Record {
         let node = &self.nodes[block];
         let counts = node.parallel_blues.iter();
@@ -395,9 +409,15 @@ impl BlockDag {
         let removed = removed.into_iter().map(|block| self.nodes[block].id).collect();
         let records: Vec<_> = kept.into_iter().map(|block| self.record_at(block)).collect();
         let (best, final_block) = (self.selected_tip(), self.final_block());
-        *self = Self::link_all(records, self.depths);
+        let accepts_parallel = self.accepts_parallel;
+        *self = Self { accepts_parallel, ..Self::link_all(records, self.depths) };
         (self.best, self.final_block) = (self.index[&best], self.index[&final_block]);
         Some(Pruned { chain, removed })
+    }
+
+    /// Changes [`Depths::history`]. It must not get less.
+    pub(crate) fn set_history(&mut self, history: u64) {
+        self.depths.history = history;
     }
 
     /// How many blocks are in memory.
@@ -582,8 +602,19 @@ impl BlockDag {
             && self.nodes[candidate].depth > self.nodes[self.final_block].depth
         {
             self.final_block = candidate;
+            self.accepts_parallel = false;
         }
         self.final_block()
+    }
+
+    /// Accepts blocks parallel to the final block, until a later one is final.
+    ///
+    /// A node that starts with a final block and has nothing after it needs this.
+    /// The next blocks merge some that were mined at the same time as that block.
+    /// Other nodes got those long before it was final. The final block itself
+    /// still stays on the selected chain.
+    pub(crate) fn accept_parallel_to_final(&mut self) {
+        self.accepts_parallel = true;
     }
 
     /// Continues with a block that was final before. Returns false if the block
@@ -647,7 +678,9 @@ impl BlockDag {
     /// reason to keep it. It could be junk made with old, low difficulty.
     fn check_finality(&self, parents: &[Index]) -> Result<(), DagError> {
         let knows_final = |&parent: &Index| {
-            parent == self.final_block || self.is_before(self.final_block, parent)
+            self.accepts_parallel
+                || parent == self.final_block
+                || self.is_before(self.final_block, parent)
         };
         if parents.iter().any(knows_final) { Ok(()) } else { Err(DagError::AgainstFinality) }
     }

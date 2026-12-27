@@ -10,7 +10,7 @@ use redb::{ReadableTable, Table};
 use zero1_core::{
     encoding::{Decode, DecodeError, Encode, Reader},
     hash::Hash256,
-    state_root::StateBranch,
+    state_root::{PARTS, StateBranch, StateParts, part_of, part_start},
 };
 
 use crate::{StorageError, tables::decode_utxo};
@@ -22,16 +22,6 @@ const DIGITS: u8 = 64;
 
 #[derive(Default)]
 struct Branches([StateBranch; 16]);
-
-impl Branches {
-    fn join(&self) -> StateBranch {
-        let mut level = self.0.to_vec();
-        while level.len() > 1 {
-            level = level.chunks(2).map(|pair| StateBranch::join(pair[0], pair[1])).collect();
-        }
-        level[0]
-    }
-}
 
 impl Encode for Branches {
     /// Two bits for the kind of each branch, then the hashes there are.
@@ -76,6 +66,58 @@ pub fn update_tree(
     changed: &[Hash256],
 ) -> Result<Hash256, StorageError> {
     Ok(update(tree, utxos, changed, 0, Hash256::default())?.hash())
+}
+
+/// How many digits the keys in one part have in common.
+const PART_DIGITS: u8 = 3;
+
+/// The hashes of all parts. The tree must be up to date.
+pub fn read_parts(
+    tree: &TreeTable,
+    utxos: &impl ReadableTable<[u8; 32], &'static [u8]>,
+) -> Result<StateParts, StorageError> {
+    let mut parts = vec![StateBranch::Empty; PARTS];
+    for (first, group) in (0..).step_by(16).zip(parts.chunks_mut(16)) {
+        let (prefix, depth) = (part_start(first), PART_DIGITS - 1);
+        if let Some(bytes) = tree.get((depth, prefix.0))? {
+            group.copy_from_slice(&Branches::from_bytes(bytes.value())?.0);
+        } else if let Some(entry) = utxos.range(prefix.0..=last_key(prefix, depth).0)?.next() {
+            // The only one here.
+            let (key, value) = entry?;
+            let (outpoint, entry) = decode_utxo(value.value())?;
+            group[part_of(&Hash256(key.value())) - first] = StateBranch::output(&outpoint, &entry);
+        }
+    }
+    Ok(StateParts::new(parts).expect("one for each part"))
+}
+
+/// Works out the tree of one part whose outputs are all new.
+pub fn build_part(
+    tree: &mut TreeTable,
+    utxos: &impl ReadableTable<[u8; 32], &'static [u8]>,
+    part: usize,
+) -> Result<StateBranch, StorageError> {
+    update(tree, utxos, &[], PART_DIGITS, part_start(part))
+}
+
+/// Adds the levels above the parts once all of them are built. Returns the hash
+/// of everything.
+pub fn join_parts(tree: &mut TreeTable, parts: &StateParts) -> Result<Hash256, StorageError> {
+    let mut level = parts.branches().to_vec();
+    for depth in (0..PART_DIGITS).rev() {
+        let mut above = Vec::with_capacity(level.len() / 16);
+        for (number, group) in level.chunks(16).enumerate() {
+            let branches = Branches(group.try_into().expect("a power of 16"));
+            let all = StateBranch::join_all(group);
+            if matches!(all, StateBranch::Many(_)) {
+                let prefix = part_start(number << (4 * (PART_DIGITS - depth)));
+                tree.insert((depth, prefix.0), branches.to_bytes().as_slice())?;
+            }
+            above.push(all);
+        }
+        level = above;
+    }
+    Ok(level[0].hash())
 }
 
 /// Updates the branch of all keys that start with the first `depth` digits of
@@ -125,7 +167,7 @@ fn update(
         changed = rest;
     }
 
-    let all = branches.join();
+    let all = StateBranch::join_all(&branches.0);
     if matches!(all, StateBranch::Many(_)) {
         tree.insert((depth, prefix.0), branches.to_bytes().as_slice())?;
     } else if !is_new {

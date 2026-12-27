@@ -7,16 +7,24 @@
 //! Signatures take up most of the space, but nobody needs them once a block is
 //! old. They are stored apart from the rest, so that a node can discard them.
 //!
+//! A new node can start with the unspent outputs of a recent block instead of
+//! replaying all payments, see [`FirstSync`]. Every node keeps what others need
+//! for that.
+//!
 //! Only recent headers are also kept in memory, because the block order is
 //! worked out from them. They are read again when a node starts.
 
+mod first_sync;
+mod snapshot;
 mod state;
 mod tables;
 #[cfg(test)]
 mod tests;
-
-pub use state::DiskView;
 mod tree;
+
+pub use first_sync::{FirstSync, FirstSyncError};
+pub use snapshot::CoinPage;
+pub use state::DiskView;
 
 use std::{collections::HashSet, ops::Bound, path::Path, sync::Arc};
 
@@ -33,8 +41,8 @@ use zero1_consensus::{
 };
 use zero1_core::{
     address::Address,
-    block::{Block, BlockError},
-    encoding::{Decode, DecodeError, Encode},
+    block::{Block, BlockError, BlockHeader},
+    encoding::{Decode, DecodeError, Encode, Reader},
     hash::Hash256,
     state_root::state_key,
     transaction::{OutPoint, Transaction},
@@ -45,8 +53,8 @@ use zero1_core::{
 use crate::{
     state::{DiskBlocks, DiskState, Failure},
     tables::{
-        BLOCKS, CHAIN, FORMAT, HEADERS, HISTORY, META, OWNERS, POSITIONS, ROOTS, SIGNATURES,
-        SIGNED, UTXOS, decode_utxo, get_block, get_meta, owner, put_block, set_meta,
+        BLOCKS, CHAIN, FORMAT, HEADERS, HISTORY, META, OLD_HEADERS, OWNERS, POSITIONS, ROOTS,
+        SIGNATURES, SIGNED, UTXOS, decode_utxo, get_block, get_meta, owner, put_block, set_meta,
     },
 };
 
@@ -67,6 +75,9 @@ pub enum StorageError {
     OtherNetwork,
     #[error("the file was written by another version of the program")]
     OtherFormat,
+    /// See [`FirstSync`].
+    #[error("the file comes from a first sync that did not finish")]
+    Unfinished,
     /// Writing failed earlier. What is on disk is still good.
     #[error("the chain must be opened again after an error")]
     Stopped,
@@ -135,6 +146,9 @@ impl Chain {
         {
             let mut meta = transaction.open_table(META)?;
             if meta.get("format")?.is_none() {
+                if !transaction.open_table(HISTORY)?.is_empty()? {
+                    return Err(StorageError::Unfinished);
+                }
                 for name in ["genesis", "tip", "base", "final"] {
                     set_meta(&mut meta, name, &genesis.id())?;
                 }
@@ -158,6 +172,12 @@ impl Chain {
             headers = headers
                 .restore(records, &get_meta(&meta, "final")?)
                 .ok_or(StorageError::Damaged("the headers do not fit together"))?;
+            // True until something later is final.
+            if meta.get("start")?.is_some()
+                && get_meta::<Hash256>(&meta, "start")? == headers.dag().final_block()
+            {
+                headers.accept_parallel_to_final();
+            }
             if get_meta::<Hash256>(&meta, "tip")? != headers.dag().selected_tip() {
                 return Err(StorageError::Damaged("the balances are not those of the tip"));
             }
@@ -165,6 +185,7 @@ impl Chain {
         // Creates the other tables, so that they can be read from now on.
         DiskBlocks::open(&transaction, &Failure::default())?;
         transaction.open_table(SIGNED)?;
+        transaction.open_table(OLD_HEADERS)?;
         DiskState::open(&transaction, &Failure::default())?;
         transaction.commit()?;
         Ok(Self { db, genesis, headers, kept_signatures: None, stopped: false })
@@ -242,6 +263,7 @@ impl Chain {
                 }
                 extend_history(&transaction, &pruned.chain)?;
             }
+            snapshot::discard_old(&transaction)?;
             if let Some(kept) = self.kept_signatures {
                 discard_signatures(&transaction, self.headers.dag(), kept)?;
             }
@@ -251,9 +273,11 @@ impl Chain {
         Ok(block)
     }
 
-    /// How many blocks were added, whether or not they are still in memory.
+    /// How many blocks were added, whether or not they are still in memory. Those
+    /// of which only the header was ever here count too.
     pub fn block_count(&self) -> Result<u64, StorageError> {
-        Ok(self.db.begin_read()?.open_table(BLOCKS)?.len()?)
+        let read = self.db.begin_read()?;
+        Ok(read.open_table(BLOCKS)?.len()? + read.open_table(OLD_HEADERS)?.len()?)
     }
 
     /// Whether a block was added before, or is genesis.
@@ -261,7 +285,22 @@ impl Chain {
         if self.headers.dag().contains(id) || *id == self.genesis.id() {
             return Ok(true);
         }
-        Ok(self.db.begin_read()?.open_table(BLOCKS)?.get(id.0)?.is_some())
+        let read = self.db.begin_read()?;
+        Ok(read.open_table(BLOCKS)?.get(id.0)?.is_some()
+            || read.open_table(OLD_HEADERS)?.get(id.0)?.is_some())
+    }
+
+    /// The header of a block that was added before, even if its contents never
+    /// were here. `None` for genesis, which is not stored.
+    pub fn header(&self, id: &Hash256) -> Result<Option<BlockHeader>, StorageError> {
+        let read = self.db.begin_read()?;
+        // A block starts with its header.
+        for table in [read.open_table(OLD_HEADERS)?, read.open_table(BLOCKS)?] {
+            if let Some(bytes) = table.get(id.0)? {
+                return Ok(Some(BlockHeader::decode(&mut Reader::new(bytes.value()))?));
+            }
+        }
+        Ok(None)
     }
 
     /// The last block at or before `position` on the part of the selected chain
@@ -304,7 +343,7 @@ impl Chain {
     }
 
     /// A block that was added before. `None` for genesis, which is not stored,
-    /// and if the signatures were discarded.
+    /// if the signatures were discarded, and if only its header was ever here.
     pub fn block(&self, id: &Hash256) -> Result<Option<Arc<Block>>, StorageError> {
         let read = self.db.begin_read()?;
         let (blocks, signatures) = (read.open_table(BLOCKS)?, read.open_table(SIGNATURES)?);
