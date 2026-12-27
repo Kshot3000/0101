@@ -408,19 +408,41 @@ fn the_disk_agrees_with_memory_after_every_block() {
 /// Cuts the power after any number of writes, with recent writes half done.
 #[test]
 fn a_power_failure_never_breaks_the_chain() {
+    lose_power(None);
+}
+
+/// The same if only every few blocks are saved. Then some may be missing, but
+/// what is there fits together.
+#[test]
+fn a_power_failure_costs_only_what_was_not_saved() {
+    lose_power(Some(5));
+}
+
+fn lose_power(save_every: Option<usize>) {
+    // How many blocks were added, how many of them are safe, and whether all were
+    // added.
     let run = |chain: &mut Chain, blocks: &[Block]| {
-        let mut done = 0;
+        if save_every.is_some() {
+            chain.save_later();
+        }
+        let (mut done, mut safe) = (0, 0);
         for (i, block) in blocks.iter().enumerate() {
             match add(chain, block) {
                 Ok(_) => done += 1,
-                Err(AddError::Storage(_)) => return (done, false),
+                Err(AddError::Storage(_)) => return (done, safe, false),
                 Err(error) => panic!("{error}"),
             }
             if i % 7 == 6 && chain.finalize().is_err() {
-                return (done, false);
+                return (done, safe, false);
+            }
+            if save_every.is_none_or(|every| done % every == 0) {
+                if chain.save().is_err() {
+                    return (done, safe, false);
+                }
+                safe = done;
             }
         }
-        (done, true)
+        (done, safe, true)
     };
     // What the disk must hold after each number of blocks.
     let mut chain = open(&Disk::from_bytes(STORY.disk.clone(), None)).unwrap();
@@ -432,36 +454,43 @@ fn a_power_failure_never_breaks_the_chain() {
     drop(chain);
 
     let mut random = Random(7);
-    let mut failures = 0;
+    let (mut failures, mut lost) = (0, 0);
     let mut writes = 0;
     loop {
         writes += 1 + random.below(12);
         let disk = Disk::from_bytes(STORY.disk.clone(), Some(writes));
-        let done = match open(&disk) {
+        let (done, safe) = match open(&disk) {
             Ok(mut chain) => {
-                let (done, finished) = run(&mut chain, &STORY.blocks);
+                let (done, safe, finished) = run(&mut chain, &STORY.blocks);
                 if finished {
                     break;
                 }
                 // Nothing more is accepted, since memory may be ahead.
                 let result = add(&mut chain, &STORY.blocks[0]);
                 assert!(matches!(result, Err(AddError::Storage(StorageError::Stopped))));
-                done
+                (done, safe)
             }
-            Err(_) => 0,
+            Err(_) => (0, 0),
         };
         failures += 1;
 
         let mut chain =
             open(&Disk::from_bytes(disk.after_power_failure(&mut random), None)).unwrap();
-        // Every finished block is there, and perhaps the one after it.
+        // Every saved block is there, and perhaps some after it, up to the one that
+        // was being added.
         let found = contents(&chain);
-        let survived = if found == expected[done] { done } else { done + 1 };
-        assert_eq!(found, expected[survived]);
-        assert!(run(&mut chain, &STORY.blocks[survived..]).1);
+        let last = (done + 1).min(STORY.blocks.len());
+        let survived = (safe..=last).find(|count| found == expected[*count]);
+        let survived = survived.expect("the chain is as it was after some block");
+        if save_every.is_none() {
+            assert!(survived >= done);
+        }
+        lost += done.saturating_sub(survived);
+        assert!(run(&mut chain, &STORY.blocks[survived..]).2);
         assert_eq!(&contents(&chain), expected.last().unwrap());
     }
-    assert!(failures > 50, "{failures}");
+    assert!(failures > 50 || save_every.is_some() && failures > 20, "{failures}");
+    assert_eq!(lost > 0, save_every.is_some());
 }
 
 /// Adds and removes outputs whose keys have a lot in common, and compares with
