@@ -6,7 +6,8 @@
 
 use std::{
     cell::Cell,
-    io::Read,
+    fs,
+    io::{ErrorKind, Read},
     path::{Path, PathBuf},
     process::{self, Stdio},
     sync::{
@@ -66,6 +67,12 @@ pub struct NodeProgram {
 }
 
 impl Options {
+    /// Exists if the owner wants the node to help new people join. The node itself
+    /// cannot write here, so it cannot decide this.
+    fn volunteer_file(&self) -> PathBuf {
+        self.folder.join(format!("{}-volunteer.txt", self.network.name()))
+    }
+
     fn node_folder(&self) -> PathBuf {
         self.folder.join(self.network.name())
     }
@@ -95,6 +102,10 @@ pub enum NodeState {
         router: Option<String>,
         /// How the last visit to the public address book went.
         directory: Option<String>,
+        /// Whether it helps new people join, for all to see.
+        is_public: bool,
+        /// Whether this program has started it.
+        is_ours: bool,
     },
     Failed(String),
 }
@@ -299,6 +310,8 @@ pub struct Backend {
     events: Receiver<Event>,
     wake: Wake,
     stop: Arc<AtomicBool>,
+    /// Whether the owner wants the node to help new people join.
+    wants_public: Arc<AtomicBool>,
     stop_mining: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
 }
@@ -310,12 +323,14 @@ impl Backend {
         let state = Shared::default();
         let wake: Wake = Arc::new(wake);
         let stop = Arc::new(AtomicBool::new(false));
+        let wants_public = Arc::new(AtomicBool::new(options.volunteer_file().exists()));
         let (commands, receiver) = mpsc::channel();
         let (sender, events) = mpsc::channel();
         let node = {
             let (options, state) = (options.clone(), state.clone());
             let (stop, wake) = (stop.clone(), wake.clone());
-            thread::spawn(move || run_node(&options, &state, &stop, &wake))
+            let wants_public = wants_public.clone();
+            thread::spawn(move || run_node(&options, &state, &stop, &wants_public, &wake))
         };
         let keeper = Keeper {
             network: options.network,
@@ -336,6 +351,7 @@ impl Backend {
             events,
             wake,
             stop,
+            wants_public,
             stop_mining: Arc::default(),
             threads: vec![node, wallet],
         }
@@ -348,6 +364,27 @@ impl Backend {
     /// Whether other computers take part.
     pub fn is_shared(&self) -> bool {
         self.options.is_shared
+    }
+
+    /// Lets the node help new people join, for all to see, or stops that. The node
+    /// starts anew for this.
+    pub fn volunteer(&self, is_public: bool) -> Result<(), String> {
+        let path = self.options.volunteer_file();
+        let result = if is_public {
+            fs::write(path, "This node helps new people join. Delete this file to stop that.\n")
+        } else {
+            fs::remove_file(path)
+        };
+        match result {
+            Err(error) if error.kind() != ErrorKind::NotFound => return Err(error.to_string()),
+            _ => {}
+        }
+        self.wants_public.store(is_public, Ordering::Relaxed);
+        Ok(())
+    }
+
+    pub fn wants_public(&self) -> bool {
+        self.wants_public.load(Ordering::Relaxed)
     }
 
     pub fn state(&self) -> State {
@@ -421,19 +458,32 @@ impl Drop for Backend {
 
 /// Keeps a node running until `stop` is set. If someone has started one with the
 /// same folder already, that one is used.
-fn run_node(options: &Options, state: &Shared, stop: &AtomicBool, wake: &Wake) {
+fn run_node(
+    options: &Options,
+    state: &Shared,
+    stop: &AtomicBool,
+    wants_public: &AtomicBool,
+    wake: &Wake,
+) {
     let folder = options.node_folder();
     let folder = folder.as_path();
     let is_shared = options.is_shared;
     let is_stopping = || stop.load(Ordering::Relaxed);
     while !is_stopping() {
         if Client::open(folder).is_ok() {
-            watch_node(folder, is_shared, state, stop, wake);
+            watch_node(folder, is_shared, false, state, &is_stopping, wake);
             continue;
         }
-        if let Err(error) = run_program(&options.node, folder, is_shared, state, stop, wake) {
+        let is_public = wants_public.load(Ordering::Relaxed);
+        let has_changed = || wants_public.load(Ordering::Relaxed) != is_public;
+        let is_over = || is_stopping() || has_changed();
+        let result = run_program(options, is_public, state, &is_over, wake);
+        if let Err(error) = result {
             lock(state).node = NodeState::Failed(error);
             wake();
+        } else if has_changed() {
+            // It starts anew at once.
+            continue;
         }
         pause(stop);
     }
@@ -447,17 +497,20 @@ fn pause(stop: &AtomicBool) {
     }
 }
 
-/// Runs the node as a program of its own until it ends or `stop` is set.
+/// Runs the node as a program of its own until it ends or `is_over`.
 fn run_program(
-    program: &NodeProgram,
-    folder: &Path,
-    is_shared: bool,
+    options: &Options,
+    is_public: bool,
     state: &Shared,
-    stop: &AtomicBool,
+    is_over: &dyn Fn() -> bool,
     wake: &Wake,
 ) -> Result<(), String> {
-    let mut command = process::Command::new(&program.path);
-    command.args(&program.arguments).arg("--folder").arg(folder).arg("--until-closed");
+    let folder = options.node_folder();
+    let mut command = process::Command::new(&options.node.path);
+    command.args(&options.node.arguments).arg("--folder").arg(&folder).arg("--until-closed");
+    if is_public {
+        command.args(["--public", "yes"]);
+    }
     command.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
     let mut child = command.spawn().map_err(|error| format!("The node cannot start: {error}"))?;
     let mut errors = child.stderr.take().expect("it was asked for");
@@ -475,14 +528,14 @@ fn run_program(
             Ok(None) => {}
             Err(error) => return Err(error.to_string()),
         }
-        if stop.load(Ordering::Relaxed) {
+        if is_over() {
             input = None;
             if Instant::now() > *end.get_or_insert_with(|| Instant::now() + PATIENCE / 2) {
                 // Nothing that was saved gets lost.
                 let _ = child.kill();
             }
         } else {
-            watch_node(folder, is_shared, state, stop, wake);
+            watch_node(&folder, options.is_shared, true, state, is_over, wake);
         }
         thread::sleep(Duration::from_millis(20));
     };
@@ -496,10 +549,17 @@ fn run_program(
     Err(if text.is_empty() { format!("The node ended: {status}") } else { text.into() })
 }
 
-/// Shows what the node does until it can no longer be reached or `stop` is set.
-fn watch_node(folder: &Path, is_shared: bool, state: &Shared, stop: &AtomicBool, wake: &Wake) {
+/// Shows what the node does until it can no longer be reached or `is_over`.
+fn watch_node(
+    folder: &Path,
+    is_shared: bool,
+    is_ours: bool,
+    state: &Shared,
+    is_over: &dyn Fn() -> bool,
+    wake: &Wake,
+) {
     let Ok(mut client) = Client::open(folder) else { return };
-    while !stop.load(Ordering::Relaxed) {
+    while !is_over() {
         let Ok(status) = client.status() else { break };
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
         let progress = match is_shared {
@@ -512,6 +572,8 @@ fn watch_node(folder: &Path, is_shared: bool, state: &Shared, stop: &AtomicBool,
             progress,
             router: status.router,
             directory: status.directory,
+            is_public: status.is_public,
+            is_ours,
         };
         let mut state = lock(state);
         if state.node != new {
@@ -523,7 +585,7 @@ fn watch_node(folder: &Path, is_shared: bool, state: &Shared, stop: &AtomicBool,
         }
         thread::sleep(Duration::from_millis(500));
     }
-    if !stop.load(Ordering::Relaxed) {
+    if !is_over() {
         lock(state).node = NodeState::Starting;
         wake();
     }
@@ -909,6 +971,7 @@ mod tests {
                 listen: None,
                 router: None,
                 directory: None,
+                is_public: false,
                 peers: vec![peer; connections],
                 known_nodes: 0,
             }

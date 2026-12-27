@@ -111,6 +111,7 @@ impl NodeLink for TestNode {
             listen: None,
             router: None,
             directory: None,
+            is_public: false,
             peers: if self.is_fetching { vec![peer] } else { vec![] },
             known_nodes: 0,
         })

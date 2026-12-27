@@ -32,15 +32,9 @@ Options:
                    than ten times slower.
   --network <name> \"local\" for the private network, or \"test\" for the public
                    test network.
-  --public <yes|no>
-                   On the test network, let strangers call this node, so that new
-                   ones find others. It opens a port of the router at your home
-                   and lists the node in the public address book of BitTorrent
-                   programs. Anyone can then see your internet address and that
-                   you run 0101. Default: \"no\". The node then only calls others,
-                   and takes no calls.
   --router <yes|no>
-                   Whether to ask that router. Default: \"yes\" for a public node.
+                   Whether a volunteer's node asks the router at home to let
+                   others in. Default: \"yes\".
 
 To rehearse the test network with \"--network test\" and a --folder of its own:
   --start <time>   When it started, as the first node prints it.
@@ -94,7 +88,7 @@ fn run(mut arguments: impl Iterator<Item = String>) -> Result<(), Error> {
             "--light" => mode = Some(Mode::Light),
             "--network" => network = Some(network_option(&value()?)?),
             "--start" => start = Some(value()?),
-            "--public" | "--router" | "--listen" | "--connect" => {
+            "--router" | "--listen" | "--connect" => {
                 let value = value()?;
                 arguments_of_node.extend([argument, value]);
             }

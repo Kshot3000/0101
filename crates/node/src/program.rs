@@ -961,6 +961,7 @@ impl<P: Pow> Node<P> {
             listen: self.listen,
             router: lock(&self.shared.router).clone(),
             directory: self.visited.clone(),
+            is_public: self.config.is_public,
             peers: self
                 .peers
                 .values()

@@ -451,6 +451,20 @@ fn the_window_joins_others() {
     assert!(window.sees("This network is for testing."));
     window.press("More");
     assert!(window.sees("Connected to 1 other computer."));
+
+    // Nobody is a volunteer without having said so, and it lasts.
+    assert!(!window.sees("You are a volunteer"));
+    window.press("Become a volunteer");
+    window.wait_to_see("You are a volunteer. Thank you!");
+    drop(window);
+    let mut window = Window::open_in(folders[1].path(), Network::Local, true, &arguments);
+    window.wait_to_see("1 connection");
+    window.press("More");
+    window.wait_to_see("You are a volunteer. Thank you!");
+    window.press("Stop helping");
+    window.wait_to_see("Become a volunteer");
+    assert!(!window.sees("You are a volunteer"));
+    window.wait_to_see("1 connection");
     window.press("Home");
 
     // What is mined here arrives there.
@@ -513,6 +527,7 @@ fn a_first_sync_shows_how_far_it_is() {
         listen: None,
         router: Some("no router answered".into()),
         directory: Some("it names 3 addresses".into()),
+        is_public: false,
         peers: vec![PeerStatus { node: ([1, 2, 3, 4], 5).into(), outgoing: true }; 2],
         known_nodes: 2,
     }));
@@ -536,6 +551,8 @@ fn a_first_sync_shows_how_far_it_is() {
     assert!(window.sees("Connected to 2 other computers."));
     assert!(window.sees("Your router: no router answered."));
     assert!(window.sees("Public address book: it names 3 addresses."));
+    // It is not for this program to change.
+    assert!(window.sees("This node was started in a terminal."));
     window.press("Home");
     {
         let mut status = status.lock().unwrap();

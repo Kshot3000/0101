@@ -122,6 +122,8 @@ pub struct Status {
     pub router: Option<String>,
     /// How the last visit to the public address book of BitTorrent programs went.
     pub directory: Option<String>,
+    /// Whether its owner lets everyone know where it is.
+    pub is_public: bool,
     pub peers: Vec<PeerStatus>,
     /// How many other nodes it has heard of.
     pub known_nodes: u64,
