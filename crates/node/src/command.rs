@@ -58,8 +58,7 @@ Options:
   --confine <yes|no>  Whether the node gives up everything it doesn't need before it
                       talks to anyone: your files, other folders than its own,
                       and starting programs. If someone ever finds a hole in
-                      it, this protects your computer. Works on Linux and
-                      macOS. Default: \"yes\".
+                      it, this protects your computer. Default: \"yes\".
   --until-closed      Stop when the standard input ends, for programs that start
                       a node and should not leave it behind.
   --control-port <n>  The port for wallets and miners on this computer.

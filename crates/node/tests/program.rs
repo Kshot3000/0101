@@ -763,7 +763,7 @@ fn a_node_does_not_outlive_the_program_that_started_it() {
     let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
     let limits = lines.find(|line| line.as_ref().unwrap().starts_with("limits")).unwrap().unwrap();
-    if cfg!(any(target_os = "linux", target_os = "macos")) {
+    if cfg!(any(target_os = "linux", target_os = "macos", windows)) {
         assert!(!limits.contains("none"), "{limits}");
     }
     Client::open(folder.path()).unwrap().status().unwrap();

@@ -21,13 +21,13 @@ fn main() {
         inside(Path::new(&paths[0]), Path::new(&paths[1]));
         return;
     }
-    if !cfg!(any(target_os = "linux", target_os = "macos")) {
+    if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
         assert_eq!(confine(&env::temp_dir()), Ok(Confined::No));
         println!("nothing is limited on this system yet");
         return;
     }
 
-    // On macOS, only the files of people are out of reach, not all others.
+    // On macOS and Windows, only the files of people are out of reach, not all others.
     let home = TempDir::new_in(env::home_dir().unwrap()).unwrap();
     let own = home.path().join("own");
     fs::create_dir(&own).unwrap();
@@ -37,7 +37,7 @@ fn main() {
     let _listener = std::os::unix::net::UnixListener::bind(home.path().join("socket")).unwrap();
     let program = env::current_exe().unwrap();
     let inside = Command::new(program).arg("inside").arg(&own).arg(home.path()).status().unwrap();
-    assert!(inside.success());
+    assert!(inside.success(), "{inside}");
     assert_eq!(fs::read_to_string(home.path().join("wallet")).unwrap(), "secret");
     assert_eq!(fs::read_to_string(own.join("new")).unwrap(), "yes");
     println!("a confined program can do only what it should");
@@ -83,11 +83,24 @@ fn inside(own: &Path, home: &Path) {
         let other = format!("/proc/{}/cmdline", std::os::unix::process::parent_id());
         refused("see what other programs do", fs::read(other).err());
     }
-    refused("write to /tmp", fs::write("/tmp/zero1-should-not-exist", "").err());
+    let temporary = env::temp_dir().join("zero1-should-not-exist");
+    refused("write to the temporary folder", fs::write(temporary, "").err());
+    #[cfg(windows)]
+    {
+        // The second best would do for an unusual Windows, but not here.
+        assert_eq!(confined, Confined::Fully);
+        // On other disks, all users of the computer can often read everything. If the
+        // project is on one, then so is this program.
+        refused("read other programs", fs::read(env::current_exe().unwrap()).err());
+        let shell = Path::new(&env::var_os("SystemRoot").unwrap()).join(r"System32\cmd.exe");
+        let shell = Command::new(shell).arg("/c exit").status();
+        refused("start programs", shell.err());
+    }
     #[cfg(unix)]
     {
         use std::os::unix::net::UnixStream;
         refused("talk to other programs", UnixStream::connect(home.join("socket")).err());
+        let shell = Command::new("/bin/sh").arg("-c").arg("true").status();
+        refused("start programs", shell.err());
     }
-    refused("start programs", Command::new("/bin/sh").arg("-c").arg("true").status().err());
 }

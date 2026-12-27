@@ -4806,6 +4806,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "zero1-confine"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.4.4",
+ "tempfile",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "zero1-consensus"
 version = "0.1.0"
 dependencies = [
@@ -4875,6 +4884,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.24",
+ "zero1-confine",
  "zero1-consensus",
  "zero1-core",
  "zero1-net",

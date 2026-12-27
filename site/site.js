@@ -356,7 +356,7 @@ None of this starts one. Its coins will have no value.
 - [ ] Dress rehearsal on one computer: many real nodes with the delays and bandwidth of home connections, and full blocks for hours
 - [x] Finding the first nodes without any servers: volunteers list theirs in the public address book of BitTorrent programs. Every other node stays unlisted, takes no calls and leaves the router closed
 - [x] Protecting the computer on Linux and macOS: the node runs apart from the wallet, with access only to its own folder and the network, so that a hole in it cannot reach anything else
-- [ ] The same protection on Windows
+- [x] The same protection on Windows
 - [x] Protecting privacy: payments first travel quietly from node to node, so that it is hard to tell which one they came from
 - [x] Writing less to the disk: new blocks are saved every ten seconds, not one by one
 - [x] Enough places while there are few volunteers: each takes 96 connections, not 32

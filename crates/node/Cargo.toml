@@ -29,6 +29,9 @@ landlock = "0.4.8"
 libc = "0.2.192"
 seccompiler = "0.5.0"
 
+[target.'cfg(windows)'.dependencies]
+zero1-confine = { version = "0.1.0", path = "../confine" }
+
 [dev-dependencies]
 redb = "5.0.1"
 tempfile = "3.27.0"
