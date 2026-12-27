@@ -55,14 +55,18 @@ mod system {
     const VERSION: ABI = ABI::V6;
 
     /// What programs need to look up names on the internet, and to learn about the
-    /// processor. Nothing private is there.
-    const READABLE: [&str; 9] = [
+    /// processor. Nothing private is there. The rest of `/proc` would show which other
+    /// programs run, and with which options.
+    const READABLE: [&str; 12] = [
         "/dev/null",
         "/dev/urandom",
         "/etc",
         "/lib",
         "/lib64",
-        "/proc",
+        "/proc/cpuinfo",
+        "/proc/meminfo",
+        "/proc/self",
+        "/proc/sys",
         "/run/systemd/resolve",
         "/sys/devices/system",
         "/usr",
@@ -157,14 +161,16 @@ mod system {
     /// Set once this program runs inside.
     const INSIDE: &str = "ZERO1_CONFINED";
 
-    /// The last rule that fits counts. All files of people are in `/Users`, and
-    /// other disks in `/Volumes`. Other programs, which could start more programs,
+    /// The last rule that fits counts. All files of people are in `/Users`,
+    /// other disks in `/Volumes`, and what programs keep for a while in the last two.
+    /// Other programs, which could start more programs,
     /// are out of reach, except for those that look up names on the internet.
     const RULES: &str = r#"(version 1)
 (allow default)
 (deny file-write*)
 (allow file-write* (literal "/dev/null") (subpath (param "FOLDER")))
-(deny file-read-data (subpath "/Users") (subpath "/Volumes") (subpath (param "HOME")))
+(deny file-read-data (subpath "/Users") (subpath "/Volumes") (subpath (param "HOME"))
+    (subpath "/private/tmp") (subpath "/private/var/folders"))
 (allow file-read-data (literal (param "PROGRAM")) (subpath (param "FOLDER")))
 (deny process-exec*)
 (allow process-exec* (literal (param "PROGRAM")))

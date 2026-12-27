@@ -10,6 +10,10 @@
 //! If some node on the way keeps the payment for itself, one of those before it
 //! offers it to everyone after a while.
 //!
+//! Someone who gets a payment on its way could ask around who has it already, and
+//! find those before them. So a node that hides a payment does the same with it as
+//! one that has never heard of it.
+//!
 //! [Dandelion++]: https://arxiv.org/abs/1805.11060
 
 use std::hash::{BuildHasher, RandomState};
@@ -29,10 +33,16 @@ const ONE_IN: u64 = 4;
 const HIDDEN_MS: f64 = 15_000.0;
 const LONGEST_HIDDEN_MS: f64 = 60_000.0;
 
+struct Hidden {
+    until: u64,
+    /// Who has passed it on to this node, or `None` for the owner.
+    from: Vec<Option<PeerId>>,
+}
+
 #[derive(Default)]
 pub(super) struct Quiet {
-    /// Payments that only the next node on the way knows of, and until when.
-    hidden: HashMap<Hash256, u64>,
+    /// Payments that only the nodes on the way know of.
+    hidden: HashMap<Hash256, Hidden>,
     relays: Vec<PeerId>,
     /// Where to pass on what comes from each node, or from the owner.
     ways: HashMap<Option<PeerId>, PeerId>,
@@ -86,11 +96,15 @@ impl<P: KeyedPow> Hub<P> {
         now_ms: u64,
     ) -> Result<(), StorageError> {
         let txid = payment.txid();
-        if self.quiet.is_hidden(&txid) {
-            // It went in a circle.
-            self.offer(txid);
-        }
-        if self.pool.get(&txid).is_some() {
+        if let Some(known) = self.pool.get(&txid) {
+            let Some(hidden) = self.quiet.hidden.get(&txid) else { return Ok(()) };
+            if *known != payment {
+                self.expel(id, Reason::BadPayment);
+            } else if !hidden.from.contains(&Some(id)) {
+                // It went in a circle, or someone wants to know if it is here. From
+                // each node it goes on only once, so it cannot go around forever.
+                self.pass_on(txid, Some(id), now_ms);
+            }
             return Ok(());
         }
         match self.add_payment(payment)? {
@@ -111,7 +125,9 @@ impl<P: KeyedPow> Hub<P> {
         // Each node waits for its own time, so that the first to give up can be any.
         let part = (self.quiet.draw() as f64 + 1.0) / 2f64.powi(64);
         let time = (-part.ln() * HIDDEN_MS).min(LONGEST_HIDDEN_MS);
-        self.quiet.hidden.insert(txid, now_ms + time as u64);
+        let until = now_ms + time as u64;
+        let hidden = self.quiet.hidden.entry(txid);
+        hidden.or_insert(Hidden { until, from: Vec::new() }).from.push(from);
         self.send(next, Message::QuietPayment(payment), now_ms);
     }
 
@@ -154,9 +170,14 @@ impl<P: KeyedPow> Hub<P> {
 
     /// Offers payments to everyone that were hidden for long enough.
     pub(super) fn offer_hidden(&mut self, now_ms: u64) {
-        let due = self.quiet.hidden.iter().filter(|(_, until)| **until <= now_ms);
+        let due = self.quiet.hidden.iter().filter(|(_, hidden)| hidden.until <= now_ms);
         for txid in due.map(|(txid, _)| *txid).collect::<Vec<_>>() {
-            self.offer(txid);
+            if self.pool.get(&txid).is_some() {
+                self.offer(txid);
+            } else {
+                // It is in a block by now. Nobody else offers it any more.
+                self.quiet.show(&txid);
+            }
         }
     }
 }

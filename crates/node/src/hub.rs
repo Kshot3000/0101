@@ -580,7 +580,21 @@ impl<P: KeyedPow> Hub<P> {
             }
             Message::Payment(payment) => {
                 let txid = payment.txid();
-                if peer.owes_payments.remove(&txid) && self.pool.get(&txid).is_none() {
+                if !peer.owes_payments.remove(&txid) {
+                    return Ok(());
+                }
+                if let Some(known) = self.pool.get(&txid) {
+                    let is_hidden = self.quiet.is_hidden(&txid);
+                    if is_hidden && *known != payment {
+                        self.expel(id, Reason::BadPayment);
+                        return Ok(());
+                    }
+                    self.wanted.remove(&txid);
+                    if is_hidden {
+                        // There is nothing to hide any more.
+                        self.offer(txid);
+                    }
+                } else {
                     match self.submit_payment(payment)? {
                         // Others may have the real one, so they are asked next.
                         Err(error) if is_fault(&error) => self.expel(id, Reason::BadPayment),
@@ -1030,13 +1044,11 @@ impl<P: KeyedPow> Hub<P> {
         if !peer.compared {
             return;
         }
-        let (mut chosen, mut shown) = (Vec::new(), Vec::new());
+        let mut chosen = Vec::new();
         for txid in ids {
             peer.learn(txid);
-            if self.pool.get(&txid).is_some() {
-                if self.quiet.is_hidden(&txid) {
-                    shown.push(txid);
-                }
+            // Not to ask for a hidden one would show that it is here.
+            if self.pool.get(&txid).is_some() && !self.quiet.is_hidden(&txid) {
                 continue;
             }
             if let Some(wanted) = self.wanted.get_mut(&txid) {
@@ -1052,8 +1064,6 @@ impl<P: KeyedPow> Hub<P> {
         if !chosen.is_empty() {
             self.send(id, Message::GetPayments(chosen), now_ms);
         }
-        // There is nothing to hide any more.
-        shown.into_iter().for_each(|txid| self.offer(txid));
     }
 
     /// Asks someone else for payments that were not delivered.

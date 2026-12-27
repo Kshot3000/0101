@@ -1379,6 +1379,9 @@ fn only_one_node_hears_of_an_own_payment_at_first() {
     let way = *ways.iter().next().unwrap();
     let other = (1..=4).find(|id| *id != way).unwrap();
     lab.tell(other, Message::HavePayments(vec![txids[0]]));
+    // Not even that shows that it is here already.
+    assert_eq!(lab.said(), [(other, Ok(Message::GetPayments(vec![txids[0]])))]);
+    lab.tell(other, Message::Payment(watched[0].clone()));
     lab.wait(100);
     let offered = |said: Vec<(PeerId, Result<Message, Reason>)>, txid| {
         let is_offer = |what: &Result<Message, Reason>| match what {
@@ -1400,6 +1403,52 @@ fn only_one_node_hears_of_an_own_payment_at_first() {
     for txid in &txids[1..] {
         assert_eq!(offered(said.clone(), *txid), 5);
     }
+}
+
+/// Whoever is on the way of a payment could ask others about it, to find out who had
+/// it first.
+#[test]
+fn nobody_can_ask_who_hides_a_payment() {
+    let rewards = chain(COINBASE_MATURITY + 5);
+    let payment = pay(rewards[0].header.id());
+    let txid = payment.txid();
+    let mut forged = payment.clone();
+    let Witness::Primary { signature, .. } = &mut forged.witnesses[0] else { unreachable!() };
+    signature[0] ^= 1;
+
+    let ask = |is_here: bool, questions: &[Message]| {
+        let mut lab = Lab::new(&rewards, 4);
+        lab.hub.connect(5, false, lab.now).unwrap();
+        lab.tell(5, Message::Ids { ids: vec![], more: false });
+        lab.said();
+        if is_here {
+            lab.hub.submit_own_payment(payment.clone(), lab.now).unwrap().unwrap();
+            assert_eq!(lab.said().len(), 1);
+        }
+        questions.iter().for_each(|question| lab.tell(5, question.clone()));
+        // Later, it could be offered because it was hidden for long enough.
+        lab.hub.tick(lab.now).unwrap();
+        let mut said = lab.said();
+        said.sort_by_key(|(id, _)| *id);
+        said
+    };
+    let have = Message::HavePayments(vec![txid]);
+    for questions in [
+        vec![have.clone()],
+        vec![have.clone(), Message::Payment(payment.clone())],
+        vec![have, Message::Payment(forged.clone())],
+        vec![Message::QuietPayment(forged)],
+    ] {
+        assert_eq!(ask(true, &questions), ask(false, &questions), "{questions:?}");
+    }
+
+    // One in four nodes offers what comes from others at once. The rest pass it on.
+    let quiet = [Message::QuietPayment(payment.clone()), Message::QuietPayment(payment.clone())];
+    let count = |is_here| {
+        let is_quiet = |said: &Vec<_>| matches!(said[..], [(id, Ok(Message::QuietPayment(_)))] if (1..=4).contains(&id));
+        (0..60).filter(|_| is_quiet(&ask(is_here, &quiet))).count()
+    };
+    assert!((30..60).contains(&count(true)) && (30..60).contains(&count(false)));
 }
 
 #[test]

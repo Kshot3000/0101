@@ -76,6 +76,13 @@ fn inside(own: &Path, home: &Path) {
     refused("delete other files", fs::remove_file(&wallet).err());
     refused("make other files", fs::write(home.join("more"), "").err());
     refused("move its files elsewhere", fs::rename(own.join("new"), home.join("moved")).err());
+    #[cfg(target_os = "linux")]
+    {
+        fs::read("/proc/self/cmdline").unwrap();
+        // This one started us.
+        let other = format!("/proc/{}/cmdline", std::os::unix::process::parent_id());
+        refused("see what other programs do", fs::read(other).err());
+    }
     refused("write to /tmp", fs::write("/tmp/zero1-should-not-exist", "").err());
     #[cfg(unix)]
     {
