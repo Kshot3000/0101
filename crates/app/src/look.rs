@@ -1,6 +1,8 @@
 //! Colors, letters and the few shapes that everything in the window is made of.
 //! They match the website.
 
+use std::time::Duration;
+
 use eframe::egui::{
     self, Align2, Button, Color32, Context, CornerRadius, FontData, FontDefinitions, FontFamily,
     FontId, Frame, Margin, ProgressBar, Rect, Response, RichText, Sense, Stroke, TextStyle, Ui,
@@ -181,4 +183,19 @@ pub fn tab(ui: &mut Ui, text: &str, is_open: bool) -> Response {
     ui.painter().rect_filled(rect, corners, fill);
     ui.painter().text(rect.center(), Align2::CENTER_CENTER, text, font, color);
     response
+}
+
+/// Four windows that light up in turn. This moves only a few times a second,
+/// because the node and the miner need the processor.
+pub fn waiting(ui: &mut Ui) {
+    const STEP: Duration = Duration::from_millis(300);
+    const SIDE: f32 = 9.0;
+    let (place, _) = ui.allocate_exact_size(vec2(4.0 * 13.0 - 4.0, 18.0), Sense::hover());
+    let lit = (ui.input(|input| input.time) / STEP.as_secs_f64()) as u64 % 4;
+    for number in 0..4u8 {
+        let corner = pos2(place.left() + 13.0 * f32::from(number), place.center().y - SIDE / 2.0);
+        let color = if u64::from(number) == lit { TOMATO } else { PEACH };
+        ui.painter().rect_filled(Rect::from_min_size(corner, vec2(SIDE, SIDE)), 2.0, color);
+    }
+    ui.ctx().request_repaint_after(STEP);
 }

@@ -105,7 +105,7 @@ impl App {
         CentralPanel::default().frame(frame).show(ui, |ui| {
             ScrollArea::vertical().auto_shrink(false).show(ui, |ui| match &state.wallet {
                 WalletState::Unknown => {
-                    ui.spinner();
+                    look::waiting(ui);
                 }
                 WalletState::Missing => self.show_setup(ui, &state),
                 WalletState::Unusable(why) => {
@@ -598,7 +598,7 @@ fn show_progress(ui: &mut Ui, progress: Progress) {
         ui.label(what);
         match percent {
             Some(percent) => look::progress(ui, percent),
-            None => _ = ui.spinner(),
+            None => look::waiting(ui),
         }
         look::quiet(ui, "Your coins and mining have to wait until this is done.");
     });
@@ -607,7 +607,7 @@ fn show_progress(ui: &mut Ui, progress: Progress) {
 fn show_working(ui: &mut Ui, state: &State) {
     if let Some(what) = &state.working {
         ui.horizontal(|ui| {
-            ui.spinner();
+            look::waiting(ui);
             ui.label(what);
         });
     }
