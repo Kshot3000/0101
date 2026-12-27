@@ -30,7 +30,7 @@ use zero1_core::{
     transaction::OutPoint,
 };
 use zero1_pool::{Limits, Pool};
-use zero1_storage::{AddError, Chain, StorageError};
+use zero1_storage::{AddError, Chain, FirstSync, StorageError};
 
 use crate::{
     book::{Book, Group, canonical, group},
@@ -38,7 +38,7 @@ use crate::{
         self, Coin, Coins, MAX_ADDRESSES, MAX_COINS, PeerStatus, Reply, Request, Status, Template,
         coins_reply, from_text, to_reply,
     },
-    hub::{Action, Hub, PeerId, Reason},
+    hub::{Action, ChainFiles, Hub, Joining, PeerId, Reason},
     keys::Pow,
     message::Message,
     peer::{Connection, Flow, Greeting, MAX_NODES, greet, lock},
@@ -72,6 +72,46 @@ const MAX_QUESTIONS: usize = 2_000;
 const KEY_LEAD: u64 = 600;
 
 const NODES_FILE: &str = "nodes.txt";
+const CHAIN_FILE: &str = "chain.redb";
+/// Where a first sync builds new chains.
+const NEW_CHAIN_FILES: [&str; 2] = ["new-chain-1.redb", "new-chain-2.redb"];
+
+/// The chain files in the node's folder.
+struct Files {
+    folder: PathBuf,
+    genesis: Genesis,
+    keep_signatures: Option<u64>,
+}
+
+impl Files {
+    fn open(&self) -> Result<Chain, StorageError> {
+        let mut chain = Chain::open(self.folder.join(CHAIN_FILE), self.genesis.clone())?;
+        chain.keep_signatures(self.keep_signatures);
+        Ok(chain)
+    }
+
+    /// Whatever is left of a first sync can take up much space, but is of no
+    /// use.
+    fn remove_new(&self) {
+        for name in NEW_CHAIN_FILES {
+            let _ = fs::remove_file(self.folder.join(name));
+        }
+    }
+}
+
+impl ChainFiles for Files {
+    fn create(&mut self, place: usize) -> Result<FirstSync, StorageError> {
+        FirstSync::create(self.folder.join(NEW_CHAIN_FILES[place]), self.genesis.clone())
+    }
+
+    fn replace(&mut self, place: usize) -> Result<Chain, StorageError> {
+        // This happens at once or not at all, even if the power fails.
+        let new = self.folder.join(NEW_CHAIN_FILES[place]);
+        fs::rename(new, self.folder.join(CHAIN_FILE))?;
+        self.remove_new();
+        self.open()
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -192,8 +232,13 @@ impl<P: Pow> Node<P> {
         let folder_error = |error| NodeError::Folder(config.folder.clone(), error);
         fs::create_dir_all(&config.folder).map_err(folder_error)?;
         // This also makes sure that no other node uses the folder.
-        let mut chain = Chain::open(config.folder.join("chain.redb"), config.genesis.clone())?;
-        chain.keep_signatures(config.keep_signatures);
+        let files = Files {
+            folder: config.folder.clone(),
+            genesis: config.genesis.clone(),
+            keep_signatures: config.keep_signatures,
+        };
+        let chain = files.open()?;
+        files.remove_new();
 
         let mut book = Book::new(config.genesis.network() == Network::Local);
         match fs::read_to_string(config.folder.join(NODES_FILE)) {
@@ -245,7 +290,8 @@ impl<P: Pow> Node<P> {
         }
 
         let pow = Arc::new(pow);
-        let hub = Hub::new(chain, Pool::new(Limits::default()), pow.clone());
+        let mut hub = Hub::new(chain, Pool::new(Limits::default()), pow.clone());
+        hub.allow_first_sync(Box::new(files));
         let (peers, calling) = (BTreeMap::new(), HashSet::new());
         Ok(Self {
             config,
@@ -299,8 +345,14 @@ impl<P: Pow> Node<P> {
                 self.save_book();
             }
             if report.is_due() {
-                let blocks = self.hub.chain().block_count()?;
-                self.say(&format!("{blocks} blocks, {} connections", self.peers.len()));
+                let progress = match self.hub.joining() {
+                    Some(Joining::Headers(count)) => format!("first sync, {count} headers"),
+                    Some(Joining::Coins(percent)) => {
+                        format!("first sync, {percent}% of the unspent coins")
+                    }
+                    None => format!("{} blocks", self.hub.chain().block_count()?),
+                };
+                self.say(&format!("{progress}, {} connections", self.peers.len()));
             }
         }
         Ok(())

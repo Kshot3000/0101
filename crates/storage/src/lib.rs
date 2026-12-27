@@ -26,11 +26,11 @@ pub use first_sync::{FirstSync, FirstSyncError};
 pub use snapshot::CoinPage;
 pub use state::DiskView;
 
-use std::{collections::HashSet, ops::Bound, path::Path, sync::Arc};
+use std::{collections::HashSet, io, ops::Bound, path::Path, sync::Arc};
 
 use redb::{
     Builder, Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, StorageBackend,
-    WriteTransaction,
+    WriteTransaction, backends::InMemoryBackend,
 };
 use thiserror::Error;
 use zero1_consensus::{
@@ -42,7 +42,7 @@ use zero1_consensus::{
 use zero1_core::{
     address::Address,
     block::{Block, BlockError, BlockHeader},
-    encoding::{Decode, DecodeError, Encode, Reader},
+    encoding::{Decode, DecodeError, Encode},
     hash::Hash256,
     state_root::state_key,
     transaction::{OutPoint, Transaction},
@@ -53,8 +53,8 @@ use zero1_core::{
 use crate::{
     state::{DiskBlocks, DiskState, Failure},
     tables::{
-        BLOCKS, CHAIN, FORMAT, HEADERS, HISTORY, META, OLD_HEADERS, OWNERS, POSITIONS, ROOTS,
-        SIGNATURES, SIGNED, UTXOS, decode_utxo, get_block, get_meta, owner, put_block, set_meta,
+        BLOCK_HEADERS, BlockTables, CHAIN, FORMAT, HEADERS, HISTORY, META, OWNERS, POSITIONS,
+        ROOTS, SIGNATURES, SIGNED, UTXOS, decode_utxo, get_meta, owner, set_meta,
     },
 };
 
@@ -94,6 +94,12 @@ macro_rules! from_database_errors {
 }
 from_database_errors!(CommitError, DatabaseError, StorageError, TableError, TransactionError);
 
+impl From<io::Error> for StorageError {
+    fn from(error: io::Error) -> Self {
+        redb::StorageError::from(error).into()
+    }
+}
+
 impl From<DecodeError> for StorageError {
     fn from(_: DecodeError) -> Self {
         Self::Damaged("an entry cannot be read")
@@ -132,6 +138,11 @@ impl Chain {
     pub fn open(path: impl AsRef<Path>, genesis: Genesis) -> Result<Self, StorageError> {
         let headers = genesis.header_dag();
         Self::load(Builder::new().create(path)?, genesis, headers)
+    }
+
+    /// A chain with only genesis in it that is not saved anywhere.
+    pub fn in_memory(genesis: Genesis) -> Result<Self, StorageError> {
+        Self::open_on(InMemoryBackend::new(), genesis)
     }
 
     /// Like [`Chain::open`] for something other than a file.
@@ -185,7 +196,6 @@ impl Chain {
         // Creates the other tables, so that they can be read from now on.
         DiskBlocks::open(&transaction, &Failure::default())?;
         transaction.open_table(SIGNED)?;
-        transaction.open_table(OLD_HEADERS)?;
         DiskState::open(&transaction, &Failure::default())?;
         transaction.commit()?;
         Ok(Self { db, genesis, headers, kept_signatures: None, stopped: false })
@@ -233,6 +243,9 @@ impl Chain {
         let change = self.with_state(&transaction, |state, blocks| {
             state.move_to(&tip, self.headers.dag(), blocks).map_err(|error| error.error)
         })?;
+        // Not only once history is final, or they would pile up while a node
+        // catches up.
+        snapshot::discard_old(&transaction)?;
         transaction.commit().map_err(StorageError::from)?;
         self.stopped = false;
         Ok(change)
@@ -263,7 +276,6 @@ impl Chain {
                 }
                 extend_history(&transaction, &pruned.chain)?;
             }
-            snapshot::discard_old(&transaction)?;
             if let Some(kept) = self.kept_signatures {
                 discard_signatures(&transaction, self.headers.dag(), kept)?;
             }
@@ -276,8 +288,7 @@ impl Chain {
     /// How many blocks were added, whether or not they are still in memory. Those
     /// of which only the header was ever here count too.
     pub fn block_count(&self) -> Result<u64, StorageError> {
-        let read = self.db.begin_read()?;
-        Ok(read.open_table(BLOCKS)?.len()? + read.open_table(OLD_HEADERS)?.len()?)
+        Ok(self.db.begin_read()?.open_table(BLOCK_HEADERS)?.len()?)
     }
 
     /// Whether a block was added before, or is genesis.
@@ -285,22 +296,15 @@ impl Chain {
         if self.headers.dag().contains(id) || *id == self.genesis.id() {
             return Ok(true);
         }
-        let read = self.db.begin_read()?;
-        Ok(read.open_table(BLOCKS)?.get(id.0)?.is_some()
-            || read.open_table(OLD_HEADERS)?.get(id.0)?.is_some())
+        Ok(self.db.begin_read()?.open_table(BLOCK_HEADERS)?.get(id.0)?.is_some())
     }
 
     /// The header of a block that was added before, even if its contents never
     /// were here. `None` for genesis, which is not stored.
     pub fn header(&self, id: &Hash256) -> Result<Option<BlockHeader>, StorageError> {
-        let read = self.db.begin_read()?;
-        // A block starts with its header.
-        for table in [read.open_table(OLD_HEADERS)?, read.open_table(BLOCKS)?] {
-            if let Some(bytes) = table.get(id.0)? {
-                return Ok(Some(BlockHeader::decode(&mut Reader::new(bytes.value()))?));
-            }
-        }
-        Ok(None)
+        let table = self.db.begin_read()?.open_table(BLOCK_HEADERS)?;
+        let Some(bytes) = table.get(id.0)? else { return Ok(None) };
+        Ok(Some(BlockHeader::from_bytes(bytes.value())?))
     }
 
     /// The last block at or before `position` on the part of the selected chain
@@ -346,16 +350,13 @@ impl Chain {
     /// if the signatures were discarded, and if only its header was ever here.
     pub fn block(&self, id: &Hash256) -> Result<Option<Arc<Block>>, StorageError> {
         let read = self.db.begin_read()?;
-        let (blocks, signatures) = (read.open_table(BLOCKS)?, read.open_table(SIGNATURES)?);
-        Ok(get_block(&blocks, &signatures, &id.0)?.map(Arc::new))
+        Ok(BlockTables::read(&read)?.get(&id.0)?.map(Arc::new))
     }
 
     /// Like [`Chain::block`], but always without signatures, so that it is there
     /// even if they were discarded.
     pub fn block_without_signatures(&self, id: &Hash256) -> Result<Option<Block>, StorageError> {
-        let table = self.db.begin_read()?.open_table(BLOCKS)?;
-        let Some(bytes) = table.get(id.0)? else { return Ok(None) };
-        Ok(Some(Block::from_bytes(bytes.value())?))
+        BlockTables::read(&self.db.begin_read()?)?.get_stripped(&id.0)
     }
 
     /// An unspent output, as seen from the tip.
@@ -476,8 +477,7 @@ fn put_contents(
     position: u64,
     block: &Block,
 ) -> Result<(), StorageError> {
-    let mut blocks = transaction.open_table(BLOCKS)?;
-    if put_block(&mut blocks, &mut transaction.open_table(SIGNATURES)?, &id.0, block)? {
+    if BlockTables::open(transaction)?.put(&id.0, block)? {
         let mut signed = transaction.open_table(SIGNED)?;
         let next = signed.last()?.map_or(0, |(number, _)| number.value() + 1);
         signed.insert(next, (id.0, position))?;

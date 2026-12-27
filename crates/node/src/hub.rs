@@ -16,8 +16,15 @@
 //! - **Payments** are offered by id and fetched from one node, then from another
 //!   if the first does not deliver.
 //!
+//! - **A first sync.** A node that is far behind does not fetch old blocks. It
+//!   starts from the unspent outputs of a recent one, see [`join`].
+//!
 //! Nodes pass on only what they have checked. So whoever sends something that
 //! can never be valid is disconnected, and so is whoever does not answer.
+
+mod join;
+
+pub use join::{ChainFiles, Joining};
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
@@ -39,7 +46,10 @@ use zero1_core::{
 use zero1_pool::{Pool, PoolError};
 use zero1_storage::{AddError, Chain, StorageError};
 
-use crate::message::{MAX_IDS, Message};
+use crate::{
+    hub::join::Join,
+    message::{COINS_BYTES, MAX_IDS, Message},
+};
 
 /// How many blocks one answer lists, or somewhat more: it never stops within
 /// what a chain block merges.
@@ -88,6 +98,7 @@ pub enum Reason {
     NoAnswer,
     /// It cannot help us to catch up. Another node may.
     NoHistory,
+    BadCoins,
 }
 
 impl Reason {
@@ -98,6 +109,7 @@ impl Reason {
             Self::BadPayment => "it sent a payment that breaks the rules",
             Self::NoAnswer => "it does not answer",
             Self::NoHistory => "it no longer has old blocks that are missing here",
+            Self::BadCoins => "it sent unspent coins that the blocks contradict",
         }
     }
 }
@@ -142,6 +154,8 @@ struct Peer {
     /// Payments to offer to it.
     offers: Vec<Hash256>,
     got_pool: bool,
+    /// Whether it was asked for its payments. That is allowed once.
+    asked_pool: bool,
     last_sent: u64,
     last_heard: u64,
 }
@@ -178,6 +192,13 @@ pub struct Hub<P> {
     refused_before: HashSet<Hash256>,
     refused_since: u64,
     wanted: HashMap<Hash256, Wanted>,
+    /// Where to build a new chain, if that is possible.
+    files: Option<Box<dyn ChainFiles>>,
+    /// Set during a first sync.
+    join: Option<Join>,
+    /// Whether to fetch all blocks even if they are old, because a first sync
+    /// has ended or was of no use.
+    replaying: bool,
 }
 
 /// Whether a block may be refused here and still be fine elsewhere.
@@ -202,7 +223,16 @@ impl<P: KeyedPow> Hub<P> {
             refused_before: HashSet::new(),
             refused_since: 0,
             wanted: HashMap::new(),
+            files: None,
+            join: None,
+            replaying: false,
         }
+    }
+
+    /// Allows the node to start from the unspent outputs of a recent block when
+    /// it is far behind, instead of fetching all blocks.
+    pub fn allow_first_sync(&mut self, files: Box<dyn ChainFiles>) {
+        self.files = Some(files);
     }
 
     pub fn chain(&self) -> &Chain {
@@ -252,10 +282,14 @@ impl<P: KeyedPow> Hub<P> {
             owes_payments: HashSet::new(),
             offers: Vec::new(),
             got_pool: false,
+            asked_pool: false,
             last_sent: now_ms,
             last_heard: now_ms,
         };
         self.peers.insert(id, peer);
+        if self.join.is_some() || self.start_joining(now_ms) {
+            return self.go_on(now_ms);
+        }
         self.start_catching_up(id, None, now_ms)
     }
 
@@ -297,6 +331,7 @@ impl<P: KeyedPow> Hub<P> {
             self.refused_since = now_ms;
         }
         self.retry_payments(now_ms);
+        self.check_sample();
         for id in self.peer_ids() {
             let peer = self.peers.get_mut(&id).expect("the id was just listed");
             let offers = std::mem::take(&mut peer.offers);
@@ -366,11 +401,42 @@ impl<P: KeyedPow> Hub<P> {
     }
 
     fn handle(&mut self, id: PeerId, message: Message, now_ms: u64) -> Result<(), StorageError> {
+        let message = if self.join.is_some() {
+            match self.handle_joining(id, message, now_ms)? {
+                Some(message) => message,
+                None => return Ok(()),
+            }
+        } else {
+            message
+        };
         let peer = self.peers.get_mut(&id).expect("the caller has checked this");
         match message {
             Message::Ping => {}
+            Message::GetHeaders { known } => {
+                let (after, ids, more) = self.ids_after(&known)?;
+                let headers = ids.iter().filter_map(|id| self.chain.header(id).transpose());
+                let headers = headers.collect::<Result<_, _>>()?;
+                self.send(id, Message::Headers { after, headers, more }, now_ms);
+            }
+            Message::GetParts(block) => {
+                let parts = self.chain.snapshot_parts(&block)?;
+                let answer =
+                    parts.map_or(Message::NoCoins(block), |parts| Message::Parts { block, parts });
+                self.send(id, answer, now_ms);
+            }
+            Message::GetCoins { block, from } => {
+                let page = self.chain.snapshot_coins(&block, &from, COINS_BYTES)?;
+                let answer =
+                    page.map_or(Message::NoCoins(block), |page| Message::Coins { block, page });
+                self.send(id, answer, now_ms);
+            }
+            // Late answers to what a first sync has asked.
+            Message::Headers { .. }
+            | Message::Parts { .. }
+            | Message::Coins { .. }
+            | Message::NoCoins(_) => {}
             Message::GetIds { known } => {
-                let (ids, more) = self.ids_after(&known)?;
+                let (_, ids, more) = self.ids_after(&known)?;
                 self.send(id, Message::Ids { ids, more }, now_ms);
             }
             Message::Ids { ids, more } => {
@@ -408,6 +474,7 @@ impl<P: KeyedPow> Hub<P> {
             Message::NoBlock(block) => {
                 if peer.owes.contains(&block) {
                     self.expel(id, Reason::NoHistory);
+                    self.replaying = false;
                 }
             }
             Message::NewBlock { header, coinbase, payments } => {
@@ -647,6 +714,7 @@ impl<P: KeyedPow> Hub<P> {
 
     fn finalize(&mut self) -> Result<(), StorageError> {
         if self.is_caught_up() {
+            self.replaying = false;
             self.chain.finalize()?;
         }
         Ok(())
@@ -679,6 +747,9 @@ impl<P: KeyedPow> Hub<P> {
     /// Does what has become possible: adds blocks that waited for others, asks
     /// for more, and ends catching up where nothing is left.
     fn go_on(&mut self, now_ms: u64) -> Result<(), StorageError> {
+        if self.join.is_some() {
+            return self.go_on_joining(now_ms);
+        }
         loop {
             while let Some(id) = self.next_early() {
                 let (from, block) = self.early.remove(&id).expect("it was just found");
@@ -795,7 +866,8 @@ impl<P: KeyedPow> Hub<P> {
             return self.start_catching_up(id, None, now_ms);
         }
         let Some(peer) = self.peers.get_mut(&id) else { return Ok(()) };
-        if !std::mem::replace(&mut peer.compared, true) {
+        peer.compared = true;
+        if !std::mem::replace(&mut peer.asked_pool, true) {
             self.send(id, Message::GetPool, now_ms);
         }
         self.finalize()
@@ -832,8 +904,8 @@ impl<P: KeyedPow> Hub<P> {
 
     /// Lists what comes after the first of `known` that is on the selected
     /// chain, in the agreed order. The last page ends with everything that the
-    /// next block would merge.
-    fn ids_after(&self, known: &[Hash256]) -> Result<(Vec<Hash256>, bool), StorageError> {
+    /// next block would merge. Also returns the first of `known` that was found.
+    fn ids_after(&self, known: &[Hash256]) -> Result<(Hash256, Vec<Hash256>, bool), StorageError> {
         let dag = self.chain.headers().dag();
         let genesis = self.chain.genesis().id();
         let tip = dag.selected_tip();
@@ -845,7 +917,7 @@ impl<P: KeyedPow> Hub<P> {
                     break;
                 }
             } else if let Some(ids) = self.chain.history_after(id, PAGE)? {
-                return Ok((ids, true));
+                return Ok((*id, ids, true));
             }
         }
         let (start, at) = shared.expect("genesis is in memory or in the history");
@@ -869,7 +941,7 @@ impl<P: KeyedPow> Hub<P> {
             let next = dag.place(&dag.parents_for_new_block()).expect("these fit together");
             ids.extend(next.order.into_iter().skip(1));
         }
-        Ok((ids, more))
+        Ok((start, ids, more))
     }
 
     // Payments.

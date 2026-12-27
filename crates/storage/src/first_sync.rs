@@ -21,7 +21,7 @@
 use std::{collections::HashMap, fs, io, path::Path};
 
 use primitive_types::U256;
-use redb::{Builder, Database, StorageBackend, WriteTransaction};
+use redb::{Builder, Database, ReadableDatabase, ReadableTable, StorageBackend, WriteTransaction};
 use thiserror::Error;
 use zero1_consensus::{
     dag::{K, OldBlock},
@@ -44,8 +44,8 @@ use crate::{
     StorageError, begin, extend_history, put_contents,
     snapshot::CoinPage,
     tables::{
-        FORMAT, HEADERS, META, OLD_HEADERS, OWNERS, ROOTS, TREE, UTXOS, decode_utxo, owner,
-        set_meta,
+        BLOCK_HEADERS, FORMAT, HEADERS, META, OWNERS, POSITIONS, ROOTS, TREE, UTXOS, decode_utxo,
+        owner, set_meta,
     },
     tree::{build_part, join_parts},
 };
@@ -111,7 +111,7 @@ impl FirstSync {
     pub fn create(path: impl AsRef<Path>, genesis: Genesis) -> Result<Self, StorageError> {
         match fs::remove_file(&path) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => {
-                return Err(redb::StorageError::from(error).into());
+                return Err(error.into());
             }
             _ => {}
         }
@@ -138,7 +138,7 @@ impl FirstSync {
         let first = OldBlock { id: genesis.id(), position: 0, merged: vec![] };
         // From now on, the file cannot be mistaken for an empty one.
         extend_history(&transaction, &[first])?;
-        for table in [OLD_HEADERS, UTXOS] {
+        for table in [BLOCK_HEADERS, UTXOS] {
             transaction.open_table(table)?;
         }
         transaction.commit()?;
@@ -153,6 +153,10 @@ impl FirstSync {
         })
     }
 
+    pub fn genesis(&self) -> Hash256 {
+        self.genesis.id()
+    }
+
     /// The headers so far. Only the most recent ones are in memory.
     pub fn headers(&self) -> &HeaderDag {
         &self.headers
@@ -163,6 +167,20 @@ impl FirstSync {
     pub fn work(&self) -> U256 {
         let dag = self.headers.dag();
         dag.placement(&dag.selected_tip()).map_or(U256::zero(), |place| place.blue_work)
+    }
+
+    /// How many headers there are, on the selected chain or next to it.
+    pub fn count(&self) -> u64 {
+        self.count
+    }
+
+    /// Whether a block is on the selected chain.
+    pub fn has_on_chain(&self, id: &Hash256) -> Result<bool, StorageError> {
+        let dag = self.headers.dag();
+        if let Some(position) = dag.position(id) {
+            return Ok(dag.chain_block_at(&dag.selected_tip(), position) == Some(*id));
+        }
+        Ok(self.db.begin_read()?.open_table(POSITIONS)?.get(id.0)?.is_some())
     }
 
     /// Adds the next headers in the agreed order of another node, as from
@@ -199,7 +217,7 @@ impl FirstSync {
         let Some(pruned) = self.headers.prune() else { return Ok(()) };
         let transaction = begin(&self.db)?;
         {
-            let mut table = transaction.open_table(OLD_HEADERS)?;
+            let mut table = transaction.open_table(BLOCK_HEADERS)?;
             for id in &pruned.removed {
                 if let Some(header) = self.recent.remove(id) {
                     table.insert(id.0, header.to_bytes().as_slice())?;
@@ -232,6 +250,21 @@ impl FirstSync {
     /// is checked. `None` if the chain is too short or if most blocks don't agree
     /// on the unspent outputs. Then a node has to replay all payments.
     pub fn choose_start(&mut self) -> Option<Hash256> {
+        self.start = self.find_start();
+        self.start.as_ref().map(|start| start.block)
+    }
+
+    /// The block that was chosen, if any.
+    pub fn start(&self) -> Option<Hash256> {
+        self.start.as_ref().map(|start| start.block)
+    }
+
+    /// Whether [`FirstSync::choose_start`] would find a block.
+    pub fn can_start(&self) -> bool {
+        self.find_start().is_some()
+    }
+
+    fn find_start(&self) -> Option<Start> {
         let dag = self.headers.dag();
         let tip = dag.selected_tip();
         let last_final = dag.position(&dag.final_block())?;
@@ -251,7 +284,7 @@ impl FirstSync {
             let root = if is_genesis { Hash256::default() } else { by_most(stated.get(&block)?)? };
             old_roots.push((block, root));
         }
-        self.start = Some(Start {
+        Some(Start {
             block,
             position: dag.position(&block)?,
             root: by_most(stated.get(&block)?)?,
@@ -260,8 +293,7 @@ impl FirstSync {
             built: Vec::new(),
             next: Hash256::default(),
             coins: 0,
-        });
-        Some(block)
+        })
     }
 
     /// How often each hash of the unspent outputs of a block is stated.
@@ -296,12 +328,28 @@ impl FirstSync {
         Ok(())
     }
 
+    /// Whether the hashes of the parts are here.
+    pub fn has_parts(&self) -> bool {
+        self.start.as_ref().is_some_and(|start| start.expected.is_some())
+    }
+
+    /// Throws away the unspent outputs of a part that is not complete. If each
+    /// part comes from one node only, it is clear whose fault a wrong one is.
+    pub fn drop_incomplete(&mut self) -> Result<(), StorageError> {
+        self.start.as_mut().map_or(Ok(()), |start| start.drop_incomplete(&self.db))
+    }
+
     /// The key of the first unspent output that is still missing, see
     /// [`Chain::snapshot_coins`]. `None` once all are here.
     ///
     /// [`Chain::snapshot_coins`]: crate::Chain::snapshot_coins
     pub fn next_coins(&self) -> Option<Hash256> {
         self.start.as_ref().filter(|start| start.built.len() < PARTS).map(|start| start.next)
+    }
+
+    /// How many of the [`PARTS`] are complete and checked.
+    pub fn parts_done(&self) -> usize {
+        self.start.as_ref().map_or(0, |start| start.built.len())
     }
 
     /// Adds the unspent outputs from [`FirstSync::next_coins`] on.
@@ -353,7 +401,7 @@ impl FirstSync {
         let id = start.block;
         put_contents(transaction, &id, start.position, block)?;
         let mut records = transaction.open_table(HEADERS)?;
-        let mut headers = transaction.open_table(OLD_HEADERS)?;
+        let mut headers = transaction.open_table(BLOCK_HEADERS)?;
         for record in self.headers.records_behind(&id).expect("the start is in memory") {
             let behind = record.0.weight().1;
             records.insert(behind.0, record.to_bytes().as_slice())?;
