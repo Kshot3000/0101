@@ -78,6 +78,9 @@ const MAX_PARTIAL: usize = 8;
 const MAX_ASKED_PAYMENTS: usize = 2_000;
 /// After this time without an answer, another node is asked.
 const RETRY_MS: u64 = 3_000;
+/// It becomes longer, up to this, while blocks keep arriving twice. Otherwise a
+/// slow connection would get even more to do, and stay slow.
+const MAX_RETRY_MS: u64 = 15_000;
 /// After this time without any answer, a node is disconnected.
 const STALL_MS: u64 = 20_000;
 const PING_MS: u64 = 30_000;
@@ -188,6 +191,8 @@ pub struct Hub<P> {
     givers: HashSet<PeerId>,
     /// Who was last asked for a block, and when.
     asked: HashMap<Hash256, (PeerId, u64)>,
+    /// After which time without an answer to ask another node.
+    patience_ms: u64,
     /// Blocks that arrived before those they build on.
     early: HashMap<Hash256, (PeerId, Arc<Block>)>,
     /// Blocks not to ask for again.
@@ -236,6 +241,7 @@ impl<P: KeyedPow> Hub<P> {
             actions: Vec::new(),
             givers: HashSet::new(),
             asked: HashMap::new(),
+            patience_ms: RETRY_MS,
             early: HashMap::new(),
             refused: HashSet::new(),
             refused_before: HashSet::new(),
@@ -343,7 +349,9 @@ impl<P: KeyedPow> Hub<P> {
             .filter(|(_, peer)| {
                 late(peer.last_heard, SILENCE_MS)
                     || !peer.owes.is_empty() && late(peer.owes_since, STALL_MS)
-                    || matches!(peer.catch_up, CatchUp::Asked(since) if late(since, STALL_MS))
+                    // The answer has to wait for the blocks before it.
+                    || matches!(peer.catch_up, CatchUp::Asked(since)
+                        if late(since.max(peer.owes_since), STALL_MS))
             })
             .map(|(id, _)| *id)
             .collect();
@@ -509,6 +517,7 @@ impl<P: KeyedPow> Hub<P> {
             Message::Block(block) => {
                 // Anything that was not asked for is ignored.
                 if peer.delivered(&block.header.id(), now_ms) {
+                    self.learn_patience(&block.header.id());
                     self.take_block(id, block, now_ms)?;
                 }
             }
@@ -547,6 +556,7 @@ impl<P: KeyedPow> Hub<P> {
             }
             Message::BlockPayments { block, payments } => {
                 if peer.delivered(&block, now_ms) {
+                    self.learn_patience(&block);
                     self.complete(id, block, payments, now_ms)?;
                 }
             }
@@ -806,8 +816,9 @@ impl<P: KeyedPow> Hub<P> {
             }
             self.request_blocks(now_ms);
             // If nothing is on its way, what these wait for will never come.
-            // Whoever sent them left out the blocks they build on.
-            if self.early.is_empty() || !self.asked.is_empty() {
+            // Whoever sent them left out the blocks they build on. A node may
+            // still owe a block after the one that was asked later has gone.
+            if self.early.is_empty() || !self.asked.is_empty() || self.is_owed_something() {
                 break;
             }
             for (id, (from, _)) in std::mem::take(&mut self.early) {
@@ -826,6 +837,11 @@ impl<P: KeyedPow> Hub<P> {
             }
         }
         Ok(())
+    }
+
+    fn is_owed_something(&self) -> bool {
+        let is_missing = |block| !self.is_settled(block) && !self.early.contains_key(block);
+        self.peers.values().any(|peer| peer.owes.iter().any(is_missing))
     }
 
     fn next_early(&self) -> Option<Hash256> {
@@ -877,12 +893,24 @@ impl<P: KeyedPow> Hub<P> {
         }
     }
 
+    /// Waits longer from now on if a block arrives that another node has sent, or
+    /// was asked for, in the meantime. Asking again was of no use then.
+    fn learn_patience(&mut self, block: &Hash256) {
+        let is_second = self.is_known(block) || self.early.contains_key(block);
+        self.patience_ms = if is_second {
+            (self.patience_ms * 5 / 4).min(MAX_RETRY_MS)
+        } else {
+            (self.patience_ms - self.patience_ms / 32).max(RETRY_MS)
+        };
+    }
+
     /// Whether to ask another node for a block. One that still delivers others
     /// gets more time.
     fn is_late(&self, asked: PeerId, since: u64, now_ms: u64) -> bool {
         let late = |since: u64, limit: u64| now_ms.saturating_sub(since) > limit;
-        let is_idle = self.peers.get(&asked).is_none_or(|peer| late(peer.owes_since, RETRY_MS));
-        late(since, RETRY_MS) && is_idle || late(since, STALL_MS)
+        let is_idle =
+            self.peers.get(&asked).is_none_or(|peer| late(peer.owes_since, self.patience_ms));
+        late(since, self.patience_ms) && is_idle || late(since, STALL_MS)
     }
 
     // Catching up.

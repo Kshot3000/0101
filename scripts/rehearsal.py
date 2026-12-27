@@ -18,6 +18,7 @@ as real ones do.
 """
 
 import argparse
+import contextlib
 import fcntl
 import heapq
 import json
@@ -110,6 +111,10 @@ def run(*command):
     subprocess.run(command, check=True)
 
 
+# How late the internet below was with what it had to do, in seconds.
+LATE = []
+
+
 def carry_packets(homes, stop):
     """The internet between the homes."""
     by_address = {socket.inet_aton(home.address): home for home in homes}
@@ -121,6 +126,10 @@ def carry_packets(homes, stop):
         selector.register(home.line, selectors.EVENT_READ, home)
     while not stop.is_set():
         now = time.monotonic()
+        # Once this is long, the results say more about this computer than about
+        # the network.
+        if events:
+            LATE.append(max(0.0, now - events[0][0]))
         while events and events[0][0] <= now:
             moment, _, has_arrived, home, packet = heapq.heappop(events)
             if has_arrived:
@@ -283,7 +292,16 @@ def sample(folder, homes):
                 "disk": file.stat().st_blocks * 512 / 1e6 if file.exists() else 0,
             }
         )
+    late = sorted(LATE) or [0.0]
+    LATE.clear()
     row = {"time_ms": int(time.time() * 1_000), "homes": rows}
+    row["late_ms"] = [round(1_000 * late[len(late) * part // 100], 1) for part in (50, 99)]
+    row["pressure"] = {}
+    for kind in ("cpu", "io", "memory"):
+        # The part of the time in which something had to wait.
+        with contextlib.suppress(OSError, ValueError, IndexError):
+            words = Path(f"/proc/pressure/{kind}").read_text().split()
+            row["pressure"][kind] = float(words[1].partition("=")[2])
     with open(folder / "samples.jsonl", "a") as file:
         file.write(json.dumps(row) + "\n")
     return rows

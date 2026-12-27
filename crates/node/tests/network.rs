@@ -827,6 +827,91 @@ fn whoever_does_not_deliver_is_replaced() {
     assert_eq!(lab.hub.pool().len(), 1);
 }
 
+/// Two nodes that offer the same blocks. The first one is slow, so the second one
+/// is asked too.
+fn slow_and_fast(blocks: &[Arc<Block>]) -> Lab {
+    let mut lab = Lab::new(&[], 0);
+    for id in [1, 2] {
+        lab.hub.connect(id, true, lab.now).unwrap();
+        lab.tell(id, Message::Ids { ids: ids(blocks), more: false });
+    }
+    lab.wait(3_100);
+    assert!(lab.said().iter().any(|(id, what)| *id == 2 && asks_for_blocks(what)));
+    lab
+}
+
+fn asks_for_blocks(what: &Result<Message, Reason>) -> bool {
+    matches!(what, Ok(Message::GetBlocks(_)))
+}
+
+#[test]
+fn nobody_is_blamed_for_blocks_that_are_still_on_their_way() {
+    let blocks = chain(3);
+    let mut lab = slow_and_fast(&blocks);
+    // It waits for the first block, which only the first node still owes.
+    lab.tell(1, Message::Block(blocks[1].clone()));
+    lab.hub.disconnect(2, lab.now).unwrap();
+    lab.wait(100);
+    assert!(lab.said().iter().all(|(_, what)| what.is_ok()));
+    lab.tell(1, Message::Block(blocks[0].clone()));
+    lab.tell(1, Message::Block(blocks[2].clone()));
+    assert_eq!(tip(&lab.hub), blocks[2].header.id());
+}
+
+/// Otherwise slow connections would have to carry everything many times.
+#[test]
+fn blocks_that_arrive_twice_teach_patience() {
+    let blocks = chain(60);
+    let mut lab = slow_and_fast(&blocks[..40]);
+    for id in [2, 1] {
+        for block in &blocks[..40] {
+            lab.tell(id, Message::Block(block.clone()));
+        }
+    }
+    let mut ask_anew = |ids_of: [PeerId; 2], blocks: &[Arc<Block>]| {
+        for id in ids_of {
+            lab.hub.connect(id, true, lab.now).unwrap();
+            lab.tell(id, Message::Ids { ids: ids(blocks), more: false });
+        }
+        lab.said();
+        let mut seconds = 0;
+        while !lab.said().iter().any(|(id, what)| *id == ids_of[1] && asks_for_blocks(what)) {
+            lab.wait(1_000);
+            seconds += 1;
+        }
+        // This time, asking again was worth it.
+        for block in blocks {
+            lab.tell(ids_of[1], Message::Block(block.clone()));
+        }
+        seconds
+    };
+    let first = ask_anew([3, 4], &blocks[40..50]);
+    assert!((12..=16).contains(&first), "{first}");
+    let second = ask_anew([5, 6], &blocks[50..]);
+    assert!((8..first).contains(&second), "{second}");
+}
+
+#[test]
+fn an_answer_may_wait_for_the_blocks_before_it() {
+    let blocks = chain(42);
+    let mut lab = slow_and_fast(&blocks[..40]);
+    for block in &blocks[..40] {
+        lab.tell(2, Message::Block(block.clone()));
+    }
+    // The first node has nothing new, and still sends all that it was asked for.
+    lab.said();
+    lab.tell(1, announcement(&blocks[41]));
+    assert!(matches!(lab.said()[..], [(1, Ok(Message::GetIds { .. }))]));
+    for block in &blocks[..8] {
+        lab.wait(5_000);
+        lab.tell(1, Message::Block(block.clone()));
+        lab.tell(2, Message::Ping);
+    }
+    assert!(lab.said().iter().all(|(_, what)| what.is_ok()));
+    lab.wait(20_100);
+    assert!(lab.said().contains(&(1, Err(Reason::NoAnswer))));
+}
+
 #[test]
 fn a_list_that_leaves_out_blocks_leads_nowhere() {
     let blocks = chain(6);
