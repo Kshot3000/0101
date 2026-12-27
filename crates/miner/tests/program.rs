@@ -33,6 +33,8 @@ impl Running {
             control_port: 0,
             connect: connect.to_vec(),
             first_nodes: Vec::new(),
+            directory: Vec::new(),
+            is_public: false,
             keep_signatures: None,
             verbose: false,
         };

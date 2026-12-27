@@ -3,9 +3,10 @@
 use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
-    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
+    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    sync::{Arc, Mutex},
     thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -26,7 +27,7 @@ use zero1_core::{
 use zero1_net::{accept, connect};
 use zero1_node::{
     Config, Message, MiningKeys, Node, Pow,
-    control::{Client, ClientError, FILE_NAME, Status},
+    control::{Client, ClientError, FILE_NAME, PeerStatus, Status},
 };
 use zero1_storage::StorageError;
 
@@ -65,17 +66,27 @@ impl Running {
         connect: &[SocketAddr],
         first_nodes: &[String],
     ) -> Self {
-        let config = Config {
+        Self::start_as(folder, start_ms, |config| {
+            config.connect = connect.to_vec();
+            config.first_nodes = first_nodes.to_vec();
+        })
+    }
+
+    fn start_as(folder: &Path, start_ms: u64, change: impl FnOnce(&mut Config)) -> Self {
+        let mut config = Config {
             folder: folder.to_owned(),
             genesis: Genesis::new(Network::Local, start_ms, "").unwrap(),
             listen: Some(([127, 0, 0, 1], 0).into()),
             ask_router: false,
             control_port: 0,
-            connect: connect.to_vec(),
-            first_nodes: first_nodes.to_vec(),
+            connect: Vec::new(),
+            first_nodes: Vec::new(),
+            directory: Vec::new(),
+            is_public: false,
             keep_signatures: None,
             verbose: false,
         };
+        change(&mut config);
         let node = Node::start(config, FreePow).unwrap();
         let listen = node.listen().unwrap();
         let thread = thread::spawn(move || node.run());
@@ -140,6 +151,74 @@ fn pay(keys: &KeySet, reward: &Block) -> Transaction {
     let mut tx = Transaction::payment(vec![input], vec![output(84 * COIN - 200_000)]);
     tx.sign(Network::Local, &[output(84 * COIN)], &[keys], KeyChoice::Primary).unwrap();
     tx
+}
+
+/// A computer that keeps the public address book all by itself. It returns its
+/// address, and what is listed there.
+fn pretend_directory() -> (String, Arc<Mutex<Vec<u8>>>) {
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let at = socket.local_addr().unwrap().to_string();
+    let listed = Arc::new(Mutex::new(Vec::new()));
+    let list = listed.clone();
+    thread::spawn(move || {
+        let mut buffer = [0; 1_000];
+        // This ends with the test program.
+        while let Ok((len, from)) = socket.recv_from(&mut buffer) {
+            let question = &buffer[..len];
+            let after = |name: &[u8]| {
+                let at = question.windows(name.len()).position(|part| part == name);
+                at.map(|at| &question[at + name.len()..])
+            };
+            let mut list = list.lock().unwrap();
+            if let Some(port) = after(b"4:porti") {
+                let port = port.split(|byte| *byte == b'e').next().unwrap();
+                let port: u16 = std::str::from_utf8(port).unwrap().parse().unwrap();
+                list.extend([b"6:\x7f\0\0\x01", &port.to_be_bytes()[..]].concat());
+            }
+            let id = &after(b"1:t4:").unwrap()[..4];
+            let start = b"d1:rd2:id20:aaaaaaaaaaaaaaaaaaaa5:token1:x6:valuesl";
+            let answer = [&start[..], &list, b"ee1:t4:", id, b"1:y1:re"].concat();
+            socket.send_to(&answer, from).unwrap();
+        }
+    });
+    (at, listed)
+}
+
+#[test]
+fn volunteers_are_found_without_any_server() {
+    let folders = [(); 4].map(|()| TempDir::new().unwrap());
+    let (directory, listed) = pretend_directory();
+    let start_ms = old_start();
+    let start = |place: usize, is_public, ask_router| {
+        Running::start_as(folders[place].path(), start_ms, |config| {
+            config.directory = vec![directory.clone()];
+            config.is_public = is_public;
+            config.ask_router = ask_router;
+        })
+    };
+    let says = |status: &Status, text: &str| {
+        status.directory.as_ref().is_some_and(|visit| visit.contains(text))
+    };
+
+    // Nobody hears of this one, even though it could be called.
+    let mut quiet = start(0, false, false);
+    let status = wait_for(&mut quiet.client, "a first visit", |status| status.directory.is_some());
+    assert_eq!(status.directory.unwrap(), "it names 0 addresses");
+    // This one waits until the router lets others in, which never happens here.
+    let mut closed = start(3, true, true);
+    let status = wait_for(&mut closed.client, "a visit", |status| status.directory.is_some());
+    assert!(says(&status, "but not this one, because others cannot call it"));
+    assert!(listed.lock().unwrap().is_empty());
+    closed.stop();
+
+    let mut volunteer = start(1, true, false);
+    wait_for(&mut volunteer.client, "its entry", |status| says(status, "this one is listed too"));
+    let mut new = start(2, false, false);
+    let status = wait_for(&mut new.client, "a connection", |status| !status.peers.is_empty());
+    assert_eq!(status.peers, [PeerStatus { node: volunteer.listen, outgoing: true }]);
+    assert!(says(&status, "it names 1 addresses"));
+    assert_eq!(listed.lock().unwrap()[6..], volunteer.listen.port().to_be_bytes());
+    [quiet, volunteer, new].into_iter().for_each(Running::stop);
 }
 
 #[test]
@@ -630,6 +709,7 @@ fn the_test_network_has_to_be_announced_first() {
     run(&start(&u64::MAX.to_string()));
     assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 0);
     assert!(run(&["--router", "maybe"]).contains("yes or no"));
+    assert!(run(&["--public", "maybe"]).contains("yes or no"));
 
     // The same rules can be tried out in a rehearsal.
     let folders = [(); 2].map(|()| TempDir::new().unwrap());

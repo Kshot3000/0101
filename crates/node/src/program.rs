@@ -38,6 +38,7 @@ use crate::{
         self, Coin, Coins, MAX_ADDRESSES, MAX_COINS, PeerStatus, Reply, Request, Status, Template,
         coins_reply, from_text, to_reply,
     },
+    directory::{Directory, Findings},
     hub::{Action, ChainFiles, Hub, Joining, PeerId, Reason},
     incoming::{MIN_STAY, Places},
     keys::Pow,
@@ -73,6 +74,12 @@ const MAX_ADDRESSES_OF_FIRST: usize = 2;
 const EXPLORE: Duration = Duration::from_secs(60);
 /// How often to print where the node stands.
 const REPORT: Duration = Duration::from_secs(60);
+
+/// How often to visit the public address book. It forgets a node after about half
+/// an hour.
+const VISIT: Duration = Duration::from_secs(15 * 60);
+/// How often if this node has reached no other.
+const VISIT_ALONE: Duration = Duration::from_secs(2 * 60);
 
 /// How often to ask the router again to let others in. It forgets after an hour,
 /// or when it is restarted.
@@ -158,6 +165,13 @@ pub struct Config {
     /// a port. If all nodes relied on these, whoever
     /// controls them could deceive everyone.
     pub first_nodes: Vec<String>,
+    /// Where to enter the public address book of BitTorrent programs, see
+    /// [`entrances`](crate::entrances). The node looks for others there when it
+    /// cannot reach any. It stays away if there are none.
+    pub directory: Vec<String>,
+    /// Whether to list this node in that book, once others can call it. This shows
+    /// everyone the address of its home, so only the owner can decide it.
+    pub is_public: bool,
     /// Discards signatures of blocks that are more than this many positions, so
     /// about this many seconds, behind the tip. With `None`, the node keeps all.
     /// It then also fetches and checks all blocks since the start, which takes
@@ -224,6 +238,8 @@ enum Event {
     Full(SocketAddr, Greeting),
     /// Where one of the first nodes is.
     First(Vec<SocketAddr>),
+    /// A visit to the public address book has ended.
+    Visited(Directory, io::Result<Findings>),
     Message(PeerId, Vec<u8>),
     Ended(PeerId),
     Control(Request, Sender<Reply>),
@@ -237,6 +253,10 @@ struct Shared {
     port: AtomicU16,
     /// What the router said, if it was asked.
     router: Mutex<Option<String>>,
+    /// Whether the router lets others in, or there is none.
+    is_open: AtomicBool,
+    /// Whether someone from outside has called, which proves that it is possible.
+    was_called: AtomicBool,
     next_id: AtomicU64,
     stopped: Arc<AtomicBool>,
     book: Mutex<Book>,
@@ -274,6 +294,13 @@ pub struct Node<P> {
     /// How many of them to ask without waiting, because this node is new.
     first_at_start: usize,
     router: Option<RouterThread>,
+    /// `None` while a visit is going on, and if this node stays away.
+    directory: Option<Directory>,
+    next_visit: Instant,
+    /// The port that the last visit was to list.
+    listed_port: Option<u16>,
+    /// How the last visit went.
+    visited: Option<String>,
     stop: bool,
 }
 
@@ -326,6 +353,8 @@ impl<P: Pow> Node<P> {
             name: u64::from_le_bytes(name),
             port: AtomicU16::new(listen.map_or(0, |at| at.port())),
             router: Mutex::default(),
+            is_open: AtomicBool::new(!config.ask_router),
+            was_called: AtomicBool::new(false),
             next_id: AtomicU64::new(0),
             stopped: Arc::default(),
             book: Mutex::new(book),
@@ -367,6 +396,10 @@ impl<P: Pow> Node<P> {
         if config.keep_signatures.is_some() {
             hub.allow_first_sync(Box::new(files));
         }
+        let is_local = config.genesis.network() == Network::Local;
+        let directory = Some(config.directory.clone()).filter(|entrances| !entrances.is_empty());
+        let directory =
+            directory.map(|entrances| Directory::new(entrances, &shared.genesis, is_local));
         let (peers, calling) = (BTreeMap::new(), HashSet::new());
         // Not everyone should ask the same one.
         let next_first = usize::from_le_bytes(name) % config.first_nodes.len().max(1);
@@ -387,6 +420,10 @@ impl<P: Pow> Node<P> {
             first_pause: Instant::now(),
             first_at_start,
             router,
+            directory,
+            next_visit: Instant::now(),
+            listed_port: None,
+            visited: None,
             stop: false,
         })
     }
@@ -423,6 +460,7 @@ impl<P: Pow> Node<P> {
             if look.is_due() {
                 self.call_nodes();
                 self.ask_first_node();
+                self.visit_directory();
                 self.prepare_key();
             }
             if explore.is_due() {
@@ -483,6 +521,27 @@ impl<P: Pow> Node<P> {
                         self.call(node, false);
                     }
                 }
+            }
+            Event::Visited(directory, result) => {
+                self.directory = Some(directory);
+                let text = match result {
+                    Ok(Findings { answered: false, .. }) => "nobody there answered".into(),
+                    Ok(Findings { nodes, listed, .. }) => {
+                        lock(&self.shared.book).suggest_listed(&nodes);
+                        let is_listed = match (self.listed_port, listed) {
+                            (None, _) if !self.config.is_public => "",
+                            (None, _) => ", but not this one, because others cannot call it",
+                            (_, 0) => ", but this one could not be listed",
+                            _ => ", and this one is listed too",
+                        };
+                        format!("it names {} addresses{is_listed}", nodes.len())
+                    }
+                    Err(error) => error.to_string(),
+                };
+                if self.visited.as_ref() != Some(&text) {
+                    self.say(&format!("public address book: {text}"));
+                }
+                self.visited = Some(text);
             }
             Event::Message(id, data) => {
                 let Some(peer) = self.peers.get_mut(&id) else { return Ok(()) };
@@ -663,12 +722,17 @@ impl<P: Pow> Node<P> {
             self.call_first_node();
             self.first_pause = now + NEXT_FIRST;
         }
-        let can_wait = now - self.alone_since < ALONE && !lock(&self.shared.book).is_empty();
-        if self.config.first_nodes.is_empty() || can_wait || now < self.first_pause {
+        if self.config.first_nodes.is_empty() || !self.is_alone(now) || now < self.first_pause {
             return;
         }
         self.call_first_node();
         self.first_pause = now + NEXT_FIRST;
+    }
+
+    /// Whether no other node can be reached. One that knows no others does not have
+    /// to try first.
+    fn is_alone(&self, now: Instant) -> bool {
+        now - self.alone_since >= ALONE || lock(&self.shared.book).is_empty()
     }
 
     fn call_first_node(&mut self) {
@@ -682,6 +746,37 @@ impl<P: Pow> Node<P> {
                 shared.tell(Event::First(found.take(MAX_ADDRESSES_OF_FIRST).collect()));
             }
         });
+    }
+
+    /// Looks for other nodes in the public address book if none can be reached, and
+    /// keeps this one listed there if its owner wants that. Those who watch the book
+    /// see who visits it, so other nodes stay away.
+    fn visit_directory(&mut self) {
+        let now = Instant::now();
+        let port = self.port_to_list();
+        let is_new_port = port.is_some() && port != self.listed_port;
+        let is_alone = self.is_alone(now);
+        if !is_new_port && (now < self.next_visit || port.is_none() && !is_alone) {
+            return;
+        }
+        let Some(mut directory) = self.directory.take() else { return };
+        self.listed_port = port;
+        self.next_visit = now + if is_alone { VISIT_ALONE } else { VISIT };
+        let shared = self.shared.clone();
+        thread::spawn(move || {
+            let result = directory.visit(port);
+            shared.tell(Event::Visited(directory, result));
+        });
+    }
+
+    /// Where others can call this node, if they can as far as we know, and if they
+    /// should.
+    fn port_to_list(&self) -> Option<u16> {
+        let shared = &self.shared;
+        self.listen.filter(|_| self.config.is_public)?;
+        let is_open = [&shared.is_open, &shared.was_called];
+        let is_open = is_open.iter().any(|flag| flag.load(Ordering::Relaxed));
+        is_open.then(|| shared.port.load(Ordering::Relaxed))
     }
 
     /// Tries an address that nobody here has reached yet. Only those that work
@@ -865,6 +960,7 @@ impl<P: Pow> Node<P> {
             min_fee_rate: self.hub.pool().limits().min_rate.0,
             listen: self.listen,
             router: lock(&self.shared.router).clone(),
+            directory: self.visited.clone(),
             peers: self
                 .peers
                 .values()
@@ -929,6 +1025,8 @@ impl Shared {
                      router yourself"
                 ),
             };
+            let is_open = matches!(result, Ok(_) | Err(RouterError::NotAtHome));
+            self.is_open.store(is_open, Ordering::Relaxed);
             last = result.ok();
             self.port.store(last.as_ref().map_or(port, |last| last.port), Ordering::Relaxed);
             let is_new = lock(&self.router).replace(text.clone()).as_ref() != Some(&text);
@@ -972,6 +1070,9 @@ impl Shared {
                         }
                     }
                     Ok(connection) => {
+                        if group.is_some() {
+                            shared.was_called.store(true, Ordering::Relaxed);
+                        }
                         place.set_flow(connection.flow.clone());
                         shared.converse(from, false, connection);
                     }

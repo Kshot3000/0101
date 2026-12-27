@@ -443,7 +443,7 @@ impl App {
                 self.backend.send(Command::Combine);
             }
         });
-        if let NodeState::Running { connections, router, .. } = &state.node
+        if let NodeState::Running { connections, router, directory, .. } = &state.node
             && self.backend.is_shared()
         {
             look::card(ui, |ui| {
@@ -455,6 +455,9 @@ impl App {
                 });
                 if let Some(router) = router {
                     look::quiet(ui, format!("Your router: {router}."));
+                }
+                if let Some(directory) = directory {
+                    look::quiet(ui, format!("Public address book: {directory}."));
                 }
             });
         }

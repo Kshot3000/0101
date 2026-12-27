@@ -60,8 +60,12 @@ pub struct SharedNetwork {
     pub genesis: Genesis,
     pub listen: Option<SocketAddr>,
     pub ask_router: bool,
+    /// Whether to list the node in the public address book, for all to see.
+    pub is_public: bool,
     pub connect: Vec<SocketAddr>,
     pub first_nodes: Vec<String>,
+    /// Where to enter that book when no other node can be reached, if anywhere.
+    pub directory: Vec<String>,
 }
 
 impl Options {
@@ -96,6 +100,8 @@ pub enum NodeState {
         progress: Progress,
         /// What the router at home said about letting others in.
         router: Option<String>,
+        /// How the last visit to the public address book went.
+        directory: Option<String>,
     },
     Failed(String),
 }
@@ -450,6 +456,8 @@ fn run_node(options: &Options, state: &Shared, stop: &Arc<AtomicBool>, wake: &Wa
                         genesis: genesis.map_err(|error| error.to_string())?,
                         listen: None,
                         ask_router: false,
+                        is_public: false,
+                        directory: Vec::new(),
                         connect: Vec::new(),
                         first_nodes: Vec::new(),
                     }
@@ -460,6 +468,8 @@ fn run_node(options: &Options, state: &Shared, stop: &Arc<AtomicBool>, wake: &Wa
                 genesis: shared.genesis,
                 listen: shared.listen,
                 ask_router: shared.ask_router,
+                is_public: shared.is_public,
+                directory: shared.directory,
                 control_port: 0,
                 connect: shared.connect,
                 first_nodes: shared.first_nodes,
@@ -516,6 +526,7 @@ fn watch_node(folder: &Path, is_shared: bool, state: &Shared, stop: &AtomicBool,
             connections: status.peers.len(),
             progress,
             router: status.router,
+            directory: status.directory,
         };
         let mut state = lock(state);
         if state.node != new {
@@ -914,6 +925,7 @@ mod tests {
                 min_fee_rate: 0,
                 listen: None,
                 router: None,
+                directory: None,
                 peers: vec![peer; connections],
                 known_nodes: 0,
             }

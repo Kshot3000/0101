@@ -5,8 +5,8 @@ use std::{env, net::SocketAddr, path::PathBuf, process::ExitCode};
 use zero1_consensus::genesis::Genesis;
 use zero1_core::network::Network;
 use zero1_node::{
-    Config, KEEP_SIGNATURES, MiningKeys, Node, control::Client, default_listen, first_nodes,
-    network_option, node_folder, start_time,
+    Config, KEEP_SIGNATURES, MiningKeys, Node, control::Client, default_listen, entrances,
+    first_nodes, network_option, node_folder, start_time, yes_or_no,
 };
 
 const HELP: &str = "\
@@ -31,14 +31,20 @@ Options:
                       new folder gets a new network. With \"--network test\",
                       this makes a rehearsal of the test network, which needs a
                       --folder of its own.
-  --listen <address>  Where other nodes can connect. Default: 127.0.0.1:10101,
-                      which only this computer can reach. For the test network,
-                      it is 0.0.0.0:10102, which others can reach too. Use
-                      \"none\" to take no connections.
+  --public <yes|no>   On the test network, let strangers call this node, so that
+                      new ones find others. It opens a port of the router at your
+                      home and lists the node in the public address book of
+                      BitTorrent programs. Anyone can then see your internet
+                      address and that you run 0101. Default: \"no\". The node then
+                      only calls others, and takes no calls.
+  --listen <address>  Where other nodes can connect. Default: 127.0.0.1:10101 for
+                      a local network, which only this computer can reach. For
+                      the test network, it is \"none\", or 0.0.0.0:10102 for a
+                      public node.
   --router <yes|no>   Whether to ask the router at your home to let other nodes
                       in. It opens only the port of the node, and closes it when
-                      the node stops, or an hour later. Default: \"yes\" for the
-                      test network, but not for a rehearsal or a local network.
+                      the node stops, or an hour later. Default: \"yes\" for a
+                      public node, or else \"no\".
   --connect <node>    Stay connected to this node, such as 192.168.1.5:10101.
                       Can be given more than once.
   --keep-signatures <days>
@@ -75,6 +81,7 @@ fn run(mut arguments: impl Iterator<Item = String>) -> Result<(), Error> {
     let mut words = Vec::new();
     let (mut folder, mut start, mut connect) = (None, None, Vec::new());
     let (mut network, mut listen, mut router) = (Network::Local, None, None);
+    let mut is_public = false;
     let (mut control_port, mut keep_signatures) = (0, Some(KEEP_SIGNATURES));
     while let Some(argument) = arguments.next() {
         let mut value = || arguments.next().ok_or(format!("{argument} needs a value"));
@@ -97,13 +104,8 @@ fn run(mut arguments: impl Iterator<Item = String>) -> Result<(), Error> {
                     _ => Some(parse::<SocketAddr>(&value, "address")?),
                 });
             }
-            "--router" => {
-                router = Some(match value()?.as_str() {
-                    "yes" => true,
-                    "no" => false,
-                    other => return Err(format!("--router takes yes or no, not {other}").into()),
-                });
-            }
+            "--router" => router = Some(yes_or_no(&argument, &value()?)?),
+            "--public" => is_public = yes_or_no(&argument, &value()?)?,
             "--connect" => connect.push(parse(&value()?, "node")?),
             "--keep-signatures" => {
                 let value = value()?;
@@ -138,16 +140,19 @@ fn run(mut arguments: impl Iterator<Item = String>) -> Result<(), Error> {
                 _ => Genesis::new(network, start_time(&folder, start)?, "")?,
             };
             let start_ms = genesis.block().header.timestamp_ms;
-            let listen = listen.unwrap_or(Some(default_listen(network)));
+            let listen = listen.unwrap_or(default_listen(network, is_public));
+            // A rehearsal has to stay among those who know of it.
+            let is_real = network == Network::Test && start.is_none();
             let config = Config {
                 folder,
                 genesis,
                 listen,
-                ask_router: router.unwrap_or(network == Network::Test && start.is_none()),
+                ask_router: router.unwrap_or(is_public && is_real),
                 control_port,
                 connect,
-                // A rehearsal has none.
-                first_nodes: if start.is_none() { first_nodes(network) } else { Vec::new() },
+                first_nodes: if is_real { first_nodes(network) } else { Vec::new() },
+                directory: if is_real { entrances() } else { Vec::new() },
+                is_public,
                 keep_signatures,
                 verbose: true,
             };

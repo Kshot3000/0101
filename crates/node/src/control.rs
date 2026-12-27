@@ -120,6 +120,8 @@ pub struct Status {
     pub listen: Option<SocketAddr>,
     /// What the router at home said when it was asked to let other nodes in.
     pub router: Option<String>,
+    /// How the last visit to the public address book of BitTorrent programs went.
+    pub directory: Option<String>,
     pub peers: Vec<PeerStatus>,
     /// How many other nodes it has heard of.
     pub known_nodes: u64,

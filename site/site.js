@@ -354,10 +354,13 @@ None of this starts one. Its coins will have no value.
 - [x] Taking connections at home: ask the router to let them in, and make room for new nodes when all places are taken
 - [x] The test network in the program with a window: join others, share blocks, and show how far the first sync is
 - [ ] Dress rehearsal on one computer: many real nodes with the delays and bandwidth of home connections, and full blocks for hours
-- [ ] Guide and settings for running one of the first nodes on a rented server
+- [x] Finding the first nodes without any servers: volunteers list theirs in the public address book of BitTorrent programs. Every other node stays unlisted, takes no calls and leaves the router closed
+- [ ] Protecting the computer: run the node apart from the wallet, with access only to its own folder, so that a hole in it cannot reach anything else
+- [ ] Protecting privacy: make it hard to tell which node a payment came from
+- [ ] Screen readers on Linux again, once the window library uses a fixed version of zbus
 - [ ] Guide for people who want to join, ready to publish with the announcement
 ## 5. Needs Kshot
-- [ ] Public testnet: hosting, start time and announcement
+- [ ] Public testnet: start time, announcement, and a few miners who are there from the start
 - [ ] Independent security audit
 - [ ] Legal advice, then launch`;
   const parse = md => {
