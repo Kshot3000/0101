@@ -98,6 +98,10 @@ const MAX_WAITING_BYTES: usize = 4_000_000;
 /// A node that lets even more pile up is disconnected. What it did not ask for
 /// is small, so this takes long.
 const MAX_QUEUE_BYTES: usize = 16_000_000;
+/// The same two for all nodes together. Each gets an equal share, so those that take
+/// nothing can neither fill the memory of a volunteer nor keep the others waiting.
+const MAX_WAITING_BYTES_OF_ALL: usize = 128_000_000;
+const MAX_QUEUE_BYTES_OF_ALL: usize = 512_000_000;
 /// Honest nodes never have more open questions than this.
 const MAX_QUESTIONS: usize = 2_000;
 
@@ -690,8 +694,9 @@ impl<P: Pow> Node<P> {
     /// Answers the questions of all nodes that have taken enough of what was
     /// sent before.
     fn answer_questions(&mut self) -> Result<(), StorageError> {
+        let most = share(MAX_QUEUE_BYTES, MAX_QUEUE_BYTES_OF_ALL, self.peers.len());
         for id in self.peers.keys().copied().collect::<Vec<_>>() {
-            if self.peers[&id].flow.waiting() > MAX_QUEUE_BYTES {
+            if self.peers[&id].flow.waiting() > most {
                 self.end(id, "it does not take what it is sent")?;
             } else {
                 self.answer(id)?;
@@ -701,8 +706,9 @@ impl<P: Pow> Node<P> {
     }
 
     fn answer(&mut self, id: PeerId) -> Result<(), StorageError> {
+        let most = share(MAX_WAITING_BYTES, MAX_WAITING_BYTES_OF_ALL, self.peers.len());
         while let Some(peer) = self.peers.get_mut(&id)
-            && peer.flow.waiting() < MAX_WAITING_BYTES
+            && peer.flow.waiting() < most
             && let Some(question) = peer.questions.pop_front()
         {
             self.hub.receive(id, &question.to_bytes(), now_ms())?;
@@ -1144,4 +1150,30 @@ impl Timer {
 fn now_ms() -> u64 {
     let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
     u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// How much may wait for each of this many `nodes`: at most `one`, and `all` for all
+/// of them together.
+fn share(one: usize, all: usize, nodes: usize) -> usize {
+    one.min(all / nodes.max(1))
+}
+
+#[cfg(test)]
+mod tests {
+    use zero1_net::MAX_MESSAGE_BYTES;
+
+    use super::*;
+
+    #[test]
+    fn nodes_share_the_memory() {
+        let waiting = |nodes| share(MAX_WAITING_BYTES, MAX_WAITING_BYTES_OF_ALL, nodes);
+        let queue = |nodes| share(MAX_QUEUE_BYTES, MAX_QUEUE_BYTES_OF_ALL, nodes);
+        assert_eq!([0, 1, MAX_INCOMING].map(waiting), [MAX_WAITING_BYTES; 3]);
+        assert_eq!([0, 1, MAX_INCOMING].map(queue), [MAX_QUEUE_BYTES; 3]);
+        let full = MAX_INCOMING_OF_VOLUNTEER + MAX_OUTGOING;
+        // The next answer never has to wait for more than one full block, and one that
+        // was allowed must not end the connection.
+        assert!(waiting(full) >= MAX_MESSAGE_BYTES);
+        assert!(queue(full) > 2 * (waiting(full) + MAX_MESSAGE_BYTES));
+    }
 }
