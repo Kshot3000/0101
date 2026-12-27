@@ -35,6 +35,8 @@ fn main() {
     fs::write(home.path().join("wallet"), "secret").unwrap();
     #[cfg(unix)]
     let _listener = std::os::unix::net::UnixListener::bind(home.path().join("socket")).unwrap();
+    #[cfg(windows)]
+    let _ = through_the_network(&home.path().join("wallet"));
     let program = env::current_exe().unwrap();
     let inside = Command::new(program).arg("inside").arg(&own).arg(home.path()).status().unwrap();
     assert!(inside.success(), "{inside}");
@@ -83,6 +85,9 @@ fn inside(own: &Path, home: &Path) {
         let other = format!("/proc/{}/cmdline", std::os::unix::process::parent_id());
         refused("see what other programs do", fs::read(other).err());
     }
+    // A link in its place could lead the next start to other files.
+    #[cfg(unix)]
+    refused("remove its folder", fs::remove_dir(own).err());
     let temporary = env::temp_dir().join("zero1-should-not-exist");
     refused("write to the temporary folder", fs::write(temporary, "").err());
     #[cfg(windows)]
@@ -95,6 +100,8 @@ fn inside(own: &Path, home: &Path) {
         let shell = Path::new(&env::var_os("SystemRoot").unwrap()).join(r"System32\cmd.exe");
         let shell = Command::new(shell).arg("/c exit").status();
         refused("start programs", shell.err());
+        let shared = through_the_network(&wallet);
+        assert!(shared.is_err(), "it should not read other files through the network");
     }
     #[cfg(unix)]
     {
@@ -103,4 +110,14 @@ fn inside(own: &Path, home: &Path) {
         let shell = Command::new("/bin/sh").arg("-c").arg("true").status();
         refused("start programs", shell.err());
     }
+}
+
+/// Windows also offers whole disks to administrators through the network, and this
+/// computer is part of that.
+#[cfg(windows)]
+fn through_the_network(path: &Path) -> std::io::Result<Vec<u8>> {
+    let path = path.to_str().unwrap().replacen(':', "$", 1);
+    let found = fs::read(format!(r"\\localhost\{path}"));
+    println!("through the network: {:?}", found.as_ref().map(Vec::len));
+    found
 }

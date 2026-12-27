@@ -29,7 +29,16 @@ const CHANGE: u32 = 0x0013_01ff;
 const MARK: &str = "(ML;OICI;NW;;;LW)";
 
 /// The name that may use this `folder`, if it is ready.
+///
+/// A program inside can empty its folder and turn it into a link, for example to the
+/// one with the wallet. If this followed the link, the next start would open that one.
 pub fn name(folder: &Path) -> io::Result<Option<String>> {
+    if fs::symlink_metadata(folder)?.is_symlink() {
+        let folder = folder.display();
+        return Err(io::Error::other(format!(
+            "{folder} leads elsewhere. If you made this link, use the place that it leads to"
+        )));
+    }
     let rights = Current::of(folder)?.text()?;
     Ok(if rights.contains(MARK) { name_in(&rights) } else { None })
 }
@@ -212,6 +221,10 @@ mod tests {
         assert!(command.output().unwrap().status.success());
         assert!(prepare(&folder).unwrap_err().to_string().contains("leads elsewhere"));
         assert_eq!(name(&folder).unwrap(), None);
+        // The folder itself may be one too.
+        let link = folder.join("link");
+        assert!(prepare(&link).unwrap_err().to_string().contains("leads elsewhere"));
+        assert!(name(&link).is_err());
         assert!(!Current::of(&other).unwrap().text().unwrap().contains(START));
     }
 

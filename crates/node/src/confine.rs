@@ -168,11 +168,13 @@ mod system {
     /// The last rule that fits counts. All files of people are in `/Users`,
     /// other disks in `/Volumes`, and what programs keep for a while in the last two.
     /// Other programs, which could start more programs,
-    /// are out of reach, except for those that look up names on the internet.
+    /// are out of reach, except for those that look up names on the internet. The folder
+    /// itself has to stay, because the next start would follow a link in its place.
     const RULES: &str = r#"(version 1)
 (allow default)
 (deny file-write*)
 (allow file-write* (literal "/dev/null") (subpath (param "FOLDER")))
+(deny file-write-unlink file-write-create (literal (param "FOLDER")))
 (deny file-read-data (subpath "/Users") (subpath "/Volumes") (subpath (param "HOME"))
     (subpath "/private/tmp") (subpath "/private/var/folders"))
 (allow file-read-data (literal (param "PROGRAM")) (subpath (param "FOLDER")))
