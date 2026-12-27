@@ -56,12 +56,22 @@ struct Running {
 
 impl Running {
     fn start(folder: &Path, start_ms: u64, connect: &[SocketAddr]) -> Self {
+        Self::start_with(folder, start_ms, connect, &[])
+    }
+
+    fn start_with(
+        folder: &Path,
+        start_ms: u64,
+        connect: &[SocketAddr],
+        first_nodes: &[String],
+    ) -> Self {
         let config = Config {
             folder: folder.to_owned(),
             genesis: Genesis::new(Network::Local, start_ms, "").unwrap(),
             listen: Some(([127, 0, 0, 1], 0).into()),
             control_port: 0,
             connect: connect.to_vec(),
+            first_nodes: first_nodes.to_vec(),
             keep_signatures: None,
             verbose: false,
         };
@@ -265,6 +275,87 @@ fn a_node_never_talks_to_itself_or_twice_to_another() {
     b.stop();
 }
 
+/// What a node says first: its name, that it takes no connections, that it has
+/// room, and that it knows no other nodes.
+fn hello(name: u8) -> Vec<u8> {
+    let mut greeting = vec![0; 15];
+    greeting[0] = name;
+    greeting
+}
+
+#[test]
+fn new_nodes_find_others_through_the_first() {
+    let folders = [(); 4].map(|()| TempDir::new().unwrap());
+    let start_ms = old_start();
+    let other = Running::start(folders[0].path(), start_ms, &[]);
+    let mut first = Running::start(folders[1].path(), start_ms, &[other.listen]);
+    wait_for(&mut first.client, "the connection", |s| s.peers.len() == 1);
+
+    // A name works too. If one is of no use, the next is asked.
+    let names = ["nonsense".to_owned(), format!("localhost:{}", first.listen.port())];
+    let mut new = Running::start_with(folders[2].path(), start_ms, &[], &names);
+    wait_for(&mut new.client, "both nodes", |s| s.peers.len() == 2);
+    new.stop();
+
+    // It is not needed as long as another one can be reached.
+    let unused = TcpListener::bind("127.0.0.1:0").unwrap();
+    unused.set_nonblocking(true).unwrap();
+    let names = [unused.local_addr().unwrap().to_string()];
+    let mut content = Running::start_with(folders[2].path(), start_ms, &[], &names);
+    wait_for(&mut content.client, "a node from last time", |s| !s.peers.is_empty());
+    // This one knows only a node that is gone.
+    let gone = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let names = [first.listen.to_string()];
+    let mut lost = Running::start_with(folders[3].path(), start_ms, &[gone], &names);
+    let start = Instant::now();
+    wait_for(&mut lost.client, "the first node", |s| s.peers.iter().any(|peer| peer.outgoing));
+    let took = start.elapsed();
+    assert!(took > Duration::from_secs(10), "{took:?}");
+    thread::sleep(Duration::from_secs(3));
+    assert!(unused.accept().is_err());
+    assert!(!content.client.status().unwrap().peers.is_empty());
+    for node in [content, lost, first, other] {
+        node.stop();
+    }
+}
+
+#[test]
+fn a_full_node_names_others() {
+    let folders = [(); 3].map(|()| TempDir::new().unwrap());
+    let start_ms = old_start();
+    let other = Running::start(folders[0].path(), start_ms, &[]);
+    let mut full = Running::start(folders[1].path(), start_ms, &[other.listen]);
+    wait_for(&mut full.client, "the connection", |s| s.peers.len() == 1);
+    let genesis = Genesis::new(Network::Local, start_ms, "").unwrap().id();
+    let _crowd: Vec<_> = (1..=32)
+        .map(|name| {
+            let stream = TcpStream::connect(full.listen).unwrap();
+            let mut link = connect(stream.try_clone().unwrap(), stream, &genesis).unwrap();
+            link.0.send(&hello(name)).unwrap();
+            link
+        })
+        .collect();
+    wait_for(&mut full.client, "the crowd", |s| s.peers.len() == 33);
+
+    // The next caller hears of the other node before the connection ends.
+    let stream = TcpStream::connect(full.listen).unwrap();
+    let mut link = connect(stream.try_clone().unwrap(), stream, &genesis).unwrap();
+    link.0.send(&hello(33)).unwrap();
+    let greeting = link.1.receive().unwrap();
+    assert_eq!(greeting[10..15], [1, 1, 0, 0, 0]);
+    assert!(greeting.ends_with(&other.listen.port().to_bytes()));
+    assert!(link.1.receive().is_err());
+
+    let names = [full.listen.to_string()];
+    let mut new = Running::start_with(folders[2].path(), start_ms, &[], &names);
+    // The full node may call back.
+    let has_other = |s: &Status| s.peers.iter().any(|peer| peer.node == other.listen);
+    wait_for(&mut new.client, "the other node", has_other);
+    for node in [new, full, other] {
+        node.stop();
+    }
+}
+
 /// Two nodes call each other at the same moment. Both must keep the same call,
 /// or none would be left.
 #[test]
@@ -277,7 +368,7 @@ fn the_lower_name_decides_which_call_stays() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut greeting = name.to_bytes();
         greeting.extend(listener.local_addr().unwrap().port().to_bytes());
-        greeting.extend([0; 4]);
+        greeting.extend([0; 5]);
 
         node.client.connect(listener.local_addr().unwrap()).unwrap();
         let stream = listener.accept().unwrap().0;
@@ -313,8 +404,7 @@ fn a_greedy_node_cannot_stop_the_others() {
     let genesis = Genesis::new(Network::Local, start_ms, "").unwrap().id();
     let stream = TcpStream::connect(node.listen).unwrap();
     let (mut sender, _receiver) = connect(stream.try_clone().unwrap(), stream, &genesis).unwrap();
-    // A greeting: name, no port, no other nodes.
-    sender.send(&[7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap();
+    sender.send(&hello(7)).unwrap();
     wait_for(&mut node.client, "the greedy node", |s| s.peers.len() == 1);
     let question = Message::GetBlocks(vec![block.header.id(); 16]).to_bytes();
     let start = Instant::now();
@@ -341,8 +431,8 @@ fn a_caller_cannot_fill_the_list_of_nodes() {
     let mut node = Running::start(folder.path(), start_ms, &[]);
     let genesis = Genesis::new(Network::Local, start_ms, "").unwrap().id();
     for call in 0..10u8 {
-        // A greeting: name, no port, 100 other nodes.
-        let mut greeting = vec![call, 0, 0, 0, 0, 0, 0, 0, 0, 0, 100, 0, 0, 0];
+        let mut greeting = hello(call);
+        greeting[11] = 100;
         for number in 0..100 {
             greeting.extend(Ipv4Addr::new(127, 1, call, number).to_ipv6_mapped().octets());
             greeting.extend([1, 0]);
@@ -549,7 +639,7 @@ fn silent_connections_are_dropped() {
     let start_ms = old_start();
     let node = Running::start(folder.path(), start_ms, &[]);
     let start = Instant::now();
-    let silent: Vec<_> = (0..40)
+    let silent: Vec<_> = (0..56)
         .map(|_| {
             let mut stream = TcpStream::connect(node.listen).unwrap();
             thread::spawn(move || {
@@ -564,7 +654,7 @@ fn silent_connections_are_dropped() {
     let refused = ends.iter().filter(|end| **end < Duration::from_secs(8)).count();
     assert_eq!(refused, 8);
     assert!(ends.iter().all(|end| *end < Duration::from_secs(30)));
-    // Now there is room again.
+    // The next 16 only wait to hear about other nodes. Now there is room again.
     let folder = TempDir::new().unwrap();
     let mut other = Running::start(folder.path(), start_ms, &[node.listen]);
     wait_for(&mut other.client, "a place", |s| s.peers.len() == 1);

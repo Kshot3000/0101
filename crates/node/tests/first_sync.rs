@@ -666,6 +666,7 @@ fn a_real_node_replaces_its_file() {
             listen: Some(([127, 0, 0, 1], 0).into()),
             control_port: 0,
             connect,
+            first_nodes: Vec::new(),
             keep_signatures,
             verbose: false,
         };

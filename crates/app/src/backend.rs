@@ -371,6 +371,7 @@ fn run_node(folder: &Path, state: &Shared, stop: &Arc<AtomicBool>, wake: &Wake) 
                 listen: None,
                 control_port: 0,
                 connect: Vec::new(),
+                first_nodes: Vec::new(),
                 keep_signatures: Some(KEEP_SIGNATURES),
                 verbose: false,
             };

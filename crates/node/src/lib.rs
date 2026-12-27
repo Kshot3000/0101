@@ -20,5 +20,5 @@ pub use book::Book;
 pub use hub::{Action, ChainFiles, Hub, Joining, PeerId, Reason};
 pub use keys::{MiningKeys, Pow};
 pub use message::{MAX_IDS, Message};
-pub use places::{network_option, node_folder, wallet_file};
+pub use places::{first_nodes, network_option, node_folder, wallet_file};
 pub use program::{Config, KEEP_SIGNATURES, Node, NodeError, start_time};

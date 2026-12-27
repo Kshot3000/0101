@@ -93,6 +93,12 @@ impl Book {
         (entry.kept, entry.next_try_ms) = (true, 0);
     }
 
+    /// Adds one of the first nodes of a network, even if there is no room. Like
+    /// any other, it is given up if it never works.
+    pub fn suggest_first(&mut self, node: SocketAddr) {
+        self.entries.entry(canonical(node)).or_default();
+    }
+
     /// Adds a node that someone else named, if there is room.
     pub fn suggest(&mut self, node: SocketAddr) {
         let node = canonical(node);
@@ -275,7 +281,9 @@ mod tests {
             book.suggest(SocketAddr::from(([20 + a, b, 1, 1], 1)));
         }
         assert_eq!(book.len(), MAX_ENTRIES);
-        // The owner's choice always fits.
+        // The owner's choice always fits, and so do the first nodes.
+        book.suggest_first(node("9.9.1.1:3"));
+        assert_eq!(book.len(), MAX_ENTRIES + 1);
         book.keep(node("9.9.1.1:2"));
         assert_eq!(choose(&mut book, 0), Some(node("9.9.1.1:2")));
     }

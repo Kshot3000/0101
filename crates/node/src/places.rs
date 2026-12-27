@@ -1,9 +1,24 @@
-//! Where the programs keep the files of each network, if not told otherwise.
-//! They have to agree on this to find each other.
+//! Where to find things if not told otherwise: the files of each network, which
+//! the programs have to agree on, and its first nodes.
 
 use std::{env, path::PathBuf};
 
 use zero1_core::network::Network;
+
+/// Nodes of the public test network that new ones ask for others, such as
+/// `203.0.113.5:10102` or `first.example.org:10102`. They should belong to
+/// different people, because a new node believes them until it finds more.
+const FIRST_TEST_NODES: &[&str] = &[];
+
+/// Nodes to call when no other can be reached, see [`Config::first_nodes`].
+///
+/// [`Config::first_nodes`]: crate::Config::first_nodes
+pub fn first_nodes(network: Network) -> Vec<String> {
+    match network {
+        Network::Test => FIRST_TEST_NODES.iter().map(|node| node.to_string()).collect(),
+        Network::Main | Network::Local => Vec::new(),
+    }
+}
 
 /// Reads the option that says which network to use.
 pub fn network_option(name: &str) -> Result<Network, String> {

@@ -8,7 +8,7 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fs, io,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -50,11 +50,22 @@ const MAX_OUTGOING: usize = 8;
 const MAX_INCOMING: usize = 32;
 /// How many incoming connections may come from addresses near each other.
 const MAX_INCOMING_IN_GROUP: usize = 4;
+/// When all places are taken, this many callers at a time still hear about
+/// other nodes before their connection ends.
+const MAX_TURNED_AWAY: usize = 16;
 const CONNECT_TIME: Duration = Duration::from_secs(5);
 
 const TICK: Duration = Duration::from_millis(100);
 /// How often to look for nodes to connect to, and for the next mining key.
 const LOOK: Duration = Duration::from_secs(1);
+/// After this long without a node that takes our calls, one of the first nodes is
+/// asked. A node that knows no others does not wait.
+const ALONE: Duration = Duration::from_secs(15);
+/// How long until the next one is asked.
+const NEXT_FIRST: Duration = Duration::from_secs(30);
+/// How many addresses of one first node to try. Names often have two, an old and
+/// a new kind.
+const MAX_ADDRESSES_OF_FIRST: usize = 2;
 /// How often to test an unknown address and to save the address book.
 const EXPLORE: Duration = Duration::from_secs(60);
 /// How often to print where the node stands.
@@ -130,6 +141,10 @@ pub struct Config {
     pub control_port: u16,
     /// Nodes to stay connected to.
     pub connect: Vec<SocketAddr>,
+    /// Nodes to ask for others, but only when no other node can be reached. Each
+    /// is an address or a name, with a port. If all nodes relied on these, whoever
+    /// controls them could deceive everyone.
+    pub first_nodes: Vec<String>,
     /// Discards signatures of blocks that are more than this many positions, so
     /// about this many seconds, behind the tip. With `None`, the node keeps all.
     /// It then also fetches and checks all blocks since the start, which takes
@@ -190,6 +205,10 @@ enum Event {
         node: SocketAddr,
         name: Option<u64>,
     },
+    /// A node has no place for us.
+    Full(SocketAddr, Greeting),
+    /// Where one of the first nodes is.
+    First(Vec<SocketAddr>),
     Message(PeerId, Vec<u8>),
     Ended(PeerId),
     Control(Request, Sender<Reply>),
@@ -203,8 +222,8 @@ struct Shared {
     next_id: AtomicU64,
     stopped: Arc<AtomicBool>,
     book: Mutex<Book>,
-    /// Incoming connections by group.
-    incoming: Mutex<HashMap<Option<Group>, usize>>,
+    incoming: Arc<Places>,
+    turned_away: Arc<Places>,
     events: Sender<Event>,
 }
 
@@ -229,6 +248,11 @@ pub struct Node<P> {
     peers: BTreeMap<PeerId, Peer>,
     /// Nodes that are being called right now.
     calling: HashSet<SocketAddr>,
+    /// When a node that takes our calls was last connected.
+    alone_since: Instant,
+    /// Which of the first nodes to ask next, and not before when.
+    next_first: usize,
+    first_pause: Instant,
     stop: bool,
 }
 
@@ -276,7 +300,8 @@ impl<P: Pow> Node<P> {
             next_id: AtomicU64::new(0),
             stopped: Arc::default(),
             book: Mutex::new(book),
-            incoming: Mutex::default(),
+            incoming: Places::new(MAX_INCOMING),
+            turned_away: Places::new(MAX_TURNED_AWAY),
             events: sender,
         });
 
@@ -302,6 +327,8 @@ impl<P: Pow> Node<P> {
             hub.allow_first_sync(Box::new(files));
         }
         let (peers, calling) = (BTreeMap::new(), HashSet::new());
+        // Not everyone should ask the same one.
+        let next_first = usize::from_le_bytes(name) % config.first_nodes.len().max(1);
         Ok(Self {
             config,
             listen,
@@ -312,6 +339,9 @@ impl<P: Pow> Node<P> {
             pow,
             peers,
             calling,
+            alone_since: Instant::now(),
+            next_first,
+            first_pause: Instant::now(),
             stop: false,
         })
     }
@@ -347,6 +377,7 @@ impl<P: Pow> Node<P> {
             }
             if look.is_due() {
                 self.call_nodes();
+                self.ask_first_node();
                 self.prepare_key();
             }
             if explore.is_due() {
@@ -386,6 +417,26 @@ impl<P: Pow> Node<P> {
                     Some(name) if name == self.shared.name => book.forget(node),
                     Some(_) => book.worked(node, now_ms()),
                     None => book.failed(node, now_ms()),
+                }
+            }
+            Event::Full(node, greeting) => {
+                self.calling.remove(&node);
+                let mut book = lock(&self.shared.book);
+                if greeting.name == self.shared.name {
+                    book.forget(node);
+                    return Ok(());
+                }
+                book.suggest_all(&greeting.nodes, true);
+                book.worked(node, now_ms());
+                book.useless(node, now_ms());
+            }
+            Event::First(nodes) => {
+                for node in nodes {
+                    let node = canonical(node);
+                    lock(&self.shared.book).suggest_first(node);
+                    if !self.busy_nodes().contains(&node) {
+                        self.call(node, false);
+                    }
                 }
             }
             Event::Message(id, data) => {
@@ -551,6 +602,29 @@ impl<P: Pow> Node<P> {
         }
     }
 
+    /// Calls one of the first nodes if no other can be reached.
+    fn ask_first_node(&mut self) {
+        let now = Instant::now();
+        if self.peers.values().any(|peer| peer.we_called) {
+            self.alone_since = now;
+        }
+        let first = &self.config.first_nodes;
+        let can_wait = now - self.alone_since < ALONE && !lock(&self.shared.book).is_empty();
+        if first.is_empty() || can_wait || now < self.first_pause {
+            return;
+        }
+        let node = first[self.next_first].clone();
+        self.next_first = (self.next_first + 1) % first.len();
+        self.first_pause = now + NEXT_FIRST;
+        let shared = self.shared.clone();
+        // To look up a name can take a while.
+        thread::spawn(move || {
+            if let Ok(found) = node.to_socket_addrs() {
+                shared.tell(Event::First(found.take(MAX_ADDRESSES_OF_FIRST).collect()));
+            }
+        });
+    }
+
     /// Tries an address that nobody here has reached yet. Only those that work
     /// are passed on, and are known to be good when a connection is needed.
     fn explore(&mut self) {
@@ -572,11 +646,15 @@ impl<P: Pow> Node<P> {
             let stream = TcpStream::connect_timeout(&node, CONNECT_TIME);
             let connection = stream
                 .map_err(Into::into)
-                .and_then(|stream| greet(stream, true, &shared.genesis, &shared.greeting()));
+                .and_then(|stream| greet(stream, true, &shared.genesis, &shared.greeting(false)));
             match connection {
                 Ok(connection) if just_test => {
                     connection.flow.close();
                     shared.tell(Event::Tried { node, name: Some(connection.greeting.name) });
+                }
+                Ok(connection) if connection.greeting.is_full => {
+                    connection.flow.close();
+                    shared.tell(Event::Full(node, connection.greeting));
                 }
                 Ok(connection) => shared.converse(node, true, connection),
                 Err(_) => shared.tell(Event::Tried { node, name: None }),
@@ -760,9 +838,9 @@ impl Shared {
         let _ = self.events.send(event);
     }
 
-    fn greeting(&self) -> Greeting {
+    fn greeting(&self, is_full: bool) -> Greeting {
         let nodes = lock(&self.book).sample(MAX_NODES);
-        Greeting { name: self.name, port: self.port, nodes }
+        Greeting { name: self.name, port: self.port, is_full, nodes }
     }
 
     fn listen(self: &Arc<Self>, listener: &TcpListener) {
@@ -777,11 +855,25 @@ impl Shared {
                 continue;
             };
             let from = canonical(from);
-            let Some(place) = Place::take(self, group(from.ip())) else { continue };
+            let group = group(from.ip());
+            let place = Places::take(&self.incoming, group);
+            let is_full = place.is_none();
+            let Some(place) = place.or_else(|| Places::take(&self.turned_away, group)) else {
+                continue;
+            };
             let shared = self.clone();
             thread::spawn(move || {
-                if let Ok(connection) = greet(stream, false, &shared.genesis, &shared.greeting()) {
-                    shared.converse(from, false, connection);
+                let greeting = shared.greeting(is_full);
+                let connection = greet(stream, false, &shared.genesis, &greeting);
+                match connection {
+                    Ok(connection) if is_full => {
+                        let Greeting { name, port, .. } = connection.greeting;
+                        if name != shared.name && port != 0 {
+                            lock(&shared.book).suggest(SocketAddr::new(from.ip(), port));
+                        }
+                    }
+                    Ok(connection) => shared.converse(from, false, connection),
+                    Err(_) => {}
                 }
                 drop(place);
             });
@@ -805,29 +897,39 @@ impl Shared {
     }
 }
 
-/// One of the limited places for incoming connections.
-struct Place(Arc<Shared>, Option<Group>);
+/// A limited number of places for incoming connections. Only a few of them can be
+/// taken from addresses near each other.
+struct Places {
+    limit: usize,
+    taken: Mutex<HashMap<Option<Group>, usize>>,
+}
 
-impl Place {
-    fn take(shared: &Arc<Shared>, group: Option<Group>) -> Option<Self> {
-        let mut incoming = lock(&shared.incoming);
-        let total: usize = incoming.values().sum();
-        let count = incoming.get(&group).copied().unwrap_or(0);
-        if total >= MAX_INCOMING || group.is_some() && count >= MAX_INCOMING_IN_GROUP {
+struct Place(Arc<Places>, Option<Group>);
+
+impl Places {
+    fn new(limit: usize) -> Arc<Self> {
+        Arc::new(Self { limit, taken: Mutex::default() })
+    }
+
+    fn take(self: &Arc<Self>, group: Option<Group>) -> Option<Place> {
+        let mut taken = lock(&self.taken);
+        let total: usize = taken.values().sum();
+        let count = taken.get(&group).copied().unwrap_or(0);
+        if total >= self.limit || group.is_some() && count >= MAX_INCOMING_IN_GROUP {
             return None;
         }
-        incoming.insert(group, count + 1);
-        Some(Self(shared.clone(), group))
+        taken.insert(group, count + 1);
+        Some(Place(self.clone(), group))
     }
 }
 
 impl Drop for Place {
     fn drop(&mut self) {
-        let mut incoming = lock(&self.0.incoming);
-        if let Some(count) = incoming.get_mut(&self.1) {
+        let mut taken = lock(&self.0.taken);
+        if let Some(count) = taken.get_mut(&self.1) {
             *count -= 1;
             if *count == 0 {
-                incoming.remove(&self.1);
+                taken.remove(&self.1);
             }
         }
     }
