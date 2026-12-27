@@ -8,6 +8,7 @@ Needs only Python 3.9 and what is needed to build 0101.
 """
 
 import contextlib
+import faulthandler
 import hashlib
 import html
 import json
@@ -287,7 +288,12 @@ def open_window(app, files):
             # Nothing is left of the group if the window did not open.
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(program.pid, signal.SIGKILL)
-        program.wait()
+        try:
+            program.wait(60)
+        except subprocess.TimeoutExpired:
+            # No program can refuse this signal, so the system is stuck. This may be
+            # why this check hung twice on GitHub's Intel Mac.
+            print("The window was stopped, but the system does not end it")
 
 
 def try_out(archive, version):
@@ -353,6 +359,9 @@ def try_out(archive, version):
 
 
 def main():
+    # If something hangs, this shows where.
+    faulthandler.dump_traceback_later(30 * 60, exit=True)
+    sys.stdout.reconfigure(line_buffering=True)
     if platform.system() == "Windows":
         sys.stdout.reconfigure(encoding="utf-8")
     target = re.search(r"^host: (\S+)$", output_of("rustc", "-vV"), re.MULTILINE).group(1)
