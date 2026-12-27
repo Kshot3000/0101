@@ -301,6 +301,7 @@ fn lock(state: &Shared) -> MutexGuard<'_, State> {
 
 pub struct Backend {
     options: Options,
+    has_private_wallet: bool,
     state: Shared,
     commands: Option<Sender<Command>>,
     events: Receiver<Event>,
@@ -336,7 +337,9 @@ impl Backend {
             planned: None,
         };
         let wallet = thread::spawn(move || keeper.run(&receiver));
+        let private = options.folder.join(format!("{}-wallet.json", Network::Local.name()));
         Self {
+            has_private_wallet: options.shared.is_some() && private.exists(),
             options,
             state,
             commands: Some(commands),
@@ -350,6 +353,11 @@ impl Backend {
 
     pub fn network(&self) -> Network {
         self.options.network()
+    }
+
+    /// Whether there is a wallet of the private network that this one replaces.
+    pub fn has_private_wallet(&self) -> bool {
+        self.has_private_wallet
     }
 
     /// Whether other computers take part.
@@ -826,14 +834,16 @@ impl Keeper {
     ) -> Result<Event, Trouble> {
         let mut wallet =
             Wallet::create(&self.path, self.network, secret, password, Cost::default())?;
-        if !is_old {
+        if is_old {
+            wallet.set_restored()?;
+        } else {
             wallet.address()?;
         }
         self.wallet = Some(wallet);
         if is_old && let Err(Trouble::Other(error)) = self.search() {
             return Err(Trouble::Other(format!(
                 "{error} The wallet is ready, but its coins have not been found yet. Use \
-                 \"Search for coins\" in a moment."
+                 \"Search for coins\" under \"More\" once the node has caught up."
             )));
         }
         Ok(Event::Created)
