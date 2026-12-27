@@ -302,13 +302,30 @@ fn a_new_node_is_not_fooled(source: &Chain, headers: &[BlockHeader], now: u64) {
     let result = sync.add_headers(vec![fake], now);
     assert!(matches!(result, Err(FirstSyncError::Header(HeaderError::TooOld))));
 
-    // If the blocks don't agree, there is nothing to rely on.
+    // Headers next to the chain cost whoever makes them up next to nothing, and
+    // most are not in the sample. So it must not matter what they state.
     let mut sync = whole();
-    let start = source.headers().dag().selected_tip();
-    let start = sync.headers().dag().chain_block_at(&start, START_AT).unwrap();
-    let (_, stated) = sync.stated.get_mut(&start).unwrap();
-    let count: u64 = stated.values().sum();
-    stated.insert(Hash256([1; 32]), count);
+    let dag = sync.headers().dag();
+    let place = dag.placement(&dag.selected_tip()).unwrap();
+    for _ in 0..1_500 {
+        let parents = vec![place.selected_parent];
+        let side = mine_stating(sync.headers(), parents, vec![], |_| Hash256([1; 32]));
+        sync.add_headers(vec![side.header], now + STEP).unwrap();
+    }
+    let start = sync.choose_start().unwrap();
+    sync.set_parts(source.snapshot_parts(&start).unwrap().unwrap()).unwrap();
+
+    // If the chain itself does not agree, there is nothing to rely on.
+    let mut sync = whole();
+    let dag = sync.headers().dag();
+    let chain: Vec<_> = dag.selected_chain(&dag.selected_tip()).collect();
+    for (n, id) in chain.iter().enumerate() {
+        if let Some(header) = sync.recent.get_mut(id)
+            && n % 3 > 0
+        {
+            header.state_root = Hash256([(n % 3) as u8; 32]);
+        }
+    }
     assert_eq!(sync.choose_start(), None);
 }
 
