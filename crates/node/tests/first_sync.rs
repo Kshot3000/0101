@@ -586,6 +586,27 @@ fn missing_blocks_start_a_first_sync() {
     world.assert_same_as(1);
 }
 
+/// After a first sync, some nodes may not have the next blocks, or say so to do
+/// harm. As long as there are others, that must not start it all over again.
+#[test]
+fn missing_blocks_do_not_repeat_a_first_sync() {
+    let useless: Lie = |message| match message {
+        Message::Block(block) => Some(Message::NoBlock(block.header.id())),
+        message => Some(message),
+    };
+    // So late that the block to start with is more than 14 hours old.
+    let later = NOW + 3 * 3_600_000;
+    let others = [("main", honest as Lie), ("main", useless), ("main", useless), ("main", useless)];
+    let mut world = World::new_at(later, None, &others);
+    world.run(60_000);
+    world.assert_same_as(0);
+    assert!(world.has_joined());
+    let is_coins = |joining: &&Joining| matches!(joining, Joining::Coins(_));
+    let headers_again = world.seen.iter().skip_while(|j| !is_coins(j)).filter(|j| !is_coins(j));
+    assert_eq!(headers_again.count(), 0);
+    assert_eq!(world.ended, [1, 2, 3].map(|other| (other, Reason::NoHistory)));
+}
+
 /// A node can also notice that it is far behind while it is connected to others
 /// that are too.
 #[test]
