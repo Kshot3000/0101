@@ -12,14 +12,17 @@
 use std::{
     collections::{BTreeMap, HashMap},
     io::{self, ErrorKind},
-    net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream},
     thread,
     time::{Duration, Instant},
 };
 
 use socket2::{Domain, Protocol, Socket, Type};
 
-use crate::{book::group, hub::PeerId};
+use crate::{
+    book::{Group, can_be_called, group},
+    hub::PeerId,
+};
 
 /// How many partners a node wants. Each home then passes on blocks and payments to
 /// some others, which spares the few that take calls.
@@ -35,6 +38,10 @@ const LONGEST_PAUSE: Duration = Duration::from_secs(60 * 60);
 pub const LONG: Duration = Duration::from_secs(10 * 60);
 /// The same two are not brought together again for this long.
 const AGAIN: Duration = Duration::from_secs(60 * 60);
+/// How often nodes from one part of the internet are brought together with others in
+/// that time. Otherwise someone could come back under new names and collect the
+/// addresses of everyone here.
+const MAX_MEETINGS: usize = 8;
 
 /// How long both sides try to reach each other.
 const MEET: Duration = Duration::from_secs(12);
@@ -49,8 +56,22 @@ pub struct Introductions {
     wishes: BTreeMap<PeerId, Wish>,
     /// When a node was last brought together with another one.
     last: HashMap<PeerId, Instant>,
-    /// When two nodes, by their names, were brought together.
-    done: HashMap<(u64, u64), Instant>,
+    /// When nodes from these two places were brought together.
+    done: HashMap<(Place, Place), Instant>,
+}
+
+/// Where a node is, in a way that it cannot change easily: a part of the internet, or
+/// the address itself on a home network.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Place {
+    Internet(Group),
+    Home(SocketAddr),
+}
+
+impl Place {
+    fn of(node: SocketAddr) -> Self {
+        group(node.ip()).map_or(Self::Home(node), Self::Internet)
+    }
 }
 
 struct Wish {
@@ -76,11 +97,24 @@ impl Introductions {
         if self.last.contains_key(&id) {
             return None;
         }
-        let pair = |other: u64| (name.min(other), name.max(other));
+        let mut meetings: HashMap<Place, usize> = HashMap::new();
+        for place in self.done.keys().flat_map(|(a, b)| [*a, *b]) {
+            *meetings.entry(place).or_default() += 1;
+        }
+        let had_enough = |place| meetings.get(&place).is_some_and(|count| *count >= MAX_MEETINGS);
+        let place = Place::of(node);
+        if had_enough(place) {
+            return None;
+        }
+        let pair = |other: SocketAddr| {
+            let other = Place::of(other);
+            (place.min(other), place.max(other))
+        };
         let fits = |wish: &Wish| {
             fit(node, wish.node, is_local)
                 && name != wish.name
-                && !self.done.contains_key(&pair(wish.name))
+                && !self.done.contains_key(&pair(wish.node))
+                && !had_enough(Place::of(wish.node))
         };
         let others = self.wishes.iter().filter(|(other, wish)| **other != id && fits(wish));
         // Whoever has waited the longest.
@@ -91,7 +125,7 @@ impl Introductions {
         };
         self.wishes.remove(&id);
         let wish = self.wishes.remove(&other)?;
-        self.done.insert(pair(wish.name), now);
+        self.done.insert(pair(wish.node), now);
         self.last.extend([(id, now), (other, now)]);
         Some(other)
     }
@@ -112,6 +146,21 @@ fn fit(a: SocketAddr, b: SocketAddr, is_local: bool) -> bool {
         _ => false,
     };
     can_reach && a.is_ipv4() == b.is_ipv4()
+}
+
+/// Whether to call the partner that a node has named. That one could be lying, to make
+/// us call something else, such as a program on this computer. `from` is where we would
+/// call from, and `partners` are those that we have or are trying to meet.
+pub fn is_credible(
+    partner: SocketAddr,
+    from: SocketAddr,
+    mut partners: impl Iterator<Item = IpAddr>,
+    is_local: bool,
+) -> bool {
+    let near = group(partner.ip());
+    let is_far =
+        near.is_some() && near != group(from.ip()) && partners.all(|other| group(other) != near);
+    can_be_called(partner) && partner.is_ipv4() == from.is_ipv4() && (is_far || is_local)
 }
 
 /// When to ask whom for a partner.
@@ -278,6 +327,57 @@ mod tests {
         // The same node, connected twice.
         assert_eq!(introductions.ask(6, node(6), 5, false, now), None);
         assert_eq!(introductions.ask(7, home, 7, true, now), Some(3));
+    }
+
+    /// Someone comes back with new names, to collect the addresses of others.
+    #[test]
+    fn nobody_can_collect_everyone() {
+        let mut introductions = Introductions::default();
+        let now = Instant::now();
+        let mut ids = 0;
+        let mut ask = |node, now| {
+            ids += 1;
+            introductions.ask(ids, node, ids, false, now)
+        };
+        for number in 1..=60 {
+            assert_eq!(ask(node(number), now), None);
+            let stranger = SocketAddr::from(([99, 9, number, 1], 5));
+            let is_early = usize::from(number) <= MAX_MEETINGS;
+            assert_eq!(ask(stranger, now).is_some(), is_early, "{number}");
+            if !is_early {
+                break;
+            }
+        }
+        // The others still find each other. The one who was left over had number 9.
+        assert_eq!(ask(node(1), now), Some(17));
+        let later = now + AGAIN;
+        assert_eq!(ask(node(1), later), None);
+        assert!(ask(([99, 9, 1, 1], 5).into(), later).is_some());
+    }
+
+    #[test]
+    fn a_liar_cannot_choose_whom_we_call() {
+        let from = SocketAddr::from(([192, 168, 1, 5], 5));
+        let credible = |partner: &str, from, is_local| {
+            let partners = [node(1).ip()].into_iter();
+            is_credible(partner.parse().unwrap(), from, partners, is_local)
+        };
+        assert!(credible("20.2.0.1:5", from, false));
+        for odd in ["0.0.0.0:5", "255.255.255.255:5", "224.0.0.1:5", "20.2.0.1:0"] {
+            assert!(!credible(odd, from, false), "{odd}");
+            assert!(!credible(odd, from, true), "{odd}");
+        }
+        for private in ["127.0.0.1:5", "192.168.1.1:80"] {
+            assert!(!credible(private, from, false), "{private}");
+            assert!(credible(private, from, true), "{private}");
+        }
+        // Near a partner that we have, of the other kind, or near ourselves.
+        assert!(!credible("20.1.7.7:5", from, false));
+        assert!(!credible("[2600:1::1]:5", from, false));
+        let from = "[2600:1::1]:5".parse().unwrap();
+        assert!(!credible("[2600:1::1]:80", from, false));
+        assert!(!credible("[::]:80", from, true));
+        assert!(credible("[2600:2::1]:5", from, false));
     }
 
     #[test]

@@ -829,26 +829,26 @@ impl<P: Pow> Node<P> {
 
     /// Calls the partner that a node has named, while that one calls us.
     fn meet(&mut self, id: PeerId, node: SocketAddr, name: u64) {
+        // The hub may just have ended this connection.
+        let Some(peer) = self.peers.get(&id) else { return };
+        let from = peer.flow.local_address();
         if !self.search.was_asked(id, Instant::now()) {
             return;
         }
-        let node = canonical(node);
-        let place = group(node.ip());
+        let Ok(from) = from else { return };
+        let (node, from) = (canonical(node), canonical(from));
         let is_local = self.config.genesis.network() == Network::Local;
-        let partners = || self.peers.values().filter(|peer| peer.side == Side::Partner);
-        if partners().count() + self.meeting.len() >= MAX_PARTNERS {
-            return;
-        }
-        let is_near = partners().any(|peer| group(peer.node.ip()) == place);
-        // Whoever named it could be lying.
-        let is_suspicious = node.port() == 0 || !is_local && (place.is_none() || is_near);
+        let partners = self.peers.values().filter(|peer| peer.side == Side::Partner);
+        let partners = partners.map(|peer| peer.node).chain(self.meeting.iter().copied());
         let is_known = name == self.shared.name
             || self.peers.values().any(|peer| peer.name == name)
             || self.meeting.contains(&node);
-        if is_suspicious || is_known {
+        if is_known
+            || partners.clone().count() >= MAX_PARTNERS
+            || !partners::is_credible(node, from, partners.map(|node| node.ip()), is_local)
+        {
             return;
         }
-        let Ok(from) = self.peers[&id].flow.local_address() else { return };
         self.meeting.insert(node);
         let shared = self.shared.clone();
         thread::spawn(move || {

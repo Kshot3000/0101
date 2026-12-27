@@ -63,6 +63,14 @@ pub fn group(ip: IpAddr) -> Option<Group> {
     }
 }
 
+/// Whether this can be the address of one node. A call to 0.0.0.0, for example, would
+/// reach this computer itself.
+pub fn can_be_called(node: SocketAddr) -> bool {
+    let ip = node.ip().to_canonical();
+    let is_broadcast = matches!(ip, IpAddr::V4(ip) if ip.is_broadcast());
+    node.port() != 0 && !ip.is_unspecified() && !ip.is_multicast() && !is_broadcast
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Entry {
     /// The owner asked for this one.
@@ -111,12 +119,10 @@ impl Book {
     /// Adds a node that someone else named, if there is room.
     pub fn suggest(&mut self, node: SocketAddr) {
         let node = canonical(node);
-        let ip = node.ip();
-        let is_broadcast = matches!(ip, IpAddr::V4(ip) if ip.is_broadcast());
-        if node.port() == 0 || ip.is_unspecified() || ip.is_multicast() || is_broadcast {
+        if !can_be_called(node) {
             return;
         }
-        let group = group(ip);
+        let group = group(node.ip());
         let in_group = || self.entries.keys().filter(|node| self::group(node.ip()) == group);
         if self.entries.contains_key(&node)
             || self.entries.len() >= MAX_ENTRIES
