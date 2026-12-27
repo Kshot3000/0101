@@ -114,6 +114,8 @@ pub struct Status {
     pub min_fee_rate: u64,
     /// Where other nodes can connect.
     pub listen: Option<SocketAddr>,
+    /// What the router at home said when it was asked to let other nodes in.
+    pub router: Option<String>,
     pub peers: Vec<PeerStatus>,
     /// How many other nodes it has heard of.
     pub known_nodes: u64,

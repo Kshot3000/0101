@@ -664,6 +664,7 @@ fn a_real_node_replaces_its_file() {
             folder: folder.to_owned(),
             genesis: genesis(),
             listen: Some(([127, 0, 0, 1], 0).into()),
+            ask_router: false,
             control_port: 0,
             connect,
             first_nodes: Vec::new(),

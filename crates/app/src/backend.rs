@@ -369,6 +369,7 @@ fn run_node(folder: &Path, state: &Shared, stop: &Arc<AtomicBool>, wake: &Wake) 
                 folder: folder.to_owned(),
                 genesis: genesis.map_err(|error| error.to_string())?,
                 listen: None,
+                ask_router: false,
                 control_port: 0,
                 connect: Vec::new(),
                 first_nodes: Vec::new(),

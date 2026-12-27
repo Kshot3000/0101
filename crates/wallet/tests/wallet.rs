@@ -108,6 +108,7 @@ impl NodeLink for TestNode {
             waiting_payments: self.hub.pool().len() as u64,
             min_fee_rate: self.hub.pool().limits().min_rate.0,
             listen: None,
+            router: None,
             peers: if self.is_fetching { vec![peer] } else { vec![] },
             known_nodes: 0,
         })

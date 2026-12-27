@@ -128,6 +128,7 @@ fn people_can_pay_each_other() {
         // Long enough ago that mining is as easy as it gets.
         genesis: Genesis::new(Network::Local, now - 6 * 60 * 60 * 1_000, "").unwrap(),
         listen: None,
+        ask_router: false,
         control_port: 0,
         connect: vec![],
         first_nodes: Vec::new(),

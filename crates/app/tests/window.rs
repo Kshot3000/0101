@@ -177,6 +177,7 @@ fn people_can_do_everything() {
         folder: local.clone(),
         genesis: Genesis::new(Network::Local, old_start(), "").unwrap(),
         listen: None,
+        ask_router: false,
         control_port: 0,
         connect: Vec::new(),
         first_nodes: Vec::new(),

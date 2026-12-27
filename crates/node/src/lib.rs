@@ -10,11 +10,13 @@
 mod book;
 pub mod control;
 mod hub;
+mod incoming;
 mod keys;
 mod message;
 mod peer;
 mod places;
 mod program;
+mod router;
 
 pub use book::Book;
 pub use hub::{Action, ChainFiles, Hub, Joining, PeerId, Reason};

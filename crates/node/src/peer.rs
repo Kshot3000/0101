@@ -87,13 +87,13 @@ impl Decode for Greeting {
 /// A stream on which everything must be done by a certain time. A limit on each
 /// single read would let someone stretch a message forever, byte by byte.
 #[derive(Clone)]
-struct Timed {
+pub struct Timed {
     stream: Arc<TcpStream>,
     deadline: Arc<Mutex<Instant>>,
 }
 
 impl Timed {
-    fn new(stream: Arc<TcpStream>, time: Duration) -> Self {
+    pub fn new(stream: Arc<TcpStream>, time: Duration) -> Self {
         Self { stream, deadline: Arc::new(Mutex::new(Instant::now() + time)) }
     }
 
@@ -173,6 +173,8 @@ struct FlowState {
     /// Whether the last message that arrived is dealt with.
     handled: bool,
     closed: bool,
+    /// When a block last came from there that we did not have.
+    gave_block: Option<Instant>,
 }
 
 impl Flow {
@@ -195,6 +197,14 @@ impl Flow {
     pub fn set_handled(&self) {
         lock(&self.state).handled = true;
         self.changed.notify_all();
+    }
+
+    pub fn set_gave_block(&self) {
+        lock(&self.state).gave_block = Some(Instant::now());
+    }
+
+    pub fn gave_block(&self) -> Option<Instant> {
+        lock(&self.state).gave_block
     }
 
     /// Waits until the last message is dealt with. So each node has at most one

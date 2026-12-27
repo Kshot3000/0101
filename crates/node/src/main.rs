@@ -35,6 +35,10 @@ Options:
                       which only this computer can reach. For the test network,
                       it is 0.0.0.0:10102, which others can reach too. Use
                       \"none\" to take no connections.
+  --router <yes|no>   Whether to ask the router at your home to let other nodes
+                      in. It opens only the port of the node, and closes it when
+                      the node stops, or an hour later. Default: \"yes\" for the
+                      test network, but not for a rehearsal or a local network.
   --connect <node>    Stay connected to this node, such as 192.168.1.5:10101.
                       Can be given more than once.
   --keep-signatures <days>
@@ -70,7 +74,7 @@ type Error = Box<dyn std::error::Error>;
 fn run(mut arguments: impl Iterator<Item = String>) -> Result<(), Error> {
     let mut words = Vec::new();
     let (mut folder, mut start, mut connect) = (None, None, Vec::new());
-    let (mut network, mut listen) = (Network::Local, None);
+    let (mut network, mut listen, mut router) = (Network::Local, None, None);
     let (mut control_port, mut keep_signatures) = (0, Some(KEEP_SIGNATURES));
     while let Some(argument) = arguments.next() {
         let mut value = || arguments.next().ok_or(format!("{argument} needs a value"));
@@ -91,6 +95,13 @@ fn run(mut arguments: impl Iterator<Item = String>) -> Result<(), Error> {
                 listen = Some(match value.as_str() {
                     "none" => None,
                     _ => Some(parse::<SocketAddr>(&value, "address")?),
+                });
+            }
+            "--router" => {
+                router = Some(match value()?.as_str() {
+                    "yes" => true,
+                    "no" => false,
+                    other => return Err(format!("--router takes yes or no, not {other}").into()),
                 });
             }
             "--connect" => connect.push(parse(&value()?, "node")?),
@@ -135,6 +146,7 @@ fn run(mut arguments: impl Iterator<Item = String>) -> Result<(), Error> {
                 folder,
                 genesis,
                 listen,
+                ask_router: router.unwrap_or(network == Network::Test && start.is_none()),
                 control_port,
                 connect,
                 // A rehearsal has none.
