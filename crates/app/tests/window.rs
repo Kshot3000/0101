@@ -296,7 +296,8 @@ fn people_can_do_everything() {
     assert!(window.sees("Copied"));
     window.press("Make a new one");
     window.wait_for("a new address", |window| window.address() != old);
-    assert!(window.sees("Copy address"));
+    // The address is there before the window shows it.
+    window.wait_to_see("Copy address");
 
     window.press("More");
     window.press("Join them");
