@@ -132,6 +132,8 @@ fn people_can_pay_each_other() {
         control_port: 0,
         connect: vec![],
         first_nodes: Vec::new(),
+        directory: Vec::new(),
+        is_public: false,
         keep_signatures: None,
         verbose: false,
     };

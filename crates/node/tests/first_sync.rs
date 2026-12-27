@@ -730,6 +730,8 @@ fn a_real_node_replaces_its_file() {
             control_port: 0,
             connect,
             first_nodes: Vec::new(),
+            directory: Vec::new(),
+            is_public: false,
             keep_signatures,
             verbose: false,
         };
