@@ -587,6 +587,46 @@ fn a_late_connection_still_counts() {
     assert!(world.has_joined());
 }
 
+/// The computer may sleep during a first sync, or its disk may be slow. The answer
+/// is often here already then, behind other messages.
+#[test]
+fn nobody_is_blamed_while_the_node_itself_is_busy() {
+    static HELD: Mutex<Option<Message>> = Mutex::new(None);
+    fn hold(message: Message) -> Option<Message> {
+        *HELD.lock().unwrap() = Some(message);
+        None
+    }
+    let headers: Lie = |message| match message {
+        Message::Headers { .. } => hold(message),
+        message => Some(message),
+    };
+    let coins: Lie = |message| match message {
+        Message::Coins { .. } => hold(message),
+        message => Some(message),
+    };
+    let block: Lie = |message| match message {
+        Message::Block(_) => hold(message),
+        message => Some(message),
+    };
+    for lie in [headers, coins, block] {
+        let mut world = World::new(None, &[("main", lie)]);
+        while HELD.lock().unwrap().is_none() {
+            world.run(100);
+        }
+        world.others[0].1 = honest;
+        let answer = HELD.lock().unwrap().take().unwrap();
+        world.now += 100_000;
+        for message in [Message::Ping, answer] {
+            world.node.receive(0, &message.to_bytes(), world.now).unwrap();
+        }
+        world.pass_on();
+        world.until_joined = true;
+        world.run(60_000);
+        assert!(world.ended.is_empty(), "{:?}", world.ended);
+        assert!(world.has_joined());
+    }
+}
+
 #[test]
 fn a_node_that_was_away_for_long_joins_again() {
     // Its own chain is part of the real one.

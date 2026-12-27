@@ -85,7 +85,7 @@ const MAX_RETRY_MS: u64 = 15_000;
 const STALL_MS: u64 = 20_000;
 const PING_MS: u64 = 30_000;
 const SILENCE_MS: u64 = 90_000;
-/// If this node looks at the time less often than this, it was busy, for example
+/// If this node hears of the time less often than this, it was busy, for example
 /// with a slow disk. Then answers may be here that it has not read yet.
 const BUSY_MS: u64 = 1_000;
 /// Blocks that were refused get another chance after this time, because the
@@ -206,8 +206,8 @@ pub struct Hub<P> {
     refused_before: HashSet<Hash256>,
     refused_since: u64,
     wanted: HashMap<Hash256, Wanted>,
-    /// When [`Hub::tick`] was last called.
-    last_tick: Option<u64>,
+    /// When something was last done here.
+    last_active: Option<u64>,
     quiet: Quiet,
     /// Where to build a new chain, if that is possible.
     files: Option<Box<dyn ChainFiles>>,
@@ -252,7 +252,7 @@ impl<P: KeyedPow> Hub<P> {
             refused_before: HashSet::new(),
             refused_since: 0,
             wanted: HashMap::new(),
-            last_tick: None,
+            last_active: None,
             quiet: Quiet::default(),
             files: None,
             join: None,
@@ -304,6 +304,7 @@ impl<P: KeyedPow> Hub<P> {
         we_called: bool,
         now_ms: u64,
     ) -> Result<(), StorageError> {
+        self.excuse_others(now_ms);
         let peer = Peer {
             we_called,
             knows: HashSet::new(),
@@ -331,12 +332,14 @@ impl<P: KeyedPow> Hub<P> {
 
     /// Call this when a connection has ended, unless the hub ended it.
     pub fn disconnect(&mut self, id: PeerId, now_ms: u64) -> Result<(), StorageError> {
+        self.excuse_others(now_ms);
         self.forget(id);
         self.go_on(now_ms)
     }
 
     /// Handles a message. After an error the hub cannot be used any more.
     pub fn receive(&mut self, id: PeerId, data: &[u8], now_ms: u64) -> Result<(), StorageError> {
+        self.excuse_others(now_ms);
         let Some(peer) = self.peers.get_mut(&id) else { return Ok(()) };
         peer.last_heard = now_ms;
         match Message::from_bytes(data) {
@@ -389,7 +392,7 @@ impl<P: KeyedPow> Hub<P> {
 
     /// Time in which this node was busy does not count against others.
     fn excuse_others(&mut self, now_ms: u64) {
-        let last = self.last_tick.replace(now_ms).unwrap_or(now_ms);
+        let last = self.last_active.replace(now_ms).unwrap_or(now_ms);
         let busy = now_ms.saturating_sub(last);
         if busy <= BUSY_MS {
             return;
@@ -404,6 +407,9 @@ impl<P: KeyedPow> Hub<P> {
         }
         self.asked.values_mut().for_each(|(_, since)| excuse(since));
         self.wanted.values_mut().for_each(|wanted| excuse(&mut wanted.since));
+        if let Some(join) = &mut self.join {
+            join.times().into_iter().for_each(excuse);
+        }
     }
 
     /// Saves the blocks that came since the last time.

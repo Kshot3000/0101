@@ -110,6 +110,19 @@ enum Step {
     Fetch(Fetch),
 }
 
+impl Join {
+    /// Since when it waits for others.
+    pub(super) fn times(&mut self) -> Vec<&mut u64> {
+        let mut times = vec![&mut self.since];
+        match &mut self.step {
+            Step::Compare { since, .. } | Step::Headers { since, .. } => times.push(since),
+            Step::Fetch(fetch) => times.extend(&mut fetch.waits_since),
+            Step::Choose | Step::Sample { .. } => {}
+        }
+        times
+    }
+}
+
 #[derive(Default)]
 struct Fetch {
     source: Option<PeerId>,
