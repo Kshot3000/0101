@@ -20,7 +20,7 @@ use egui_kittest::{
 use tempfile::TempDir;
 use zero1_app::{
     App,
-    backend::{Backend, Options, SharedNetwork, WalletState},
+    backend::{Backend, NodeProgram, Options, WalletState},
     look,
 };
 use zero1_consensus::{genesis::Genesis, headers::KeyedPow};
@@ -69,12 +69,18 @@ struct Window {
 
 impl Window {
     fn open(folder: &Path) -> Self {
-        Self::open_in(folder, None)
+        Self::open_in(folder, Network::Local, false, &["--listen", "none"])
     }
 
-    fn open_in(folder: &Path, shared: Option<SharedNetwork>) -> Self {
+    fn open_in(folder: &Path, network: Network, is_shared: bool, arguments: &[&str]) -> Self {
         let folder = folder.to_owned();
-        let options = Options { folder, mode: Some(Mode::Light), threads: 2, shared };
+        let arguments = [&["node", "--network", network.name()], arguments].concat();
+        let node = NodeProgram {
+            path: env!("CARGO_BIN_EXE_zero1").into(),
+            arguments: arguments.into_iter().map(String::from).collect(),
+        };
+        let options =
+            Options { folder, mode: Some(Mode::Light), threads: 2, network, is_shared, node };
         let app = App::new(Backend::start(options, || {}));
         let mut harness = Harness::builder()
             .with_size([520.0, 1_400.0])
@@ -401,10 +407,10 @@ fn the_window_mines_with_its_own_node() {
 fn the_window_joins_others() {
     let folders = [(); 2].map(|()| TempDir::new().unwrap());
     // The rules of a local network make mining easy.
-    let genesis = Genesis::new(Network::Local, old_start(), "").unwrap();
+    let start_ms = old_start();
     let config = Config {
         folder: folders[0].path().to_owned(),
-        genesis: genesis.clone(),
+        genesis: Genesis::new(Network::Local, start_ms, "").unwrap(),
         listen: Some(([127, 0, 0, 1], 0).into()),
         ask_router: false,
         control_port: 0,
@@ -435,16 +441,9 @@ fn the_window_joins_others() {
     let mut client = Client::open(folders[0].path()).unwrap();
     let blocks = client.status().unwrap().blocks;
 
-    let shared = SharedNetwork {
-        genesis,
-        listen: Some(([127, 0, 0, 1], 0).into()),
-        ask_router: false,
-        connect: vec![other],
-        first_nodes: Vec::new(),
-        is_public: false,
-        directory: Vec::new(),
-    };
-    let mut window = Window::open_in(folders[1].path(), Some(shared));
+    let (start, other) = (start_ms.to_string(), other.to_string());
+    let arguments = ["--start", &start, "--listen", "127.0.0.1:0", "--connect", &other];
+    let mut window = Window::open_in(folders[1].path(), Network::Local, true, &arguments);
     window.wait_to_see("This is the test network");
     window.create_wallet("");
     window.wait_to_see(&format!("{blocks} blocks, 1 connection"));
@@ -452,6 +451,20 @@ fn the_window_joins_others() {
     assert!(window.sees("This network is for testing."));
     window.press("More");
     assert!(window.sees("Connected to 1 other computer."));
+
+    // Nobody is a volunteer without having said so, and it lasts.
+    assert!(!window.sees("You are a volunteer"));
+    window.press("Become a volunteer");
+    window.wait_to_see("You are a volunteer. Thank you!");
+    drop(window);
+    let mut window = Window::open_in(folders[1].path(), Network::Local, true, &arguments);
+    window.wait_to_see("1 connection");
+    window.press("More");
+    window.wait_to_see("You are a volunteer. Thank you!");
+    window.press("Stop helping");
+    window.wait_to_see("Become a volunteer");
+    assert!(!window.sees("You are a volunteer"));
+    window.wait_to_see("1 connection");
     window.press("Home");
 
     // What is mined here arrives there.
@@ -514,6 +527,7 @@ fn a_first_sync_shows_how_far_it_is() {
         listen: None,
         router: Some("no router answered".into()),
         directory: Some("it names 3 addresses".into()),
+        is_public: false,
         peers: vec![PeerStatus { node: ([1, 2, 3, 4], 5).into(), outgoing: true }; 2],
         known_nodes: 2,
     }));
@@ -522,20 +536,10 @@ fn a_first_sync_shows_how_far_it_is() {
         let state = window.harness.state().backend().state();
         matches!(state.wallet, WalletState::Open(purse) if purse.funds.is_some())
     };
-    let shared = SharedNetwork {
-        genesis,
-        listen: None,
-        ask_router: false,
-        connect: Vec::new(),
-        first_nodes: Vec::new(),
-        is_public: false,
-        directory: Vec::new(),
-    };
-    let again = shared.clone();
     // Somebody has used the private network before.
     fs::write(folder.path().join("local-wallet.json"), "").unwrap();
     let peers = std::mem::take(&mut status.lock().unwrap().peers);
-    let mut window = Window::open_in(folder.path(), Some(shared));
+    let mut window = Window::open_in(folder.path(), Network::Test, true, &[]);
     window.wait_to_see("Your wallet of the private network");
     let words = window.create_wallet("");
     window.wait_to_see("Looking for other computers");
@@ -546,7 +550,7 @@ fn a_first_sync_shows_how_far_it_is() {
     // Nobody can tell yet what a restored wallet has.
     drop(window);
     fs::remove_file(folder.path().join("test-wallet.json")).unwrap();
-    let mut window = Window::open_in(folder.path(), Some(again));
+    let mut window = Window::open_in(folder.path(), Network::Test, true, &[]);
     window.press("I already have 24 words");
     window.enter("Type in your 24 words, with spaces between them:", &words);
     window.press("Continue");
@@ -568,6 +572,8 @@ fn a_first_sync_shows_how_far_it_is() {
     assert!(window.sees("Connected to 2 other computers."));
     assert!(window.sees("Your router: no router answered."));
     assert!(window.sees("Public address book: it names 3 addresses."));
+    // It is not for this program to change.
+    assert!(window.sees("This node was started in a terminal."));
     window.press("Home");
     {
         let mut status = status.lock().unwrap();

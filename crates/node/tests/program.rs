@@ -143,6 +143,21 @@ fn mine(client: &mut Client, address: &str, number: u64, pow: &impl KeyedPow) ->
     }
 }
 
+/// Mines until the blocks have so many payments. A node leaves out those that it
+/// still hides, because its blocks would show that it knew of them.
+fn mine_payments(client: &mut Client, address: &str, first: u64, count: usize) -> Vec<Transaction> {
+    let (start, mut payments) = (Instant::now(), Vec::new());
+    for number in first.. {
+        payments.extend(mine(client, address, number, &FreePow).payments);
+        if payments.len() >= count {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(90), "still hidden: {count}");
+        thread::sleep(Duration::from_millis(200));
+    }
+    payments
+}
+
 /// Spends the reward of a block and pays the lowest fee.
 fn pay(keys: &KeySet, reward: &Block) -> Transaction {
     let output =
@@ -257,10 +272,10 @@ fn nodes_find_each_other_and_agree() {
     let txid = c.client.submit_payment(&payment).unwrap();
     assert_eq!(txid, payment.txid());
     wait_for(&mut a.client, "the payment", |s| s.waiting_payments == 1);
-    let block = mine(&mut a.client, &address, 20_000, &FreePow);
-    assert_eq!(block.payments, std::slice::from_ref(&payment));
+    let mined = mine_payments(&mut a.client, &address, 20_000, 1);
+    assert_eq!(mined, std::slice::from_ref(&payment));
     // It takes effect with the next block.
-    let block = mine(&mut a.client, &address, 20_001, &FreePow);
+    let block = mine(&mut a.client, &address, 25_000, &FreePow);
     assert!(block.payments.is_empty());
     for client in [&mut a.client, &mut b.client, &mut c.client] {
         let id = block.header.id().to_string();
@@ -308,9 +323,9 @@ fn long_lists_of_coins_are_complete(client: &mut Client, keys: &KeySet, rewards:
         })
         .collect();
     let address = keys.address().to_text(Network::Local);
-    for number in 0..5 {
-        mine(client, &address, 25_000 + number, &FreePow);
-    }
+    mine_payments(client, &address, 40_000, payments.len());
+    // They take effect with the next block.
+    mine(client, &address, 45_000, &FreePow);
     let addresses: Vec<_> = (0..1_600).map(other).collect();
     let found = client.coins(Network::Local, &addresses).unwrap();
     let mut expected: Vec<_> = payments
@@ -732,6 +747,22 @@ fn the_test_network_has_to_be_announced_first() {
     let start = start_ms.to_string();
     let other = ["--folder", folder, "--start", &start, "--listen", "none"];
     assert!(run(&other).contains("belongs to another network"));
+}
+
+#[test]
+fn a_node_does_not_outlive_the_program_that_started_it() {
+    let folder = TempDir::new().unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_zero1-node"));
+    command.arg("--folder").arg(folder.path()).args(["--listen", "none", "--until-closed"]);
+    let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let limits = lines.find(|line| line.as_ref().unwrap().starts_with("limits")).unwrap().unwrap();
+    if cfg!(any(target_os = "linux", target_os = "macos")) {
+        assert!(!limits.contains("none"), "{limits}");
+    }
+    Client::open(folder.path()).unwrap().status().unwrap();
+    drop(child.stdin.take());
+    assert!(child.wait().unwrap().success());
 }
 
 /// Connections that say nothing must not take up all places for long.

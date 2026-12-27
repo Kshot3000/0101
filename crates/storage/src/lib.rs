@@ -64,6 +64,15 @@ const DISCARD_AT_ONCE: u64 = 100;
 /// It stops earlier after this many bytes. The database reads what it removes,
 /// so 100 full blocks would keep a hard disk busy for about a second.
 const DISCARD_BYTES_AT_ONCE: usize = 10_000_000;
+/// How much of the file to keep in memory. The library would take up to four times
+/// as much, and a home computer has to have room for other programs.
+const CACHE_BYTES: usize = 256 * 1024 * 1024;
+
+fn builder() -> Builder {
+    let mut builder = Builder::new();
+    builder.set_cache_size(CACHE_BYTES);
+    builder
+}
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -137,7 +146,7 @@ impl Chain {
     /// open at a time.
     pub fn open(path: impl AsRef<Path>, genesis: Genesis) -> Result<Self, StorageError> {
         let headers = genesis.header_dag();
-        Self::load(Builder::new().create(path)?, genesis, headers)
+        Self::load(builder().create(path)?, genesis, headers)
     }
 
     /// A chain with only genesis in it that is not saved anywhere.
@@ -148,7 +157,7 @@ impl Chain {
     /// Like [`Chain::open`] for something other than a file.
     pub fn open_on(backend: impl StorageBackend, genesis: Genesis) -> Result<Self, StorageError> {
         let headers = genesis.header_dag();
-        Self::load(Builder::new().create_with_backend(backend)?, genesis, headers)
+        Self::load(builder().create_with_backend(backend)?, genesis, headers)
     }
 
     /// `headers` has only genesis in it.

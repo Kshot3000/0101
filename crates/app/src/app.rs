@@ -105,7 +105,7 @@ impl App {
         CentralPanel::default().frame(frame).show(ui, |ui| {
             ScrollArea::vertical().auto_shrink(false).show(ui, |ui| match &state.wallet {
                 WalletState::Unknown => {
-                    ui.spinner();
+                    look::waiting(ui);
                 }
                 WalletState::Missing => self.show_setup(ui, &state),
                 WalletState::Unusable(why) => {
@@ -443,7 +443,8 @@ impl App {
                 self.backend.send(Command::Combine);
             }
         });
-        if let NodeState::Running { connections, router, directory, .. } = &state.node
+        if let NodeState::Running { connections, router, directory, is_public, is_ours, .. } =
+            &state.node
             && self.backend.is_shared()
         {
             look::card(ui, |ui| {
@@ -458,6 +459,35 @@ impl App {
                 }
                 if let Some(directory) = directory {
                     look::quiet(ui, format!("Public address book: {directory}."));
+                }
+            });
+            look::card(ui, |ui| {
+                look::heading(ui, "Help new people join");
+                ui.label(
+                    "New nodes find the network through volunteers. A volunteer's computer takes \
+                     calls from strangers, opens a port of the router at home, and is listed in a \
+                     public address book.",
+                );
+                ui.label(
+                    "Everyone can then see your internet address, so roughly where you live, and \
+                     that you run 0101.",
+                );
+                let is_ready = *is_public == self.backend.wants_public();
+                let text = if *is_public { "Stop helping" } else { "Become a volunteer" };
+                if !is_ours {
+                    look::quiet(
+                        ui,
+                        "This node was started in a terminal. The option \"--public yes\" does this \
+                         there.",
+                    );
+                } else if look::button(ui, text, is_ready).clicked()
+                    && let Err(error) = self.backend.volunteer(!is_public)
+                {
+                    let title = "That did not work";
+                    self.dialog = Some(Dialog::Message { title, text: error });
+                }
+                if *is_public {
+                    look::quiet(ui, "You are a volunteer. Thank you!");
                 }
             });
         }
@@ -571,7 +601,7 @@ fn show_progress(ui: &mut Ui, progress: Progress) {
         ui.label(what);
         match percent {
             Some(percent) => look::progress(ui, percent),
-            None => _ = ui.spinner(),
+            None => look::waiting(ui),
         }
         look::quiet(ui, "Your coins and mining have to wait until this is done.");
     });
@@ -580,7 +610,7 @@ fn show_progress(ui: &mut Ui, progress: Progress) {
 fn show_working(ui: &mut Ui, state: &State) {
     if let Some(what) = &state.working {
         ui.horizontal(|ui| {
-            ui.spinner();
+            look::waiting(ui);
             ui.label(what);
         });
     }

@@ -21,7 +21,7 @@
 use std::{collections::HashMap, fs, io, path::Path};
 
 use primitive_types::U256;
-use redb::{Builder, Database, ReadableDatabase, ReadableTable, StorageBackend, WriteTransaction};
+use redb::{Database, ReadableDatabase, ReadableTable, StorageBackend, WriteTransaction};
 use thiserror::Error;
 use zero1_consensus::{
     dag::{K, OldBlock},
@@ -41,7 +41,7 @@ use zero1_core::{
 };
 
 use crate::{
-    StorageError, begin, extend_history, put_contents,
+    StorageError, begin, builder, extend_history, put_contents,
     snapshot::CoinPage,
     tables::{
         BLOCK_HEADERS, FORMAT, HEADERS, META, OWNERS, POSITIONS, ROOTS, TREE, UTXOS, decode_utxo,
@@ -116,14 +116,14 @@ impl FirstSync {
             _ => {}
         }
         let headers = genesis.header_dag();
-        Self::begin(Builder::new().create(path)?, genesis, headers)
+        Self::begin(builder().create(path)?, genesis, headers)
     }
 
     /// Like [`FirstSync::create`] for something other than a file. It must be
     /// empty.
     pub fn create_on(backend: impl StorageBackend, genesis: Genesis) -> Result<Self, StorageError> {
         let headers = genesis.header_dag();
-        Self::begin(Builder::new().create_with_backend(backend)?, genesis, headers)
+        Self::begin(builder().create_with_backend(backend)?, genesis, headers)
     }
 
     /// `headers` has only genesis in it.

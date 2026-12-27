@@ -865,7 +865,7 @@ impl<P: Pow> Node<P> {
                 Err(error) => Err(error),
             },
             Request::SubmitPayment { payment } => match from_text(&payment, "payment") {
-                Ok(payment) => match self.hub.submit_payment(payment)? {
+                Ok(payment) => match self.hub.submit_own_payment(payment, now_ms())? {
                     Ok(txid) => to_reply(&txid.to_string()),
                     Err(error) => Err(error.to_string()),
                 },
@@ -966,6 +966,7 @@ impl<P: Pow> Node<P> {
             listen: self.listen,
             router: lock(&self.shared.router).clone(),
             directory: self.visited.clone(),
+            is_public: self.config.is_public,
             peers: self
                 .peers
                 .values()

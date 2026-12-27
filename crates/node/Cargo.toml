@@ -24,6 +24,15 @@ zero1-pool = { version = "0.1.0", path = "../pool" }
 zero1-randomx = { version = "0.1.0", path = "../randomx" }
 zero1-storage = { version = "0.1.0", path = "../storage" }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "0.4.8"
+libc = "0.2.192"
+seccompiler = "0.5.0"
+
 [dev-dependencies]
 redb = "5.0.1"
 tempfile = "3.27.0"
+
+[[test]]
+name = "confine"
+harness = false

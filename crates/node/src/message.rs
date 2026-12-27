@@ -62,6 +62,8 @@ pub enum Message {
     HavePayments(Vec<Hash256>),
     GetPayments(Vec<Hash256>),
     Payment(Transaction),
+    /// A new payment that only the receiver should hear of for now.
+    QuietPayment(Transaction),
     /// Answers `GetBlocks` for a block that the node does not have, usually
     /// because it has discarded the signatures.
     NoBlock(Hash256),
@@ -139,6 +141,7 @@ impl Encode for Message {
             Self::GetCoins { .. } => 17,
             Self::Coins { .. } => 18,
             Self::NoCoins(_) => 19,
+            Self::QuietPayment(_) => 20,
         };
         tag.encode(out);
         match self {
@@ -166,7 +169,7 @@ impl Encode for Message {
                 block.encode(out);
                 encode_list(payments, out);
             }
-            Self::Payment(payment) => payment.encode(out),
+            Self::Payment(payment) | Self::QuietPayment(payment) => payment.encode(out),
             Self::NoBlock(id) | Self::GetParts(id) | Self::NoCoins(id) => id.encode(out),
             Self::Headers { after, headers, more } => {
                 after.encode(out);
@@ -230,6 +233,7 @@ impl Decode for Message {
                 page: CoinPage { coins: input.list(MAX_COINS)?, more: decode_more(input)? },
             },
             19 => Self::NoCoins(Hash256::decode(input)?),
+            20 => Self::QuietPayment(Transaction::decode(input)?),
             _ => return Err(DecodeError::Invalid("message kind")),
         })
     }

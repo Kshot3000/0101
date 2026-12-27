@@ -11,13 +11,13 @@ use eframe::{
 };
 use zero1_app::{
     App,
-    backend::{Backend, Options, SharedNetwork},
+    backend::{Backend, NodeProgram, Options},
     look,
 };
 use zero1_consensus::genesis::Genesis;
 use zero1_core::network::Network;
 use zero1_miner::{Mode, cores};
-use zero1_node::{default_listen, entrances, first_nodes, network_option, yes_or_no};
+use zero1_node::{command, network_option};
 
 const HELP: &str = "\
 Opens a window that runs a 0101 node, keeps a wallet and mines. It joins the
@@ -32,15 +32,9 @@ Options:
                    than ten times slower.
   --network <name> \"local\" for the private network, or \"test\" for the public
                    test network.
-  --public <yes|no>
-                   On the test network, let strangers call this node, so that new
-                   ones find others. It opens a port of the router at your home
-                   and lists the node in the public address book of BitTorrent
-                   programs. Anyone can then see your internet address and that
-                   you run 0101. Default: \"no\". The node then only calls others,
-                   and takes no calls.
   --router <yes|no>
-                   Whether to ask that router. Default: \"yes\" for a public node.
+                   Whether a volunteer's node asks the router at home to let
+                   others in. Default: \"yes\".
 
 To rehearse the test network with \"--network test\" and a --folder of its own:
   --start <time>   When it started, as the first node prints it.
@@ -52,9 +46,15 @@ To rehearse the test network with \"--network test\" and a --folder of its own:
 const NOT_STARTED: &str = "the public test network has not started yet. \
     Watch https://github.com/Kshot3000/0101 for the date, and get the newest version then";
 
+/// With this as its first argument, the program is a node without a window.
+const NODE: &str = "node";
+
 type Error = Box<dyn std::error::Error>;
 
 fn main() -> ExitCode {
+    if env::args().nth(1).as_deref() == Some(NODE) {
+        return command::main("zero1 node", env::args().skip(2));
+    }
     match run(env::args().skip(1)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -69,8 +69,8 @@ fn main() -> ExitCode {
 
 fn run(mut arguments: impl Iterator<Item = String>) -> Result<(), Error> {
     let (mut folder, mut mode, mut network, mut start) = (None, None, None, None);
-    let (mut listen, mut connect) = (None, Vec::new());
-    let (mut is_public, mut router) = (false, None);
+    // What only the node has to know.
+    let mut arguments_of_node = Vec::new();
     while let Some(argument) = arguments.next() {
         let mut value = || arguments.next().ok_or(format!("{argument} needs a value"));
         match argument.as_str() {
@@ -87,41 +87,42 @@ fn run(mut arguments: impl Iterator<Item = String>) -> Result<(), Error> {
             }
             "--light" => mode = Some(Mode::Light),
             "--network" => network = Some(network_option(&value()?)?),
-            "--start" => start = Some(value()?.parse::<u64>()?),
-            "--listen" => listen = Some(value()?.parse()?),
-            "--public" => is_public = yes_or_no(&argument, &value()?)?,
-            "--router" => router = Some(yes_or_no(&argument, &value()?)?),
-            "--connect" => connect.push(value()?.parse()?),
+            "--start" => start = Some(value()?),
+            "--router" | "--listen" | "--connect" => {
+                let value = value()?;
+                arguments_of_node.extend([argument, value]);
+            }
             other => return Err(format!("{other} is not known. Try --help").into()),
         }
     }
-    let shared = match (network, start) {
-        (Some(Network::Test), Some(_)) if folder.is_none() => {
+    if start.is_some() && network != Some(Network::Test) {
+        return Err("--start is only for \"--network test\"".into());
+    }
+    let is_started = Genesis::test_network().is_some();
+    let network = network.unwrap_or(if is_started { Network::Test } else { Network::Local });
+    match (network, &start) {
+        (Network::Local, _) => {
+            if let Some(option) = arguments_of_node.first() {
+                return Err(format!("{option} is only for \"--network test\"").into());
+            }
+            // Not even other programs on this computer need to connect.
+            arguments_of_node.extend(["--listen".into(), "none".into()]);
+        }
+        (_, None) if !is_started => return Err(NOT_STARTED.into()),
+        (_, None) => {}
+        (_, Some(_)) if folder.is_none() => {
             return Err("a rehearsal of the test network needs a --folder of its own".into());
         }
-        (Some(Network::Test), Some(start)) => {
-            Some((Genesis::new(Network::Test, start, "rehearsal")?, false))
-        }
-        (_, Some(_)) => return Err("--start is only for \"--network test\"".into()),
-        (Some(Network::Local), None) => None,
-        (Some(_), None) => Some((Genesis::test_network().ok_or(NOT_STARTED)?, true)),
-        (None, None) => Genesis::test_network().map(|genesis| (genesis, true)),
-    };
-    let shared = shared.map(|(genesis, is_real)| SharedNetwork {
-        listen: listen.or(default_listen(Network::Test, is_public)),
-        // A rehearsal has to stay among those who know of it.
-        ask_router: router.unwrap_or(is_public && is_real),
-        first_nodes: if is_real { first_nodes(genesis.network()) } else { Vec::new() },
-        directory: if is_real { entrances() } else { Vec::new() },
-        is_public,
-        genesis,
-        connect,
-    });
+        (_, Some(start)) => arguments_of_node.extend(["--start".into(), start.clone()]),
+    }
+    arguments_of_node.splice(0..0, [NODE, "--network", network.name()].map(String::from));
+    let is_shared = network != Network::Local;
+    let node = NodeProgram { path: env::current_exe()?, arguments: arguments_of_node };
     let folder = match folder {
         Some(folder) => folder,
         None => env::home_dir().ok_or("use --folder to say where to keep files")?.join(".0101"),
     };
-    let options = Options { folder, mode, threads: cores(), shared };
+    let options = Options { folder, mode, threads: cores(), network, is_shared, node };
 
     let viewport = ViewportBuilder::default()
         .with_title("0101")
