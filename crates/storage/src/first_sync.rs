@@ -34,8 +34,7 @@ use zero1_core::{
     encoding::Encode,
     hash::Hash256,
     state_root::{
-        PARTS, STATE_DELAY, STATE_INTERVAL, StateBranch, StateParts, part_of, part_start,
-        state_key, state_position,
+        PARTS, STATE_DELAY, STATE_INTERVAL, StateBranch, StateParts, part_of, part_start, state_key,
     },
     transaction::OutPoint,
     utxo::UtxoEntry,
@@ -100,12 +99,10 @@ pub struct FirstSync {
     headers: HeaderDag,
     /// The headers that are in memory in full. They are written once it is clear
     /// that they are needed.
-    recent: HashMap<Hash256, BlockHeader>,
+    pub(crate) recent: HashMap<Hash256, BlockHeader>,
     count: u64,
     /// Each with the key for its mining hash.
     sample: Sample<(Hash256, BlockHeader)>,
-    /// How often each hash of the unspent outputs of a block was stated.
-    pub(crate) stated: HashMap<Hash256, (u64, HashMap<Hash256, u64>)>,
     start: Option<Start>,
 }
 
@@ -152,7 +149,6 @@ impl FirstSync {
             recent: HashMap::new(),
             count: 0,
             sample: Sample::default(),
-            stated: HashMap::new(),
             start: None,
         })
     }
@@ -187,13 +183,6 @@ impl FirstSync {
             let placement = self.headers.insert_checked(&header)?;
             self.count += 1;
 
-            let settled = state_position(placement.blue_score);
-            let (_, stated) = self
-                .stated
-                .entry(required.state_block)
-                .or_insert_with(|| (settled, HashMap::new()));
-            *stated.entry(header.state_root).or_insert(0) += 1;
-
             let work = header.target.work().expect("it was checked");
             let total = placement.blue_work.saturating_add(work);
             let random = getrandom::u64().expect("the system has random numbers");
@@ -206,9 +195,7 @@ impl FirstSync {
 
     /// Moves old headers from memory to the disk.
     fn forget_old(&mut self) -> Result<(), StorageError> {
-        let last = self.headers.finalize();
-        let position = self.headers.dag().position(&last).unwrap_or(0);
-        self.stated.retain(|_, (settled, _)| *settled + 4 * STATE_INTERVAL >= position);
+        self.headers.finalize();
         let Some(pruned) = self.headers.prune() else { return Ok(()) };
         let transaction = begin(&self.db)?;
         {
@@ -254,19 +241,20 @@ impl FirstSync {
             return None;
         }
         let block = dag.chain_block_at(&tip, position)?;
+        let stated = self.stated();
         // Blocks just before the start and just after it state these.
         let parent = dag.placement(&block)?.selected_parent;
         let mut old_roots = Vec::new();
         for position in [position, position - 1] {
             let block = dag.state_block(&parent, position)?;
             let is_genesis = block == self.genesis.id();
-            let root = if is_genesis { Hash256::default() } else { self.stated_by_most(&block)? };
+            let root = if is_genesis { Hash256::default() } else { by_most(stated.get(&block)?)? };
             old_roots.push((block, root));
         }
         self.start = Some(Start {
             block,
             position: dag.position(&block)?,
-            root: self.stated_by_most(&block)?,
+            root: by_most(stated.get(&block)?)?,
             old_roots,
             expected: None,
             built: Vec::new(),
@@ -276,11 +264,24 @@ impl FirstSync {
         Some(block)
     }
 
-    /// What more than half of all blocks state that have to.
-    fn stated_by_most(&self, block: &Hash256) -> Option<Hash256> {
-        let (_, stated) = self.stated.get(block)?;
-        let (root, count) = stated.iter().max_by_key(|(_, count)| **count)?;
-        (count * 2 > stated.values().sum()).then_some(*root)
+    /// How often each hash of the unspent outputs of a block is stated.
+    ///
+    /// Only the selected chain counts. Someone could add thousands of headers
+    /// next to it with made up mining hashes. These add nothing to the work of
+    /// the chain, and the sample could miss all of them.
+    fn stated(&self) -> HashMap<Hash256, HashMap<Hash256, u64>> {
+        let dag = self.headers.dag();
+        let mut stated: HashMap<_, HashMap<_, _>> = HashMap::new();
+        for id in dag.selected_chain(&dag.selected_tip()) {
+            // Genesis has no header here, and states nothing.
+            if let Some(header) = self.recent.get(&id)
+                && let Some(position) = dag.position(&id)
+                && let Some(block) = dag.state_block(&id, position)
+            {
+                *stated.entry(block).or_default().entry(header.state_root).or_insert(0) += 1;
+            }
+        }
+        stated
     }
 
     /// Takes the hashes of the parts, see [`Chain::snapshot_parts`].
@@ -375,6 +376,12 @@ impl FirstSync {
         set_meta(&mut meta, "root", &start.root)?;
         set_meta(&mut meta, "format", &FORMAT)
     }
+}
+
+/// What more than half of all blocks state.
+fn by_most(stated: &HashMap<Hash256, u64>) -> Option<Hash256> {
+    let (root, count) = stated.iter().max_by_key(|(_, count)| **count)?;
+    (count * 2 > stated.values().sum()).then_some(*root)
 }
 
 impl Start {
