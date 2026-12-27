@@ -730,6 +730,32 @@ fn whoever_sends_junk_is_disconnected() {
 }
 
 #[test]
+fn only_the_first_to_send_a_block_gets_credit() {
+    let blocks = chain(2);
+    let mut lab = Lab::new(&blocks[..1], 2);
+    assert!(lab.hub.take_givers().is_empty());
+    lab.tell(1, announcement(&blocks[0]));
+    assert!(lab.hub.take_givers().is_empty());
+    lab.tell(2, announcement(&blocks[1]));
+    lab.tell(1, announcement(&blocks[1]));
+    assert_eq!(lab.hub.take_givers().into_iter().collect::<Vec<_>>(), [2]);
+    assert!(lab.hub.take_givers().is_empty());
+
+    // The first one that was asked for a block answers too late.
+    let mut lab = Lab::new(&[], 0);
+    for id in [1, 2] {
+        lab.hub.connect(id, true, lab.now).unwrap();
+        lab.tell(id, Message::Ids { ids: ids(&blocks[..1]), more: false });
+    }
+    lab.wait(4_000);
+    for id in [2, 1] {
+        lab.tell(id, Message::Block(blocks[0].clone()));
+        assert_eq!(lab.hub.take_givers().contains(&id), id == 2);
+        assert!(lab.is_connected(id));
+    }
+}
+
+#[test]
 fn whoever_does_not_deliver_is_replaced() {
     let blocks = chain(40);
     // Both offer the same blocks, but the first one never sends any.

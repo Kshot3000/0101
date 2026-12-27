@@ -69,6 +69,7 @@ impl Running {
             folder: folder.to_owned(),
             genesis: Genesis::new(Network::Local, start_ms, "").unwrap(),
             listen: Some(([127, 0, 0, 1], 0).into()),
+            ask_router: false,
             control_port: 0,
             connect: connect.to_vec(),
             first_nodes: first_nodes.to_vec(),
@@ -622,6 +623,13 @@ fn the_test_network_has_to_be_announced_first() {
     assert!(run(&["--network", "test", "--start", "5"]).contains("--folder of its own"));
     // Nothing was made for a network that does not exist.
     assert_eq!(fs::read_dir(home.path()).unwrap().count(), 0);
+
+    // A start time that cannot be right does not spoil the folder.
+    let folder = TempDir::new().unwrap();
+    let start = |start| ["--folder", folder.path().to_str().unwrap(), "--start", start];
+    run(&start(&u64::MAX.to_string()));
+    assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 0);
+    assert!(run(&["--router", "maybe"]).contains("yes or no"));
 
     // The same rules can be tried out in a rehearsal.
     let folders = [(); 2].map(|()| TempDir::new().unwrap());

@@ -180,6 +180,8 @@ pub struct Hub<P> {
     pow: P,
     peers: BTreeMap<PeerId, Peer>,
     actions: Vec<Action>,
+    /// Nodes that gave us a valid block that we did not have.
+    givers: HashSet<PeerId>,
     /// Who was last asked for a block, and when.
     asked: HashMap<Hash256, (PeerId, u64)>,
     /// Blocks that arrived before those they build on.
@@ -217,6 +219,7 @@ impl<P: KeyedPow> Hub<P> {
             pow,
             peers: BTreeMap::new(),
             actions: Vec::new(),
+            givers: HashSet::new(),
             asked: HashMap::new(),
             early: HashMap::new(),
             refused: HashSet::new(),
@@ -260,6 +263,11 @@ impl<P: KeyedPow> Hub<P> {
     /// it. Otherwise it could ask for blocks without end and fill the memory.
     pub fn take_actions(&mut self) -> Vec<Action> {
         std::mem::take(&mut self.actions)
+    }
+
+    /// The nodes that have given us a new block since the last call.
+    pub fn take_givers(&mut self) -> HashSet<PeerId> {
+        std::mem::take(&mut self.givers)
     }
 
     pub fn connect(
@@ -690,6 +698,7 @@ impl<P: KeyedPow> Hub<P> {
 
         match self.chain.add(&block, now_ms, &self.pow) {
             Ok(change) => {
+                self.givers.insert(from);
                 self.follow(&change)?;
                 // While catching up, nobody needs to hear of every old block.
                 match self.peers.get_mut(&from) {

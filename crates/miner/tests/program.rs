@@ -29,6 +29,7 @@ impl Running {
             folder: folder.to_owned(),
             genesis: Genesis::new(Network::Local, start_ms, "").unwrap(),
             listen: Some(([127, 0, 0, 1], 0).into()),
+            ask_router: false,
             control_port: 0,
             connect: connect.to_vec(),
             first_nodes: Vec::new(),

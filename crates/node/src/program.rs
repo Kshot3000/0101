@@ -6,13 +6,13 @@
 //! its questions wait while much is still on the way to it.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashSet, VecDeque},
     fs, io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, Sender},
     },
     thread,
@@ -39,17 +39,17 @@ use crate::{
         coins_reply, from_text, to_reply,
     },
     hub::{Action, ChainFiles, Hub, Joining, PeerId, Reason},
+    incoming::{MIN_STAY, Places},
     keys::Pow,
     message::Message,
     peer::{Connection, Flow, Greeting, MAX_NODES, greet, lock},
+    router::{Home, Opening, RouterError},
 };
 
 /// How many connections a node starts itself. It relies on these the most,
 /// because nobody else chose them.
 const MAX_OUTGOING: usize = 8;
 const MAX_INCOMING: usize = 32;
-/// How many incoming connections may come from addresses near each other.
-const MAX_INCOMING_IN_GROUP: usize = 4;
 /// When all places are taken, this many callers at a time still hear about
 /// other nodes before their connection ends.
 const MAX_TURNED_AWAY: usize = 16;
@@ -73,6 +73,12 @@ const MAX_ADDRESSES_OF_FIRST: usize = 2;
 const EXPLORE: Duration = Duration::from_secs(60);
 /// How often to print where the node stands.
 const REPORT: Duration = Duration::from_secs(60);
+
+/// How often to ask the router again to let others in. It forgets after an hour,
+/// or when it is restarted.
+const ASK_ROUTER: Duration = Duration::from_secs(20 * 60);
+/// How long the router may take to close the port when the node stops.
+const CLOSE_TIME: Duration = Duration::from_secs(3);
 
 /// While this many bytes are on their way to a node, its questions wait.
 const MAX_WAITING_BYTES: usize = 4_000_000;
@@ -139,6 +145,9 @@ pub struct Config {
     pub genesis: Genesis,
     /// Where other nodes can connect, if anywhere.
     pub listen: Option<SocketAddr>,
+    /// Whether to ask the router at home to let other nodes in. Without that, only
+    /// those that this node calls can talk to it.
+    pub ask_router: bool,
     /// The port for wallets and miners on this computer. With 0, the system
     /// picks one.
     pub control_port: u16,
@@ -188,6 +197,8 @@ pub fn start_time(folder: &Path, asked: Option<u64>) -> io::Result<u64> {
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             let start = asked.unwrap_or_else(now_ms);
+            // Otherwise the folder would belong to a network that cannot exist.
+            Genesis::new(Network::Local, start, "").map_err(io::Error::other)?;
             fs::create_dir_all(folder)?;
             fs::write(path, start.to_string())?;
             Ok(start)
@@ -222,7 +233,10 @@ enum Event {
 struct Shared {
     genesis: Hash256,
     name: u64,
-    port: u16,
+    /// Where others can connect, or 0. A router may use another port than we do.
+    port: AtomicU16,
+    /// What the router said, if it was asked.
+    router: Mutex<Option<String>>,
     next_id: AtomicU64,
     stopped: Arc<AtomicBool>,
     book: Mutex<Book>,
@@ -259,7 +273,15 @@ pub struct Node<P> {
     first_pause: Instant,
     /// How many of them to ask without waiting, because this node is new.
     first_at_start: usize,
+    router: Option<RouterThread>,
     stop: bool,
+}
+
+/// Keeps a port of the router open. It closes the port when `stop` is dropped,
+/// and drops the other end of `closed` after that.
+struct RouterThread {
+    stop: Sender<()>,
+    closed: Receiver<()>,
 }
 
 impl<P: Pow> Node<P> {
@@ -302,12 +324,13 @@ impl<P: Pow> Node<P> {
         let shared = Arc::new(Shared {
             genesis: config.genesis.id(),
             name: u64::from_le_bytes(name),
-            port: listen.map_or(0, |at| at.port()),
+            port: AtomicU16::new(listen.map_or(0, |at| at.port())),
+            router: Mutex::default(),
             next_id: AtomicU64::new(0),
             stopped: Arc::default(),
             book: Mutex::new(book),
-            incoming: Places::new(MAX_INCOMING),
-            turned_away: Places::new(MAX_TURNED_AWAY),
+            incoming: Places::new(MAX_INCOMING, MIN_STAY),
+            turned_away: Places::new(MAX_TURNED_AWAY, MIN_STAY),
             events: sender,
         });
 
@@ -326,6 +349,18 @@ impl<P: Pow> Node<P> {
             let shared = shared.clone();
             thread::spawn(move || shared.listen(&listener));
         }
+
+        let at_home = listen.filter(|at| config.ask_router && !at.ip().is_loopback());
+        let router = at_home.map(|at| {
+            let (stop, stopped) = mpsc::channel();
+            let (closing, closed) = mpsc::channel();
+            let (shared, verbose) = (shared.clone(), config.verbose);
+            thread::spawn(move || {
+                shared.keep_open(at.port(), &stopped, verbose);
+                drop(closing);
+            });
+            RouterThread { stop, closed }
+        });
 
         let pow = Arc::new(pow);
         let mut hub = Hub::new(chain, Pool::new(Limits::default()), pow.clone());
@@ -351,6 +386,7 @@ impl<P: Pow> Node<P> {
             next_first,
             first_pause: Instant::now(),
             first_at_start,
+            router,
             stop: false,
         })
     }
@@ -551,6 +587,11 @@ impl<P: Pow> Node<P> {
 
     /// Does what the hub has decided.
     fn carry_out(&mut self) {
+        for id in self.hub.take_givers() {
+            if let Some(peer) = self.peers.get(&id) {
+                peer.flow.set_gave_block();
+            }
+        }
         for action in self.hub.take_actions() {
             match action {
                 Action::Send(id, message) => {
@@ -822,6 +863,7 @@ impl<P: Pow> Node<P> {
             waiting_payments: self.hub.pool().len() as u64,
             min_fee_rate: self.hub.pool().limits().min_rate.0,
             listen: self.listen,
+            router: lock(&self.shared.router).clone(),
             peers: self
                 .peers
                 .values()
@@ -847,6 +889,10 @@ impl<P> Drop for Node<P> {
             }
             let _ = TcpStream::connect_timeout(&at, Duration::from_secs(1));
         }
+        if let Some(RouterThread { stop, closed }) = self.router.take() {
+            drop(stop);
+            let _ = closed.recv_timeout(CLOSE_TIME);
+        }
     }
 }
 
@@ -858,7 +904,41 @@ impl Shared {
 
     fn greeting(&self, is_full: bool) -> Greeting {
         let nodes = lock(&self.book).sample(MAX_NODES);
-        Greeting { name: self.name, port: self.port, is_full, nodes }
+        Greeting { name: self.name, port: self.port.load(Ordering::Relaxed), is_full, nodes }
+    }
+
+    /// Asks the router to let others in, again and again until the other end of
+    /// `stopped` is gone.
+    fn keep_open(&self, port: u16, stopped: &Receiver<()>, verbose: bool) {
+        let mut last: Option<Opening> = None;
+        loop {
+            let wanted = last.as_ref().map_or(port, |opening| opening.port);
+            let result = Home::find().and_then(|home| home.open(port, wanted));
+            let text = match &result {
+                Ok(Opening { address: Some(ip), port, .. }) => {
+                    format!("it lets others in at {ip}:{port}")
+                }
+                Ok(Opening { port, .. }) => format!("it lets others in at port {port}"),
+                Err(RouterError::NotAtHome) => RouterError::NotAtHome.to_string(),
+                Err(error @ RouterError::NotPublic(_)) => {
+                    format!("{error}, so others cannot call this node")
+                }
+                Err(error) => format!(
+                    "{error}, so others can call this node only if you open port {port} in the \
+                     router yourself"
+                ),
+            };
+            last = result.ok();
+            self.port.store(last.as_ref().map_or(port, |last| last.port), Ordering::Relaxed);
+            let is_new = lock(&self.router).replace(text.clone()).as_ref() != Some(&text);
+            if verbose && is_new {
+                println!("router: {text}");
+            }
+            if stopped.recv_timeout(ASK_ROUTER) != Err(RecvTimeoutError::Timeout) {
+                break;
+            }
+        }
+        last.iter().for_each(Opening::close);
     }
 
     fn listen(self: &Arc<Self>, listener: &TcpListener) {
@@ -874,9 +954,9 @@ impl Shared {
             };
             let from = canonical(from);
             let group = group(from.ip());
-            let place = Places::take(&self.incoming, group);
+            let place = self.incoming.take_or_replace(group);
             let is_full = place.is_none();
-            let Some(place) = place.or_else(|| Places::take(&self.turned_away, group)) else {
+            let Some(place) = place.or_else(|| self.turned_away.take(group)) else {
                 continue;
             };
             let shared = self.clone();
@@ -890,7 +970,10 @@ impl Shared {
                             lock(&shared.book).suggest(SocketAddr::new(from.ip(), port));
                         }
                     }
-                    Ok(connection) => shared.converse(from, false, connection),
+                    Ok(connection) => {
+                        place.set_flow(connection.flow.clone());
+                        shared.converse(from, false, connection);
+                    }
                     Err(_) => {}
                 }
                 drop(place);
@@ -912,44 +995,6 @@ impl Shared {
         self.tell(Event::Ended(id));
         // The place of this connection is free only when all of it is gone.
         let _ = writer.join();
-    }
-}
-
-/// A limited number of places for incoming connections. Only a few of them can be
-/// taken from addresses near each other.
-struct Places {
-    limit: usize,
-    taken: Mutex<HashMap<Option<Group>, usize>>,
-}
-
-struct Place(Arc<Places>, Option<Group>);
-
-impl Places {
-    fn new(limit: usize) -> Arc<Self> {
-        Arc::new(Self { limit, taken: Mutex::default() })
-    }
-
-    fn take(self: &Arc<Self>, group: Option<Group>) -> Option<Place> {
-        let mut taken = lock(&self.taken);
-        let total: usize = taken.values().sum();
-        let count = taken.get(&group).copied().unwrap_or(0);
-        if total >= self.limit || group.is_some() && count >= MAX_INCOMING_IN_GROUP {
-            return None;
-        }
-        taken.insert(group, count + 1);
-        Some(Place(self.clone(), group))
-    }
-}
-
-impl Drop for Place {
-    fn drop(&mut self) {
-        let mut taken = lock(&self.0.taken);
-        if let Some(count) = taken.get_mut(&self.1) {
-            *count -= 1;
-            if *count == 0 {
-                taken.remove(&self.1);
-            }
-        }
     }
 }
 
