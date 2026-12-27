@@ -51,6 +51,9 @@ use crate::{
 /// because nobody else chose them.
 const MAX_OUTGOING: usize = 8;
 const MAX_INCOMING: usize = 32;
+/// The same for a volunteer. All other nodes depend on them, and each wants
+/// [`MAX_OUTGOING`] places.
+const MAX_INCOMING_OF_VOLUNTEER: usize = 96;
 /// When all places are taken, this many callers at a time still hear about
 /// other nodes before their connection ends.
 const MAX_TURNED_AWAY: usize = 16;
@@ -352,6 +355,7 @@ impl<P: Pow> Node<P> {
         let mut name = [0; 8];
         getrandom::fill(&mut name).map_err(|_| NodeError::Randomness)?;
         let (sender, events) = mpsc::channel();
+        let places = if config.is_public { MAX_INCOMING_OF_VOLUNTEER } else { MAX_INCOMING };
         let shared = Arc::new(Shared {
             genesis: config.genesis.id(),
             name: u64::from_le_bytes(name),
@@ -362,7 +366,7 @@ impl<P: Pow> Node<P> {
             next_id: AtomicU64::new(0),
             stopped: Arc::default(),
             book: Mutex::new(book),
-            incoming: Places::new(MAX_INCOMING, MIN_STAY),
+            incoming: Places::new(places, MIN_STAY),
             turned_away: Places::new(MAX_TURNED_AWAY, MIN_STAY),
             events: sender,
         });

@@ -418,9 +418,15 @@ def main():
                 program = home.programs.pop(name)
                 program.kill()
                 program.wait()
-        time.sleep(20)
-        tips = {row["tip"] for row in sample(folder, homes)}
-        summary["all_agree"] = len(tips) == 1 and None not in tips
+        # Some may still have to catch up first.
+        since = time.time()
+        while True:
+            time.sleep(5)
+            tips = {row["tip"] for row in sample(folder, homes)}
+            summary["all_agree"] = len(tips) == 1 and None not in tips
+            if summary["all_agree"] or time.time() > since + 300:
+                break
+        summary["seconds_until_all_agree"] = round(time.time() - since)
         (folder / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
         print(json.dumps(summary, indent=2))
         assert summary["all_agree"], "the nodes do not agree"

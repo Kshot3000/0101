@@ -604,6 +604,14 @@ impl Lab {
     }
 
     fn wait(&mut self, ms: u64) {
+        let end = self.now + ms;
+        while self.now < end {
+            self.is_busy(500.min(end - self.now));
+        }
+    }
+
+    /// Something else keeps the node from looking at the time.
+    fn is_busy(&mut self, ms: u64) {
         self.now += ms;
         self.hub.tick(self.now).unwrap();
     }
@@ -889,6 +897,29 @@ fn blocks_that_arrive_twice_teach_patience() {
     assert!((12..=16).contains(&first), "{first}");
     let second = ask_anew([5, 6], &blocks[50..]);
     assert!((8..first).contains(&second), "{second}");
+}
+
+/// After a node was held up, for example by a slow disk, the answers of others
+/// may be here already, without being read.
+#[test]
+fn nobody_is_blamed_while_the_node_itself_is_busy() {
+    let blocks = chain(3);
+    let mut lab = Lab::new(&[], 0);
+    lab.hub.connect(1, true, lab.now).unwrap();
+    lab.wait(100);
+    lab.is_busy(100_000);
+    lab.tell(1, Message::Ids { ids: ids(&blocks), more: false });
+    lab.wait(100);
+    lab.is_busy(100_000);
+    assert!(lab.said().iter().all(|(_, what)| what.is_ok()));
+    for block in &blocks {
+        lab.tell(1, Message::Block(block.clone()));
+    }
+    assert_eq!(tip(&lab.hub), blocks[2].header.id());
+    // Now it is not busy, and nothing comes.
+    lab.tell(1, announcement(&chain(6)[5]));
+    lab.wait(21_000);
+    assert!(lab.said().contains(&(1, Err(Reason::NoAnswer))));
 }
 
 #[test]
