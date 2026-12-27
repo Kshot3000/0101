@@ -446,7 +446,7 @@ impl<P: Pow> Node<P> {
             } else if greeting.port != 0 {
                 book.suggest(node);
             }
-            greeting.nodes.iter().for_each(|node| book.suggest(*node));
+            book.suggest_all(&greeting.nodes, we_called);
         }
 
         // Two nodes may call each other at the same time. Both keep the call of

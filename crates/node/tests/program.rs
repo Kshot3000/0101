@@ -3,7 +3,7 @@
 use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
-    net::{SocketAddr, TcpListener, TcpStream},
+    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     thread::{self, JoinHandle},
@@ -330,6 +330,32 @@ fn a_greedy_node_cannot_stop_the_others() {
     wait_for(&mut node.client, "the greedy node to be dropped", |s| s.peers.is_empty());
     // Not only because it never answers, which takes 20 seconds.
     assert!(greedy.join().unwrap() < Duration::from_secs(15));
+    node.stop();
+}
+
+/// Anyone can call a node on a public network and name nodes that don't exist.
+#[test]
+fn a_caller_cannot_fill_the_list_of_nodes() {
+    let folder = TempDir::new().unwrap();
+    let start_ms = old_start();
+    let mut node = Running::start(folder.path(), start_ms, &[]);
+    let genesis = Genesis::new(Network::Local, start_ms, "").unwrap().id();
+    for call in 0..10u8 {
+        // A greeting: name, no port, 100 other nodes.
+        let mut greeting = vec![call, 0, 0, 0, 0, 0, 0, 0, 0, 0, 100, 0, 0, 0];
+        for number in 0..100 {
+            greeting.extend(Ipv4Addr::new(127, 1, call, number).to_ipv6_mapped().octets());
+            greeting.extend([1, 0]);
+        }
+        let stream = TcpStream::connect(node.listen).unwrap();
+        let mut link = connect(stream.try_clone().unwrap(), stream, &genesis).unwrap();
+        link.0.send(&greeting).unwrap();
+        wait_for(&mut node.client, "the caller", |s| s.peers.len() == 1);
+        drop(link);
+        wait_for(&mut node.client, "the end", |s| s.peers.is_empty());
+    }
+    let known = node.client.status().unwrap().known_nodes;
+    assert!((100..=500).contains(&known), "{known}");
     node.stop();
 }
 

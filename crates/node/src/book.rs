@@ -13,6 +13,9 @@ use std::{
 };
 
 const MAX_ENTRIES: usize = 2_000;
+/// Nodes that call us can only add others up to this many. Anyone can call as
+/// often as they like, and made-up addresses would leave no room for real ones.
+const MAX_FROM_CALLERS: usize = 500;
 const MAX_IN_GROUP: usize = 32;
 /// After a failure, a node is tried again after this time, then after twice as
 /// long, and so on.
@@ -35,6 +38,8 @@ pub type Group = [u8; 5];
 pub fn group(ip: IpAddr) -> Option<Group> {
     match ip.to_canonical() {
         IpAddr::V4(ip) if ip.is_loopback() || ip.is_private() || ip.is_link_local() => None,
+        // Providers and private networks such as Tailscale share 100.64.0.0/10.
+        IpAddr::V4(ip) if ip.octets()[0] == 100 && ip.octets()[1] & 0xc0 == 64 => None,
         IpAddr::V6(ip)
             if ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local() =>
         {
@@ -106,6 +111,16 @@ impl Book {
             return;
         }
         self.entries.insert(node, Entry::default());
+    }
+
+    /// Adds the nodes that another one named. `we_called` says whether we chose
+    /// to talk to that one.
+    pub fn suggest_all(&mut self, nodes: &[SocketAddr], we_called: bool) {
+        for node in nodes {
+            if we_called || self.entries.len() < MAX_FROM_CALLERS {
+                self.suggest(*node);
+            }
+        }
     }
 
     /// Notes that a node was reached.
@@ -266,6 +281,25 @@ mod tests {
     }
 
     #[test]
+    fn callers_cannot_fill_the_book() {
+        let mut book = Book::new(false);
+        let made_up = (0..5_000u32).map(|number| {
+            let [.., a, b] = number.to_be_bytes();
+            SocketAddr::from(([20 + a, b, 1, 1], 1))
+        });
+        let made_up: Vec<_> = made_up.collect();
+        for part in made_up.chunks(100) {
+            book.suggest_all(part, false);
+        }
+        assert_eq!(book.len(), MAX_FROM_CALLERS);
+        // There is still room for the callers themselves, and for the nodes
+        // that those we chose tell about.
+        book.suggest(node("9.9.9.9:1"));
+        book.suggest_all(&[node("8.8.8.8:1")], true);
+        assert_eq!(book.len(), MAX_FROM_CALLERS + 2);
+    }
+
+    #[test]
     fn nodes_that_cannot_help_make_room_for_others() {
         let mut book = Book::new(false);
         let (useless, kept, untested) = (node("1.1.1.1:1"), node("2.2.2.2:2"), node("3.3.3.3:3"));
@@ -292,7 +326,14 @@ mod tests {
         for text in ["127.0.0.1:1", "10.0.0.1:1", "[::1]:1", "[fd00::1]:1", "[::ffff:10.0.0.1]:1"] {
             book.suggest(node(text));
         }
+        for text in ["100.64.0.1:1", "100.127.255.255:1"] {
+            book.suggest(node(text));
+        }
         assert!(book.is_empty());
+        for text in ["100.63.0.1:1", "100.128.0.1:1"] {
+            book.suggest(node(text));
+        }
+        assert_eq!(book.len(), 2);
         let mut home = Book::new(true);
         home.suggest(node("127.0.0.1:1"));
         home.suggest(node("[::ffff:127.0.0.1]:1"));
