@@ -189,9 +189,9 @@ pub struct View {
     pub change: Amount,
     /// Waiting payments that the node refused, and why.
     pub refused: Vec<(String, String)>,
-    /// Whether coins turned up at an address that this wallet never used. Then it
-    /// is used somewhere else too, or was restored while the node lacked blocks,
-    /// and there may be more that only [`Wallet::search`] can find.
+    /// Whether there may be more coins that only [`Wallet::search`] can find. The
+    /// wallet was restored and no search has worked since, or coins turned up at an
+    /// address that it never used, because it is used somewhere else too.
     pub needs_search: bool,
     kept: BTreeSet<usize>,
 }
@@ -616,6 +616,13 @@ impl Wallet {
         Ok(in_parallel(found, |place| seed.derive(place as u64)))
     }
 
+    /// Notes that this wallet existed before, so that [`View::needs_search`] stays
+    /// set until a search has worked. That may have to wait for the node.
+    pub fn set_restored(&mut self) -> Result<(), Error> {
+        self.contents.needs_search = true;
+        self.save()
+    }
+
     /// Looks for addresses of this wallet that have coins, beyond those that it
     /// knows. Needed after restoring it from its phrase. `report` is told how
     /// many addresses were tried.
@@ -624,6 +631,11 @@ impl Wallet {
         node: &mut impl NodeLink,
         mut report: impl FnMut(usize),
     ) -> Result<View, Error> {
+        // A node without connections cannot know whether there is more, unless the
+        // network is only on this computer.
+        if self.network != Network::Local && node.status()?.peers.is_empty() {
+            return Err(Error::Behind);
+        }
         loop {
             let mut view = self.update(node)?;
             if view.is_behind {

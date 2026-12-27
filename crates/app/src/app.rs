@@ -210,7 +210,9 @@ impl App {
     fn show_setup(&mut self, ui: &mut Ui, state: &State) {
         let is_free = state.working.is_none();
         let next = match &mut self.setup {
-            Setup::Welcome => show_welcome(ui, self.backend.is_shared()),
+            Setup::Welcome => {
+                show_welcome(ui, self.backend.is_shared(), self.backend.has_private_wallet())
+            }
             Setup::Words { secret, phrase } => show_words(ui, secret, phrase),
             Setup::Check { secret, phrase, answers, problem } => {
                 show_check(ui, secret, phrase, answers, problem)
@@ -241,9 +243,10 @@ impl App {
 
     fn show_home(&mut self, ui: &mut Ui, state: &State, purse: &Purse) {
         let mut funds = purse.funds;
-        if let NodeState::Running { progress, .. } = &state.node {
+        if let NodeState::Running { progress, blocks, .. } = &state.node {
             show_progress(ui, *progress);
-            if matches!(progress, Progress::Headers(_) | Progress::Coins(_)) {
+            let is_joining = matches!(progress, Progress::Headers(_) | Progress::Coins(_));
+            if is_joining || *blocks == 0 && *progress != Progress::UpToDate {
                 // Nothing is known yet, and "0 coins" would frighten people.
                 funds = None;
             }
@@ -580,7 +583,7 @@ fn show_working(ui: &mut Ui, state: &State) {
     }
 }
 
-fn show_welcome(ui: &mut Ui, is_shared: bool) -> Option<Setup> {
+fn show_welcome(ui: &mut Ui, is_shared: bool, has_private_wallet: bool) -> Option<Setup> {
     let mut next = None;
     look::card(ui, |ui| {
         look::heading(ui, "Welcome to 0101");
@@ -598,6 +601,13 @@ fn show_welcome(ui: &mut Ui, is_shared: bool) -> Option<Setup> {
                  computer. Its coins have no value."
             },
         );
+        if has_private_wallet {
+            look::quiet(
+                ui,
+                "Your wallet of the private network cannot be used here, but nothing has \
+                 happened to it. To open it, start this program with \"--network local\".",
+            );
+        }
         if look::main_button(ui, "Make a new wallet", true).clicked()
             && let Ok(secret) = new_secret()
         {

@@ -511,6 +511,10 @@ fn a_first_sync_shows_how_far_it_is() {
         known_nodes: 2,
     }));
     pretend_node(&folder.path().join("test"), status.clone());
+    let has_funds = |window: &Window| {
+        let state = window.harness.state().backend().state();
+        matches!(state.wallet, WalletState::Open(purse) if purse.funds.is_some())
+    };
     let shared = SharedNetwork {
         genesis,
         listen: None,
@@ -518,19 +522,37 @@ fn a_first_sync_shows_how_far_it_is() {
         connect: Vec::new(),
         first_nodes: Vec::new(),
     };
+    let again = shared.clone();
+    // Somebody has used the private network before.
+    fs::write(folder.path().join("local-wallet.json"), "").unwrap();
+    let peers = std::mem::take(&mut status.lock().unwrap().peers);
     let mut window = Window::open_in(folder.path(), Some(shared));
-    window.create_wallet("");
-    assert!(folder.path().join("test-wallet.json").exists());
+    window.wait_to_see("Your wallet of the private network");
+    let words = window.create_wallet("");
+    window.wait_to_see("Looking for other computers");
+    window.wait_for("the coins", has_funds);
+    window.harness.run_steps(2);
+    assert!(window.sees("Counting") && !window.sees("0 coins"));
+
+    // Nobody can tell yet what a restored wallet has.
+    drop(window);
+    fs::remove_file(folder.path().join("test-wallet.json")).unwrap();
+    let mut window = Window::open_in(folder.path(), Some(again));
+    window.press("I already have 24 words");
+    window.enter("Type in your 24 words, with spaces between them:", &words);
+    window.press("Continue");
+    window.press("Bring back the wallet");
+    window.wait_to_see("once the node has caught up");
+    window.press("Close");
+    window.wait_to_see("There may be more coins.");
+    status.lock().unwrap().peers = peers;
     window.wait_to_see("Step 1 of 2");
     window.wait_to_see("42 %");
     status.lock().unwrap().joining = Some(Joining::Coins(60));
     window.wait_to_see("Step 2 of 2");
     window.wait_to_see("60 %");
     // Not "0 coins", which would frighten people.
-    window.wait_for("the coins", |window| {
-        let state = window.harness.state().backend().state();
-        matches!(state.wallet, WalletState::Open(purse) if purse.funds.is_some())
-    });
+    window.wait_for("the coins", has_funds);
     window.harness.run_steps(2);
     assert!(window.sees("Counting") && !window.sees("0 coins"));
     window.press("More");

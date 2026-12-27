@@ -157,9 +157,10 @@ fn restore(options: &Options) -> Result<(), Error> {
     println!("Making the wallet...");
     let mut wallet =
         Wallet::create(&options.wallet, options.network, &secret, &password, Cost::default())?;
+    wallet.set_restored()?;
     println!("The wallet is at {}", options.wallet.display());
     search(options, &mut wallet).map_err(|error| {
-        format!("{error}\nThe wallet is ready, but its coins have not been found yet. Use the command \"search\" once a node is running").into()
+        format!("{error}\nThe wallet is ready, but its coins have not been found yet. Use the command \"search\" once a node is running and has caught up").into()
     })
 }
 
