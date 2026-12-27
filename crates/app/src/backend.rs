@@ -20,7 +20,7 @@ use zero1_consensus::genesis::Genesis;
 use zero1_core::{address::Address, amount::Amount, network::Network};
 use zero1_miner::{Event as MinerEvent, Miner, Mode, Settings};
 use zero1_node::{
-    Config, MiningKeys, Node,
+    Config, KEEP_SIGNATURES, MiningKeys, Node,
     control::{Client, ClientError},
     start_time,
 };
@@ -371,7 +371,7 @@ fn run_node(folder: &Path, state: &Shared, stop: &Arc<AtomicBool>, wake: &Wake) 
                 listen: None,
                 control_port: 0,
                 connect: Vec::new(),
-                keep_signatures: None,
+                keep_signatures: Some(KEEP_SIGNATURES),
                 verbose: false,
             };
             Node::start(config, MiningKeys::default()).map_err(|error| error.to_string())

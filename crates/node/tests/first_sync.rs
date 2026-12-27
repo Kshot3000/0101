@@ -24,7 +24,8 @@ use zero1_core::{
     network::Network,
 };
 use zero1_node::{
-    Action, ChainFiles, Config, Hub, Joining, Message, Node, PeerId, Pow, Reason, control::Client,
+    Action, ChainFiles, Config, Hub, Joining, KEEP_SIGNATURES, Message, Node, PeerId, Pow, Reason,
+    control::Client,
 };
 use zero1_pool::{Limits, Pool};
 use zero1_storage::{Chain, FirstSync, StorageError};
@@ -527,9 +528,17 @@ fn a_late_connection_still_counts() {
 #[test]
 fn a_node_that_was_away_for_long_joins_again() {
     // Its own chain is part of the real one.
+    let later = NOW + 6 * 3_600_000;
+    let mut world = World::new_at(later, Some("short"), &[("main", honest)]);
+    world.run(40_000);
+    world.assert_same_as(0);
+    assert!(world.has_joined());
+
+    // After a shorter time, it fetches what it has missed.
     let mut world = World::new(Some("short"), &[("main", honest)]);
     world.run(40_000);
     world.assert_same_as(0);
+    assert!(world.seen.is_empty() && !world.has_joined());
 
     // It never gives up final history, even for a chain with more work. It also
     // does not go back, because the unspent coins are those of an older block.
@@ -539,6 +548,42 @@ fn a_node_that_was_away_for_long_joins_again() {
         world.run(40_000);
         assert_eq!(tip(&world.node), before);
     }
+}
+
+/// A node that has joined itself has no older blocks to give.
+#[test]
+fn missing_blocks_start_a_first_sync() {
+    let joined: Lie = |message| match message {
+        Message::Block(block) if block.header.timestamp_ms < START + (FORK + 50) * STEP => {
+            Some(Message::NoBlock(block.header.id()))
+        }
+        message => Some(message),
+    };
+    let mut world = World::new(Some("short"), &[("main", joined)]);
+    world.run(40_000);
+    world.assert_same_as(0);
+    assert!(world.has_joined());
+    assert!(world.ended.is_empty());
+
+    // Whoever has no blocks at all cannot start this again and again.
+    let useless: Lie = |message| match message {
+        Message::Block(block) => Some(Message::NoBlock(block.header.id())),
+        message => Some(message),
+    };
+    let mut world = World::new(Some("short"), &[("main", useless)]);
+    world.run(60_000);
+    assert!(!world.seen.is_empty() && world.node.joining().is_none());
+    assert_eq!(world.ended, [(0, Reason::NoHistory)]);
+
+    // A node that is only a little behind asks someone else.
+    let mut world = World::new(Some("rival"), &[("main", joined)]);
+    world.run(1_000);
+    assert!(world.seen.is_empty());
+    assert_eq!(world.ended, [(0, Reason::NoHistory)]);
+    world.others.push((open(&chain("main")), honest));
+    world.connect(1);
+    world.run(20_000);
+    world.assert_same_as(1);
 }
 
 /// A node can also notice that it is far behind while it is connected to others
@@ -593,14 +638,14 @@ fn without_unspent_coins_all_blocks_are_fetched() {
 /// The same with real programs, connections and files.
 #[test]
 fn a_real_node_replaces_its_file() {
-    let start = |folder: &Path, connect: Vec<SocketAddr>| {
+    let start = |folder: &Path, connect: Vec<SocketAddr>, keep_signatures| {
         let config = Config {
             folder: folder.to_owned(),
             genesis: genesis(),
             listen: Some(([127, 0, 0, 1], 0).into()),
             control_port: 0,
             connect,
-            keep_signatures: None,
+            keep_signatures,
             verbose: false,
         };
         let node = Node::start(config, FreePow).unwrap();
@@ -608,15 +653,15 @@ fn a_real_node_replaces_its_file() {
         let thread = thread::spawn(move || node.run().unwrap());
         (thread, listen, Client::open(folder).unwrap())
     };
-    let folders = [(); 2].map(|()| tempfile::tempdir().unwrap());
+    let folders = [(); 3].map(|()| tempfile::tempdir().unwrap());
     let main = chain("main");
     fs::write(folders[0].path().join("chain.redb"), &*main.0.lock().unwrap()).unwrap();
-    let (old_thread, old_listen, mut old) = start(folders[0].path(), vec![]);
+    let (old_thread, old_listen, mut old) = start(folders[0].path(), vec![], None);
 
     // What an interrupted first sync has left does no harm.
     let folder = folders[1].path();
     fs::write(folder.join("new-chain-2.redb"), "left over").unwrap();
-    let (thread, _, mut client) = start(folder, vec![old_listen]);
+    let (thread, _, mut client) = start(folder, vec![old_listen], Some(KEEP_SIGNATURES));
     assert!(!folder.join("new-chain-2.redb").exists());
     let began = Instant::now();
     let blocks = loop {
@@ -637,14 +682,29 @@ fn a_real_node_replaces_its_file() {
     assert_eq!(files, ["chain.redb", "nodes.txt"]);
 
     // It goes on from there after a restart.
-    let (thread, _, mut client) = start(folder, vec![old_listen]);
+    let (thread, _, mut client) = start(folder, vec![old_listen], Some(KEEP_SIGNATURES));
     assert!(client.status().unwrap().blocks >= blocks);
     let began = Instant::now();
     while client.status().unwrap().blocks <= blocks {
         assert!(began.elapsed() < Duration::from_secs(120));
         thread::sleep(Duration::from_millis(50));
     }
-    for (client, thread) in [(&mut client, thread), (&mut old, old_thread)] {
+
+    // A node that keeps everything also fetches everything.
+    let (all_thread, _, mut all) = start(folders[2].path(), vec![old_listen], None);
+    let began = Instant::now();
+    let blocks = loop {
+        let blocks = all.status().unwrap().blocks;
+        if blocks > 0 {
+            break blocks;
+        }
+        assert!(began.elapsed() < Duration::from_secs(120));
+        thread::sleep(Duration::from_millis(5));
+    };
+    assert!(blocks < 4_000, "{blocks}");
+
+    let nodes = [(&mut client, thread), (&mut all, all_thread), (&mut old, old_thread)];
+    for (client, thread) in nodes {
         client.stop().unwrap();
         thread.join().unwrap();
     }

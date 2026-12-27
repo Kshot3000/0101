@@ -25,7 +25,11 @@ use crate::message::Message;
 /// A node whose tip is older than this joins anew. The unspent outputs it can
 /// get are 12 to 13 hours old, so for much less it would gain little. Other
 /// nodes keep signatures for at least a day, so until then it can catch up.
-const FAR_BEHIND_MS: u64 = 20 * 60 * 60 * 1_000;
+pub(super) const FAR_BEHIND_MS: u64 = 20 * 60 * 60 * 1_000;
+/// Nodes that have joined themselves have no blocks from before their start. If
+/// another node misses one, this much is enough to join anew. The start is then
+/// still ahead of it.
+pub(super) const MISSES_BLOCKS_MS: u64 = 14 * 60 * 60 * 1_000;
 /// How long to wait for more nodes to compare with.
 const WAIT_MS: u64 = 10_000;
 /// If the tip of a chain is older than this and another node has much more, the
@@ -119,11 +123,12 @@ impl<P: KeyedPow> Hub<P> {
         })
     }
 
-    /// Starts a first sync if the node is far behind. Returns whether it did.
-    pub(super) fn start_joining(&mut self, now_ms: u64) -> bool {
+    /// Starts a first sync if the node is at least `behind_ms` behind. Returns
+    /// whether it did.
+    pub(super) fn start_joining(&mut self, behind_ms: u64, now_ms: u64) -> bool {
         let headers = self.chain.headers();
         let time = headers.timestamp(&headers.dag().selected_tip()).unwrap_or(0);
-        if self.files.is_none() || self.replaying || now_ms.saturating_sub(time) < FAR_BEHIND_MS {
+        if self.files.is_none() || self.replaying || now_ms.saturating_sub(time) < behind_ms {
             return false;
         }
         self.reset_peers();

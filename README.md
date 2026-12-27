@@ -51,7 +51,7 @@ There is no public network yet. You can run a private one to try things out:
 cargo run --release -p zero1-node
 ```
 
-It prints the options with which a second node can join. On the same computer, the second one also needs its own `--folder` and `--listen 127.0.0.1:0`. Old signatures take up most of the disk space of a busy network, and `--keep-signatures 3` discards those older than three days. Use `zero1-node status` to see what a node is doing, and `zero1-node --help` for the rest.
+It prints the options with which a second node can join. On the same computer, the second one also needs its own `--folder` and `--listen 127.0.0.1:0`. A node discards signatures older than two days, because they take up most of the disk space of a busy network. With `--keep-signatures all` it keeps everything. Use `zero1-node status` to see what a node is doing, and `zero1-node --help` for the rest.
 
 ## Use the wallet
 

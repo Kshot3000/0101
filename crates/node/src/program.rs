@@ -113,6 +113,11 @@ impl ChainFiles for Files {
     }
 }
 
+/// How many blocks keep their signatures by default: those of about two days.
+/// A node that was away for less than 20 hours still needs them, and it takes a
+/// while to catch up.
+pub const KEEP_SIGNATURES: u64 = 2 * 24 * 60 * 60;
+
 #[derive(Clone, Debug)]
 pub struct Config {
     /// Everything the node saves goes here.
@@ -126,7 +131,9 @@ pub struct Config {
     /// Nodes to stay connected to.
     pub connect: Vec<SocketAddr>,
     /// Discards signatures of blocks that are more than this many positions, so
-    /// about this many seconds, behind the tip. `None` keeps all.
+    /// about this many seconds, behind the tip. With `None`, the node keeps all.
+    /// It then also fetches and checks all blocks since the start, which takes
+    /// other nodes that still have them.
     pub keep_signatures: Option<u64>,
     /// Whether to print what happens.
     pub verbose: bool,
@@ -291,7 +298,9 @@ impl<P: Pow> Node<P> {
 
         let pow = Arc::new(pow);
         let mut hub = Hub::new(chain, Pool::new(Limits::default()), pow.clone());
-        hub.allow_first_sync(Box::new(files));
+        if config.keep_signatures.is_some() {
+            hub.allow_first_sync(Box::new(files));
+        }
         let (peers, calling) = (BTreeMap::new(), HashSet::new());
         Ok(Self {
             config,
