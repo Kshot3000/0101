@@ -359,7 +359,7 @@ None of this starts one. Its coins will have no value.
 - [ ] The same protection on Windows
 - [x] Protecting privacy: payments first travel quietly from node to node, so that it is hard to tell which one they came from
 - [ ] Screen readers on Linux again, once the window library uses a fixed version of zbus
-- [ ] Guide for people who want to join, ready to publish with the announcement
+- [x] Guide for people who want to join, ready for the announcement
 ## 5. Needs Kshot
 - [ ] Public testnet: start time, announcement, and a few miners who are there from the start
 - [ ] Independent security audit

@@ -39,7 +39,7 @@ It also unpacks the package, creates a wallet and mines a few blocks with it. CI
 cargo run --release -p zero1-app
 ```
 
-It runs a node, keeps a wallet and mines, without a terminal. There is no public network yet, so it uses a private one that exists only on your computer. Once the public test network has started, new versions join that one and show how far they are. On Linux it needs a desktop with OpenGL.
+It runs a node, keeps a wallet and mines, without a terminal. There is no public network yet, so it uses a private one that exists only on your computer. Once the public test network has started, new versions join that one and show how far they are. [This guide](docs/JOIN.md) is ready for that day, and says what others can see about you. On Linux it needs a desktop with OpenGL.
 
 The sections below do the same in a terminal. Both use the same files, so you can switch between them.
 
