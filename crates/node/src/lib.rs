@@ -8,6 +8,8 @@
 //! - [`control::Client`] talks to a running node.
 
 mod book;
+pub mod command;
+mod confine;
 pub mod control;
 mod directory;
 mod hub;
@@ -20,6 +22,7 @@ mod program;
 mod router;
 
 pub use book::Book;
+pub use confine::{Confined, confine};
 pub use directory::{Directory, Findings, entrances};
 pub use hub::{Action, ChainFiles, Hub, Joining, PeerId, Reason};
 pub use keys::{MiningKeys, Pow};

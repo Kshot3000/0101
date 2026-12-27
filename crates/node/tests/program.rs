@@ -734,6 +734,22 @@ fn the_test_network_has_to_be_announced_first() {
     assert!(run(&other).contains("belongs to another network"));
 }
 
+#[test]
+fn a_node_does_not_outlive_the_program_that_started_it() {
+    let folder = TempDir::new().unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_zero1-node"));
+    command.arg("--folder").arg(folder.path()).args(["--listen", "none", "--until-closed"]);
+    let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let limits = lines.find(|line| line.as_ref().unwrap().starts_with("limits")).unwrap().unwrap();
+    if cfg!(any(target_os = "linux", target_os = "macos")) {
+        assert!(!limits.contains("none"), "{limits}");
+    }
+    Client::open(folder.path()).unwrap().status().unwrap();
+    drop(child.stdin.take());
+    assert!(child.wait().unwrap().success());
+}
+
 /// Connections that say nothing must not take up all places for long.
 #[test]
 fn silent_connections_are_dropped() {

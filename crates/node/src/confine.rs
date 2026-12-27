@@ -1,0 +1,214 @@
+//! Limits what a node can do on its computer.
+//!
+//! A node talks to strangers. If one of them ever finds a hole in it, they should
+//! not get at the wallet, or at anything else that its owner has. So the program
+//! gives up what it doesn't need before it talks to anyone: it can write only in
+//! its own folder, cannot read the files of its owner, and cannot start programs.
+//! There is no way back.
+//!
+//! - Linux does this through [Landlock], which programs can use without any special
+//!   rights. Older versions of Linux know only parts of it, or none. A filter for
+//!   system calls also keeps the node from other programs, such as the one that
+//!   draws the screen, which could do for it what it cannot do itself.
+//! - macOS does it only for programs that are started inside, so this one starts
+//!   itself again through `sandbox-exec`.
+//! - On Windows, nothing is limited yet.
+//!
+//! [Landlock]: https://docs.kernel.org/userspace-api/landlock.html
+
+use std::path::Path;
+
+/// How well it worked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Confined {
+    Fully,
+    /// This system knows only a part of the limits.
+    Partly,
+    /// This system knows none of them.
+    No,
+}
+
+/// Gives up everything but `folder`, which has to exist, and the network. This has
+/// to come before other threads start, because those would keep what they can do.
+pub fn confine(folder: &Path) -> Result<Confined, String> {
+    let folder = folder.canonicalize().map_err(|error| error.to_string())?;
+    system::confine(&folder)
+}
+
+#[cfg(target_os = "linux")]
+mod system {
+    use std::{collections::BTreeMap, env::consts::ARCH, fs};
+
+    use landlock::{
+        ABI, Access, AccessFs, BitFlags, Ruleset, RulesetAttr, RulesetCreatedAttr, RulesetError,
+        RulesetStatus, Scope, path_beneath_rules,
+    };
+    use seccompiler::{
+        BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
+        SeccompRule, TargetArch, apply_filter,
+    };
+
+    use super::*;
+
+    /// The newest version that this knows. On older systems, what is missing there
+    /// is left out.
+    const VERSION: ABI = ABI::V6;
+
+    /// What programs need to look up names on the internet, and to learn about the
+    /// processor. Nothing private is there.
+    const READABLE: [&str; 9] = [
+        "/dev/null",
+        "/dev/urandom",
+        "/etc",
+        "/lib",
+        "/lib64",
+        "/proc",
+        "/run/systemd/resolve",
+        "/sys/devices/system",
+        "/usr",
+    ];
+
+    /// What a node never does, but a stranger could use to get around the rest.
+    const FORBIDDEN: [i64; 17] = [
+        libc::SYS_add_key,
+        libc::SYS_bpf,
+        libc::SYS_execve,
+        libc::SYS_execveat,
+        // This could do everything else, past this filter.
+        libc::SYS_io_uring_setup,
+        libc::SYS_keyctl,
+        libc::SYS_kill,
+        libc::SYS_mount,
+        libc::SYS_perf_event_open,
+        libc::SYS_pidfd_open,
+        libc::SYS_process_vm_readv,
+        libc::SYS_process_vm_writev,
+        libc::SYS_ptrace,
+        libc::SYS_request_key,
+        libc::SYS_setns,
+        libc::SYS_unshare,
+        libc::SYS_userfaultfd,
+    ];
+
+    /// The internet, and what the system says about its connections. What is missing
+    /// here leads to other programs on this computer.
+    const NETWORKS: [i32; 3] = [libc::AF_INET, libc::AF_INET6, libc::AF_NETLINK];
+
+    pub fn confine(folder: &Path) -> Result<Confined, String> {
+        let files = limit_files(folder).map_err(|error| error.to_string())?;
+        let is_filtered = match TargetArch::try_from(ARCH) {
+            Ok(arch) => {
+                let filter = filter(arch).map_err(|error| error.to_string())?;
+                apply_filter(&filter).map_err(|error| error.to_string())?;
+                true
+            }
+            Err(_) => false,
+        };
+        Ok(match (files, is_filtered) {
+            (RulesetStatus::FullyEnforced, true) => Confined::Fully,
+            (RulesetStatus::NotEnforced, false) => Confined::No,
+            _ => Confined::Partly,
+        })
+    }
+
+    fn filter(arch: TargetArch) -> Result<BpfProgram, seccompiler::BackendError> {
+        let other_network = NETWORKS.map(|network| {
+            let network = network as u64;
+            SeccompCondition::new(0, SeccompCmpArgLen::Dword, SeccompCmpOp::Ne, network)
+        });
+        let other_network = other_network.into_iter().collect::<Result<_, _>>()?;
+        // Without a rule, a call is always refused.
+        let mut calls: BTreeMap<_, _> = FORBIDDEN.map(|call| (call, Vec::new())).into();
+        calls.insert(libc::SYS_socket, vec![SeccompRule::new(other_network)?]);
+        if arch == TargetArch::x86_64 {
+            // Some systems have a second number for each call.
+            const X32: i64 = 0x4000_0000;
+            let again: Vec<_> =
+                calls.iter().map(|(call, rules)| (call | X32, rules.clone())).collect();
+            calls.extend(again);
+        }
+        let refuse = SeccompAction::Errno(libc::EACCES as u32);
+        SeccompFilter::new(calls, SeccompAction::Allow, refuse, arch)?.try_into()
+    }
+
+    fn limit_files(folder: &Path) -> Result<RulesetStatus, RulesetError> {
+        let everything = AccessFs::from_all(VERSION);
+        let reading: BitFlags<AccessFs> = AccessFs::ReadFile | AccessFs::ReadDir;
+        let status = Ruleset::default()
+            .handle_access(everything)?
+            .scope(Scope::from_all(VERSION))?
+            .create()?
+            // Those that don't exist are left out.
+            .add_rules(path_beneath_rules(READABLE, reading))?
+            // Some systems keep this in a place of their own.
+            .add_rules(path_beneath_rules(fs::canonicalize("/etc/resolv.conf"), reading))?
+            .add_rules(path_beneath_rules([folder], everything & !AccessFs::Execute))?
+            .restrict_self()?;
+        Ok(status.ruleset)
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod system {
+    use std::{env, os::unix::process::CommandExt, process::Command};
+
+    use super::*;
+
+    /// Set once this program runs inside.
+    const INSIDE: &str = "ZERO1_CONFINED";
+
+    /// The last rule that fits counts. All files of people are in `/Users`, and
+    /// other disks in `/Volumes`. Other programs, which could start more programs,
+    /// are out of reach, except for those that look up names on the internet.
+    const RULES: &str = r#"(version 1)
+(allow default)
+(deny file-write*)
+(allow file-write* (literal "/dev/null") (subpath (param "FOLDER")))
+(deny file-read-data (subpath "/Users") (subpath "/Volumes") (subpath (param "HOME")))
+(allow file-read-data (literal (param "PROGRAM")) (subpath (param "FOLDER")))
+(deny process-exec*)
+(allow process-exec* (literal (param "PROGRAM")))
+(deny process-fork)
+(deny appleevent-send)
+(deny network-outbound (remote unix-socket))
+(allow network-outbound (literal "/private/var/run/mDNSResponder"))
+(deny mach-lookup)
+(allow mach-lookup
+    (global-name "com.apple.SystemConfiguration.DNSConfiguration")
+    (global-name "com.apple.SystemConfiguration.configd")
+    (global-name "com.apple.system.logger")
+    (global-name "com.apple.system.notification_center")
+    (global-name "com.apple.system.opendirectoryd.libinfo"))
+(deny signal)
+(allow signal (target self))
+"#;
+
+    pub fn confine(folder: &Path) -> Result<Confined, String> {
+        if env::var_os(INSIDE).is_some() {
+            return Ok(Confined::Fully);
+        }
+        let text = |path: &Path| {
+            path.to_str().map(String::from).ok_or(format!("{} is not readable", path.display()))
+        };
+        let program = env::current_exe().and_then(|program| program.canonicalize());
+        let program = text(&program.map_err(|error| error.to_string())?)?;
+        let home = env::home_dir().and_then(|home| home.canonicalize().ok());
+        let home = home.map_or(Ok("/Users".into()), |home| text(&home))?;
+        let mut command = Command::new("/usr/bin/sandbox-exec");
+        for (name, value) in [("FOLDER", &text(folder)?), ("PROGRAM", &program), ("HOME", &home)] {
+            command.arg("-D").arg(format!("{name}={value}"));
+        }
+        command.args(["-p", RULES, &program]).args(env::args_os().skip(1)).env(INSIDE, "yes");
+        // It returns only if this failed. Otherwise the new program takes over.
+        Err(command.exec().to_string())
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+mod system {
+    use super::*;
+
+    pub fn confine(_folder: &Path) -> Result<Confined, String> {
+        Ok(Confined::No)
+    }
+}

@@ -1,13 +1,14 @@
-//! The `zero1-node` program.
+//! What the `zero1-node` program does. The program with a window can do the same,
+//! so that it can start its node as a program of its own.
 
-use std::{env, net::SocketAddr, path::PathBuf, process::ExitCode};
+use std::{fs, io, net::SocketAddr, path::PathBuf, process::ExitCode, thread};
 
+use crate::{
+    Config, Confined, KEEP_SIGNATURES, MiningKeys, Node, confine, control::Client, default_listen,
+    entrances, first_nodes, network_option, node_folder, start_time, yes_or_no,
+};
 use zero1_consensus::genesis::Genesis;
 use zero1_core::network::Network;
-use zero1_node::{
-    Config, KEEP_SIGNATURES, MiningKeys, Node, control::Client, default_listen, entrances,
-    first_nodes, network_option, node_folder, start_time, yes_or_no,
-};
 
 const HELP: &str = "\
 Runs a 0101 node. There is no public network yet, only local ones for testing.
@@ -54,6 +55,13 @@ Options:
                       Default: 2. With \"all\", the node keeps everything. It
                       then also checks all payments since the start, which only
                       works if it finds other nodes that keep everything.
+  --confine <yes|no>  Whether the node gives up everything it doesn't need before it
+                      talks to anyone: your files, other folders than its own,
+                      and starting programs. If someone ever finds a hole in
+                      it, this protects your computer. Works on Linux and
+                      macOS. Default: \"yes\".
+  --until-closed      Stop when the standard input ends, for programs that start
+                      a node and should not leave it behind.
   --control-port <n>  The port for wallets and miners on this computer.
                       By default, the system picks a free one.
 
@@ -65,8 +73,9 @@ const NOT_STARTED: &str = "the public test network has not started yet. \
 /// The network aims for one block per second.
 const BLOCKS_PER_DAY: u64 = 24 * 60 * 60;
 
-fn main() -> ExitCode {
-    match run(env::args().skip(1)) {
+/// Runs with these `arguments`, and prints any error.
+pub fn main(program: &str, arguments: impl Iterator<Item = String>) -> ExitCode {
+    match run(program, arguments) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("Error: {error}");
@@ -77,11 +86,11 @@ fn main() -> ExitCode {
 
 type Error = Box<dyn std::error::Error>;
 
-fn run(mut arguments: impl Iterator<Item = String>) -> Result<(), Error> {
+fn run(program: &str, mut arguments: impl Iterator<Item = String>) -> Result<(), Error> {
     let mut words = Vec::new();
     let (mut folder, mut start, mut connect) = (None, None, Vec::new());
     let (mut network, mut listen, mut router) = (Network::Local, None, None);
-    let mut is_public = false;
+    let (mut is_public, mut is_confined, mut until_closed) = (false, true, false);
     let (mut control_port, mut keep_signatures) = (0, Some(KEEP_SIGNATURES));
     while let Some(argument) = arguments.next() {
         let mut value = || arguments.next().ok_or(format!("{argument} needs a value"));
@@ -91,7 +100,7 @@ fn run(mut arguments: impl Iterator<Item = String>) -> Result<(), Error> {
                 return Ok(());
             }
             "--version" => {
-                println!("zero1-node {}", env!("CARGO_PKG_VERSION"));
+                println!("{program} {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
             }
             "--network" => network = network_option(&value()?)?,
@@ -106,6 +115,8 @@ fn run(mut arguments: impl Iterator<Item = String>) -> Result<(), Error> {
             }
             "--router" => router = Some(yes_or_no(&argument, &value()?)?),
             "--public" => is_public = yes_or_no(&argument, &value()?)?,
+            "--confine" => is_confined = yes_or_no(&argument, &value()?)?,
+            "--until-closed" => until_closed = true,
             "--connect" => connect.push(parse(&value()?, "node")?),
             "--keep-signatures" => {
                 let value = value()?;
@@ -157,10 +168,31 @@ fn run(mut arguments: impl Iterator<Item = String>) -> Result<(), Error> {
                 verbose: true,
             };
             let folder = config.folder.clone();
+            let limits = if is_confined {
+                let error = |error| format!("cannot use {}: {error}", folder.display());
+                fs::create_dir_all(&folder).map_err(error)?;
+                let error = |error| format!("cannot limit itself, see --confine: {error}");
+                match confine(&folder).map_err(error)? {
+                    Confined::Fully => "it can use only its own files and the network",
+                    Confined::Partly => "this system supports only some of them",
+                    Confined::No => "none, because this system does not support them yet",
+                }
+            } else {
+                "none"
+            };
             let node = Node::start(config, MiningKeys::default())?;
             let name = network.name();
             println!("0101 node on the {name} network that started at {start_ms}");
             println!("files: {}", folder.display());
+            println!("limits for this program: {limits}");
+            if until_closed {
+                let folder = folder.clone();
+                thread::spawn(move || {
+                    let _ = io::copy(&mut io::stdin(), &mut io::sink());
+                    // This fails only if the node is stopping already.
+                    let _ = Client::open(&folder).and_then(|mut client| client.stop());
+                });
+            }
             if let Some(listen) = node.listen() {
                 let options = match (network, start) {
                     (Network::Local, _) => format!("--start {start_ms} "),
