@@ -482,6 +482,68 @@ fn liars_and_silent_nodes_are_replaced() {
 
 /// Someone who is behind, or just joining too, must not make others believe that
 /// there is not more.
+/// A header after the end of `main` whose mining hash is made up.
+static MADE_UP: LazyLock<BlockHeader> = LazyLock::new(|| {
+    let coinbase = Coinbase { address: KEYS.address(), extra: vec![9] };
+    let now = START + (LENGTH + 1) * STEP;
+    let mut header = open(&chain("main")).next_block(coinbase, now).unwrap().header;
+    header.mining_hash.0[0] = 1;
+    solve(&mut header);
+    header
+});
+
+/// Busy nodes end connections to make room for others.
+#[test]
+fn another_node_goes_on_with_the_headers() {
+    /// Never sends the end.
+    fn slow(message: Message) -> Option<Message> {
+        (!matches!(message, Message::Headers { more: false, .. })).then_some(message)
+    }
+    /// Sends everything, and then something made up instead of the end.
+    fn liar(message: Message) -> Option<Message> {
+        Some(match message {
+            Message::Headers { headers, .. } if headers.is_empty() => return None,
+            Message::Headers { after, mut headers, more: false } => {
+                headers.push(MADE_UP.clone());
+                Message::Headers { after, headers, more: true }
+            }
+            message => message,
+        })
+    }
+    /// Claims that there is more after the end of its chain.
+    fn endless(message: Message) -> Option<Message> {
+        Some(match message {
+            Message::Headers { headers, .. } if headers.is_empty() => return None,
+            Message::Headers { after, headers, .. } => {
+                Message::Headers { after, headers, more: true }
+            }
+            message => message,
+        })
+    }
+    let cases: [(&str, Lie, bool); 3] =
+        [("main", slow, true), ("other", endless, false), ("main", liar, false)];
+    for (case, (name, lie, is_kept)) in cases.into_iter().enumerate() {
+        let mut world = World::new(None, &[(name, lie)]);
+        let Some(Joining::Headers(count)) = world.node.joining() else { panic!("{case}") };
+        assert!(count > 100, "{case}: {count}");
+        // For a moment, there is nobody else.
+        world.node.disconnect(0, world.now).unwrap();
+        world.run(1_000);
+        assert_eq!(world.node.joining(), Some(Joining::Headers(count)), "{case}");
+
+        world.seen.clear();
+        world.others.push((open(&chain("main")), honest));
+        world.connect(1);
+        world.run(60_000);
+        world.assert_same_as(1);
+        assert!(world.ended.is_empty(), "{case}: {:?}", world.ended);
+        let is_less = |seen: &Joining| matches!(seen, Joining::Headers(n) if *n < count);
+        assert_eq!(!world.seen.iter().any(is_less), is_kept, "{case}");
+        // It has not fetched all blocks instead.
+        assert!(world.asked_for_blocks < 5_100, "{case}: {}", world.asked_for_blocks);
+    }
+}
+
 #[test]
 fn a_node_that_is_behind_does_not_hold_up_others() {
     for behind in [chain("short"), File::default()] {

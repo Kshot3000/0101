@@ -9,6 +9,11 @@
 //! it has met since then about their chains too. Then the new chain replaces the
 //! old one, and the node catches up from there as usual.
 //!
+//! The headers of a year can take hours, and a busy node may end the connection
+//! before that to make room for someone else. So another node goes on with what
+//! is here. If the result is bad, nobody knows whose fault it is, and everything
+//! comes from one node again.
+//!
 //! If the chain is too short for this, or no other node can help, the node
 //! fetches all blocks instead.
 
@@ -75,6 +80,8 @@ struct Candidate {
     /// Whether it is long enough to start from its unspent outputs.
     can_start: bool,
     is_finished: bool,
+    /// Whether some of the headers came from a node that is gone.
+    is_mixed: bool,
 }
 
 pub(super) struct Join {
@@ -83,6 +90,8 @@ pub(super) struct Join {
     consulted: HashSet<PeerId>,
     /// The chain with the most work so far.
     best: Option<Candidate>,
+    /// Headers from a node that was gone before it had sent all.
+    partial: Option<Candidate>,
     step: Step,
 }
 
@@ -119,7 +128,10 @@ impl<P: KeyedPow> Hub<P> {
                 Joining::Coins((best.sync.parts_done() * 100 / PARTS) as u8)
             }
             (Step::Headers { new, .. } | Step::Sample { new, .. }, _) => count(new),
-            (_, best) => best.as_ref().map_or(Joining::Headers(0), count),
+            (_, best) => {
+                let known = join.partial.as_ref().or(best.as_ref());
+                known.map_or(Joining::Headers(0), count)
+            }
         })
     }
 
@@ -132,8 +144,8 @@ impl<P: KeyedPow> Hub<P> {
             return false;
         }
         self.reset_peers();
-        let (consulted, best, step) = (HashSet::new(), None, Step::Choose);
-        self.join = Some(Join { since: now_ms, consulted, best, step });
+        let (consulted, step) = (HashSet::new(), Step::Choose);
+        self.join = Some(Join { since: now_ms, consulted, best: None, partial: None, step });
         true
     }
 
@@ -183,6 +195,9 @@ impl<P: KeyedPow> Hub<P> {
                     }
                     // Soon there may be a node that can help more.
                     let is_early = !late(join.since, WAIT_MS) && !self.peers.is_empty();
+                    if join.partial.is_some() && (is_early || self.peers.is_empty()) {
+                        break;
+                    }
                     let Some(best) = &mut join.best else {
                         // The next connection starts all of this again.
                         if self.peers.is_empty() {
@@ -207,7 +222,15 @@ impl<P: KeyedPow> Hub<P> {
                         }
                         self.expel(*peer, Reason::NoAnswer);
                     }
-                    join.step = Step::Choose;
+                    if let Step::Headers { mut new, .. } =
+                        mem::replace(&mut join.step, Step::Choose)
+                        && new.sync.count() > 0
+                    {
+                        new.is_mixed = true;
+                        join.partial = Some(new);
+                        // Someone else may come soon.
+                        join.since = now_ms;
+                    }
                 }
                 Step::Sample { .. } => break,
                 Step::Fetch(fetch) => {
@@ -298,18 +321,24 @@ impl<P: KeyedPow> Hub<P> {
         Ok(())
     }
 
-    /// Takes a new chain from a node, starting with genesis.
+    /// Takes a new chain from a node, starting with genesis or with what another
+    /// one has sent before it was gone.
     fn fetch_headers(
         &mut self,
         join: &mut Join,
         peer: PeerId,
         now_ms: u64,
     ) -> Result<(), StorageError> {
-        let place = join.best.as_ref().map_or(0, |best| 1 - best.place);
-        let files = self.files.as_mut().expect("a first sync needs them");
-        let sync = files.create(place)?;
-        self.send(peer, Message::GetHeaders { known: landmarks(&sync) }, now_ms);
-        let new = Candidate { sync, place, can_start: false, is_finished: false };
+        let new = match join.partial.take() {
+            Some(partial) => partial,
+            None => {
+                let place = join.best.as_ref().map_or(0, |best| 1 - best.place);
+                let files = self.files.as_mut().expect("a first sync needs them");
+                let sync = files.create(place)?;
+                Candidate { sync, place, can_start: false, is_finished: false, is_mixed: false }
+            }
+        };
+        self.send(peer, Message::GetHeaders { known: landmarks(&new.sync) }, now_ms);
         join.step = Step::Headers { peer, since: now_ms, new };
         Ok(())
     }
@@ -381,11 +410,20 @@ impl<P: KeyedPow> Hub<P> {
                     self.expel(id, Reason::Unreadable);
                     return Ok(());
                 }
+                // It is on another chain than the one who sent the first part.
+                if new.is_mixed && dag.position(&after) < dag.position(&dag.final_block()) {
+                    drop(new);
+                    return self.fetch_headers(join, id, now_ms);
+                }
                 let more = match new.sync.add_headers(headers, now_ms) {
                     Ok(()) => more,
                     Err(FirstSyncError::Storage(error)) => return Err(error),
                     // The clocks differ a little. What came before is good.
                     Err(FirstSyncError::Header(HeaderError::TooNew)) => false,
+                    Err(_) if new.is_mixed => {
+                        drop(new);
+                        return self.fetch_headers(join, id, now_ms);
+                    }
                     Err(error) => {
                         if !matches!(&error, FirstSyncError::Header(error) if is_innocent(error)) {
                             self.expel(id, Reason::BadBlock);
@@ -396,6 +434,10 @@ impl<P: KeyedPow> Hub<P> {
                 let dag = new.sync.headers().dag();
                 let position = dag.position(&dag.selected_tip()).unwrap_or(0);
                 if new.sync.count() > HEADERS_PER_POSITION * position + SPARE_HEADERS {
+                    if new.is_mixed {
+                        drop(new);
+                        return self.fetch_headers(join, id, now_ms);
+                    }
                     self.expel(id, Reason::BadBlock);
                 } else if more {
                     self.send(id, Message::GetHeaders { known: landmarks(&new.sync) }, now_ms);
@@ -414,13 +456,18 @@ impl<P: KeyedPow> Hub<P> {
     /// Checks a few more mining hashes of the sample.
     pub(super) fn check_sample(&mut self) {
         let Some(join) = &mut self.join else { return };
-        let Step::Sample { peer, left, .. } = &mut join.step else { return };
-        let peer = *peer;
+        let Step::Sample { peer, new, left } = &mut join.step else { return };
+        let (peer, is_mixed) = (*peer, new.is_mixed);
         // Those with the same key come together, so only few keys are needed.
         let part = left.split_off(left.len().saturating_sub(CHECK_AT_ONCE));
         if !part.iter().all(|(key, header)| states_true_hash(header, key, &self.pow)) {
             join.step = Step::Choose;
-            self.expel(peer, Reason::BadBlock);
+            if is_mixed {
+                // It gets the chance to send all of them itself.
+                join.consulted.remove(&peer);
+            } else {
+                self.expel(peer, Reason::BadBlock);
+            }
         } else if left.is_empty()
             && let Step::Sample { mut new, .. } = mem::replace(&mut join.step, Step::Choose)
             && join.best.as_ref().is_none_or(|best| new.sync.work() > best.sync.work())
