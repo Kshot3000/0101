@@ -380,6 +380,11 @@ impl<P: KeyedPow> Hub<P> {
         self.go_on(now_ms)
     }
 
+    /// Saves the blocks that came since the last time.
+    pub fn save(&mut self) -> Result<(), StorageError> {
+        self.chain.save()
+    }
+
     /// Prepares a block to mine. Only the nonce and the mining hash are missing.
     pub fn next_block(&self, coinbase: Coinbase, now_ms: u64) -> Result<Block, StorageError> {
         let headers = self.chain.headers();

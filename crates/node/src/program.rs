@@ -72,6 +72,9 @@ const FIRST_AT_START: usize = 3;
 const MAX_ADDRESSES_OF_FIRST: usize = 2;
 /// How often to test an unknown address and to save the address book.
 const EXPLORE: Duration = Duration::from_secs(60);
+/// How often new blocks are saved. If the power fails, those since then are
+/// fetched again from others.
+const SAVE: Duration = Duration::from_secs(10);
 /// How often to print where the node stands.
 const REPORT: Duration = Duration::from_secs(60);
 
@@ -114,6 +117,7 @@ impl Files {
     fn open(&self) -> Result<Chain, StorageError> {
         let mut chain = Chain::open(self.folder.join(CHAIN_FILE), self.genesis.clone())?;
         chain.keep_signatures(self.keep_signatures);
+        chain.save_later();
         Ok(chain)
     }
 
@@ -446,6 +450,7 @@ impl<P: Pow> Node<P> {
         let mut look = Timer::new(LOOK);
         let mut explore = Timer::new(EXPLORE);
         let mut report = Timer::new(REPORT);
+        let mut save = Timer::new(SAVE);
         while !self.stop {
             match self.events.recv_timeout(tick.left()) {
                 Ok(event) => self.handle(event)?,
@@ -466,6 +471,9 @@ impl<P: Pow> Node<P> {
             if explore.is_due() {
                 self.explore();
                 self.save_book();
+            }
+            if save.is_due() {
+                self.hub.save()?;
             }
             if report.is_due() {
                 let progress = match self.hub.joining() {
