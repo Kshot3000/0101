@@ -16,7 +16,7 @@ name = "zero1"
 path = "src/main.rs"
 
 [dependencies]
-eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "wayland", "x11"] }
+eframe = { version = "0.38.1", default-features = false, features = ["clipboard", "wayland", "x11"] }
 zero1-consensus = { version = "0.1.0", path = "../consensus" }
 zero1-core = { version = "0.1.0", path = "../core" }
 zero1-miner = { version = "0.1.0", path = "../miner" }
@@ -33,8 +33,11 @@ wgpu = { version = "30.0", default-features = false, features = ["dx12", "std", 
 [target.'cfg(not(windows))'.dependencies]
 eframe = { version = "0.38.1", default-features = false, features = ["glow"] }
 
-# Only to say why the window cannot open.
+# Screen readers can read the window. On Linux this would need a library with a known
+# hole (RUSTSEC-2026-0724), until there is an eframe with a newer one. "rfd" only
+# says why the window cannot open.
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["accesskit"] }
 rfd = { version = "0.17.2", default-features = false }
 
 [dev-dependencies]
