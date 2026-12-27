@@ -130,6 +130,7 @@ fn people_can_pay_each_other() {
         listen: None,
         control_port: 0,
         connect: vec![],
+        first_nodes: Vec::new(),
         keep_signatures: None,
         verbose: false,
     };

@@ -5,8 +5,8 @@ use std::{env, net::SocketAddr, path::PathBuf, process::ExitCode};
 use zero1_consensus::genesis::Genesis;
 use zero1_core::network::Network;
 use zero1_node::{
-    Config, KEEP_SIGNATURES, MiningKeys, Node, control::Client, network_option, node_folder,
-    start_time,
+    Config, KEEP_SIGNATURES, MiningKeys, Node, control::Client, first_nodes, network_option,
+    node_folder, start_time,
 };
 
 const HELP: &str = "\
@@ -137,6 +137,8 @@ fn run(mut arguments: impl Iterator<Item = String>) -> Result<(), Error> {
                 listen,
                 control_port,
                 connect,
+                // A rehearsal has none.
+                first_nodes: if start.is_none() { first_nodes(network) } else { Vec::new() },
                 keep_signatures,
                 verbose: true,
             };

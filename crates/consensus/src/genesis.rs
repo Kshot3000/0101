@@ -54,6 +54,8 @@ pub enum GenesisError {
     NotReady,
     #[error("the note is too long")]
     NoteTooLong,
+    #[error("the start time makes no sense")]
+    TooLate,
 }
 
 /// The start of a network. Nodes with the same genesis id are on the same one.
@@ -69,6 +71,10 @@ impl Genesis {
     /// Always gives the same block for the same network, time and note.
     pub fn new(network: Network, start_ms: u64, note: &str) -> Result<Self, GenesisError> {
         let difficulty = difficulty(network).ok_or(GenesisError::NotReady)?;
+        // Leaves room to add to it.
+        if start_ms > u64::MAX / 2 {
+            return Err(GenesisError::TooLate);
+        }
         let extra = format!("0101 {}: {note}", network.name()).into_bytes();
         if extra.len() > MAX_EXTRA_BYTES {
             return Err(GenesisError::NoteTooLong);

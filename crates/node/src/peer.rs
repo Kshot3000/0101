@@ -33,6 +33,9 @@ pub struct Greeting {
     pub name: u64,
     /// Where it takes connections, or 0 if it does not.
     pub port: u16,
+    /// Whether it has no place left. It then ends the connection, but the nodes
+    /// that it names can help.
+    pub is_full: bool,
     /// Other nodes that it has reached itself.
     pub nodes: Vec<SocketAddr>,
 }
@@ -61,6 +64,7 @@ impl Encode for Greeting {
     fn encode(&self, out: &mut Vec<u8>) {
         self.name.encode(out);
         self.port.encode(out);
+        u8::from(self.is_full).encode(out);
         let nodes: Vec<_> = self.nodes.iter().copied().map(Address).collect();
         encode_list(&nodes, out);
     }
@@ -69,8 +73,14 @@ impl Encode for Greeting {
 impl Decode for Greeting {
     fn decode(input: &mut Reader<'_>) -> Result<Self, DecodeError> {
         let (name, port) = <(u64, u16)>::decode(input)?;
+        let is_full = match u8::decode(input)? {
+            0 => false,
+            1 => true,
+            _ => return Err(DecodeError::Invalid("a yes or no is neither")),
+        };
         let nodes = input.list::<Address>(MAX_NODES)?;
-        Ok(Self { name, port, nodes: nodes.into_iter().map(|node| node.0).collect() })
+        let nodes = nodes.into_iter().map(|node| node.0).collect();
+        Ok(Self { name, port, is_full, nodes })
     }
 }
 
@@ -262,7 +272,7 @@ mod tests {
 
     fn greeting(name: u64) -> Greeting {
         let nodes = vec!["1.2.3.4:5".parse().unwrap(), "[2001:db8::1]:65535".parse().unwrap()];
-        Greeting { name, port: 7, nodes }
+        Greeting { name, port: 7, is_full: name == 2, nodes }
     }
 
     fn pair() -> (TcpStream, TcpStream) {

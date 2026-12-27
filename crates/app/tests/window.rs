@@ -179,6 +179,7 @@ fn people_can_do_everything() {
         listen: None,
         control_port: 0,
         connect: Vec::new(),
+        first_nodes: Vec::new(),
         keep_signatures: None,
         verbose: false,
     };

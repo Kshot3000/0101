@@ -110,6 +110,7 @@ fn every_start_is_its_own_network() {
         assert!(!ids[..i].contains(id));
     }
     assert_eq!(new(Network::Main, START, ""), Err(GenesisError::NotReady));
+    assert_eq!(new(Network::Local, u64::MAX - 1, ""), Err(GenesisError::TooLate));
     assert!(new(Network::Test, START, &"x".repeat(117)).is_ok());
     assert_eq!(new(Network::Test, START, &"x".repeat(118)), Err(GenesisError::NoteTooLong));
 }
