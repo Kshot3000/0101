@@ -330,19 +330,33 @@ const gap = rnd => -Math.log(1 - rnd());
 - [x] Freeze the header format: a quick check of the mining work before the slow one, and a hash of the unspent coins for new nodes
 - [x] Genesis blocks for the local and test networks. The test network's own is made when its start is announced
 ## 2. Local network
-- [ ] Block and state storage on disk that survives a crash, updating the hash of the unspent coins without rereading them all
-- [ ] Pool of waiting payments, with fee rules
-- [ ] Encrypted connections between nodes using ML-KEM-1024
-- [ ] Sharing blocks and payments, and catching up after being offline
-- [ ] Node program with a local control interface
-- [ ] Simulated attacks: withheld blocks, network splits, floods of junk, false difficulty
+- [x] Block and state storage on disk that survives a crash, updating the hash of the unspent coins without rereading them all
+- [x] Limit how many new coins a block can create, so that a flood of tiny payments cannot overwhelm home computers
+- [x] Pool of waiting payments, with fee rules
+- [x] Encrypted connections between nodes using ML-KEM-1024
+- [x] Sharing blocks and payments, and catching up after being offline
+- [x] Node program with a local control interface
+- [x] Keep only recent block headers in memory, so that memory use does not grow with the chain
+- [x] Simulated attacks: withheld blocks, network splits, floods of junk, false difficulty
 ## 3. Wallet and miner
-- [ ] Wallet: backup phrase, sending, receiving, balance
-- [ ] Miner program
-- [ ] Windows, macOS and Linux builds
-- [ ] Discarding old signatures to save disk space
-- [ ] Faster first sync: download the unspent coins, quick-check all headers and fully check a random sample
-## 4. Needs Kshot
+- [x] Wallet: backup phrase, sending, receiving, balance
+- [x] Miner program
+- [x] Windows, macOS and Linux builds, tried out on every change. None are published yet
+- [x] One program with a window that runs the node, the wallet and the miner, for people who do not use a terminal
+- [x] Discarding old signatures to save disk space
+- [x] Groundwork for a faster first sync: every node can offer the unspent coins as they were at a recent block, and a new one can check them and all headers without replaying payments
+- [x] Faster first sync between nodes: compare the chains of several nodes, then download headers and coins
+- [x] Discard old signatures by default. New nodes no longer need old blocks, so they are not sent without signatures either
+## 4. Getting ready for a public test network
+None of this starts one. Its coins will have no value.
+- [ ] A test network setting for the node, the wallet and the miner, with files of its own. Until the start is announced, they say so instead of running
+- [ ] Finding the first nodes without typing an address: a built-in list, tried only when no other node is known
+- [ ] Taking connections at home: ask the router to let them in, and make room for new nodes when all places are taken
+- [ ] The test network in the program with a window: join others, share blocks, and show how far the first sync is
+- [ ] Dress rehearsal on one computer: many real nodes with the delays and bandwidth of home connections, and full blocks for hours
+- [ ] Guide and settings for running one of the first nodes on a rented server
+- [ ] Guide for people who want to join, ready to publish with the announcement
+## 5. Needs Kshot
 - [ ] Public testnet: hosting, start time and announcement
 - [ ] Independent security audit
 - [ ] Legal advice, then launch`;

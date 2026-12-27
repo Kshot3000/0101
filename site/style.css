@@ -119,7 +119,7 @@ input[type=range]::-moz-range-thumb{width:22px;height:22px;border:4px solid var(
 .figs dd{font-size:clamp(30px,3.4vw,44px);line-height:1.1;font-weight:800;color:var(--lemon);font-variant-numeric:tabular-nums}
 
 /* Roadmap, risks, code */
-.road{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:32px}
+.road{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:32px}
 .road h3{padding-bottom:12px}
 .meter{display:flex;gap:4px;margin-bottom:16px}.meter i{flex:1;height:30px;border:2px solid var(--ink);border-radius:3px}.meter i.y{background:var(--tomato)}
 .road ul{list-style:none;margin:0;padding:0;font-size:16px;line-height:1.4}
