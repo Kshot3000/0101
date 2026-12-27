@@ -43,6 +43,7 @@ use crate::{
     incoming::{MIN_STAY, Places},
     keys::Pow,
     message::Message,
+    partners::{self, Introductions, LONG, MAX_PARTNERS, Search},
     peer::{Connection, Flow, Greeting, MAX_NODES, greet, lock},
     router::{Home, Opening, RouterError},
 };
@@ -183,6 +184,9 @@ pub struct Config {
     /// Whether to list this node in that book, once others can call it. This shows
     /// everyone the address of its home, so only the owner can decide it.
     pub is_public: bool,
+    /// Whether to connect directly to other homes that take no calls either. Both then
+    /// learn each other's address. Only for nodes that don't `listen`.
+    pub is_direct: bool,
     /// Discards signatures of blocks that are more than this many positions, so
     /// about this many seconds, behind the tip. With `None`, the node keeps all.
     /// It then also fetches and checks all blocks since the start, which takes
@@ -232,10 +236,21 @@ pub fn start_time(folder: &Path, asked: Option<u64>) -> io::Result<u64> {
     }
 }
 
+/// How a connection came about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Side {
+    /// We chose the other node.
+    Called,
+    /// It chose us.
+    Caller,
+    /// Another node brought us together, see [`partners`].
+    Partner,
+}
+
 enum Event {
     Connected {
         node: SocketAddr,
-        we_called: bool,
+        side: Side,
         greeting: Greeting,
         flow: Arc<Flow>,
         id: PeerId,
@@ -245,6 +260,8 @@ enum Event {
         node: SocketAddr,
         name: Option<u64>,
     },
+    /// Two nodes that were to call each other did not meet.
+    Missed(SocketAddr),
     /// A node has no place for us.
     Full(SocketAddr, Greeting),
     /// Where one of the first nodes is.
@@ -268,6 +285,8 @@ struct Shared {
     is_open: AtomicBool,
     /// Whether someone from outside has called, which proves that it is possible.
     was_called: AtomicBool,
+    /// Whether this node looks for partners.
+    is_direct: bool,
     next_id: AtomicU64,
     stopped: Arc<AtomicBool>,
     book: Mutex<Book>,
@@ -280,7 +299,11 @@ struct Peer {
     /// Where it can be reached, if it takes connections, or else where it
     /// called from.
     node: SocketAddr,
-    we_called: bool,
+    side: Side,
+    takes_calls: bool,
+    since: Instant,
+    /// Whether a partner has stayed for [`LONG`].
+    has_stayed: bool,
     name: u64,
     flow: Arc<Flow>,
     questions: VecDeque<Message>,
@@ -297,6 +320,10 @@ pub struct Node<P> {
     peers: BTreeMap<PeerId, Peer>,
     /// Nodes that are being called right now.
     calling: HashSet<SocketAddr>,
+    /// Partners that we are trying to meet right now.
+    meeting: HashSet<SocketAddr>,
+    search: Search,
+    introductions: Introductions,
     /// When a node that takes our calls was last connected.
     alone_since: Instant,
     /// Which of the first nodes to ask next, and not before when.
@@ -367,6 +394,7 @@ impl<P: Pow> Node<P> {
             router: Mutex::default(),
             is_open: AtomicBool::new(!config.ask_router),
             was_called: AtomicBool::new(false),
+            is_direct: config.is_direct && config.listen.is_none(),
             next_id: AtomicU64::new(0),
             stopped: Arc::default(),
             book: Mutex::new(book),
@@ -427,6 +455,9 @@ impl<P: Pow> Node<P> {
             pow,
             peers,
             calling,
+            meeting: HashSet::new(),
+            search: Search::new(Instant::now()),
+            introductions: Introductions::default(),
             alone_since: Instant::now(),
             next_first,
             first_pause: Instant::now(),
@@ -472,6 +503,7 @@ impl<P: Pow> Node<P> {
             }
             if look.is_due() {
                 self.call_nodes();
+                self.seek_partners();
                 self.ask_first_node();
                 self.visit_directory();
                 self.prepare_key();
@@ -505,9 +537,16 @@ impl<P: Pow> Node<P> {
 
     fn handle(&mut self, event: Event) -> Result<(), StorageError> {
         match event {
-            Event::Connected { node, we_called, greeting, flow, id } => {
-                self.calling.remove(&node);
-                self.welcome(node, we_called, greeting, flow, id)?;
+            Event::Connected { node, side, greeting, flow, id } => {
+                match side {
+                    Side::Called => self.calling.remove(&node),
+                    Side::Partner => self.meeting.remove(&node),
+                    Side::Caller => false,
+                };
+                self.welcome(node, side, greeting, flow, id)?;
+            }
+            Event::Missed(node) => {
+                self.meeting.remove(&node);
             }
             Event::Tried { node, name } => {
                 self.calling.remove(&node);
@@ -578,6 +617,11 @@ impl<P: Pow> Node<P> {
                     None => {
                         self.hub.receive(id, &data, now_ms())?;
                         self.carry_out();
+                        match Message::about_partners(&data) {
+                            Some(Message::GetPartner) => self.introduce(id),
+                            Some(Message::Partner { node, name }) => self.meet(id, node, name),
+                            _ => {}
+                        }
                     }
                 }
                 if let Some(peer) = self.peers.get(&id) {
@@ -600,15 +644,17 @@ impl<P: Pow> Node<P> {
     fn welcome(
         &mut self,
         node: SocketAddr,
-        we_called: bool,
+        side: Side,
         greeting: Greeting,
         flow: Arc<Flow>,
         id: PeerId,
     ) -> Result<(), StorageError> {
-        let node = if we_called || greeting.port == 0 {
-            node
-        } else {
+        let we_called = side == Side::Called;
+        let takes_calls = we_called || greeting.port != 0;
+        let node = if side == Side::Caller && takes_calls {
             SocketAddr::new(node.ip(), greeting.port)
+        } else {
+            node
         };
         {
             let mut book = lock(&self.shared.book);
@@ -619,7 +665,7 @@ impl<P: Pow> Node<P> {
             }
             if we_called {
                 book.worked(node, now_ms());
-            } else if greeting.port != 0 {
+            } else if side == Side::Caller && takes_calls {
                 book.suggest(node);
             }
             book.suggest_all(&greeting.nodes, node.ip(), we_called);
@@ -631,16 +677,26 @@ impl<P: Pow> Node<P> {
         let twin = self.peers.iter().find(|(_, peer)| is_same(peer));
         if let Some((twin, peer)) = twin.map(|(id, peer)| (*id, peer)) {
             let ours_wins = self.shared.name < greeting.name;
-            if peer.we_called == we_called || we_called != ours_wins {
+            if (peer.side == Side::Called) == we_called || we_called != ours_wins {
                 flow.close();
                 return Ok(());
             }
             self.end(twin, "it is connected twice")?;
         }
 
-        self.say(&format!("connected to {node}"));
+        let directly = if side == Side::Partner { " directly" } else { "" };
+        self.say(&format!("connected{directly} to {node}"));
         let questions = VecDeque::new();
-        let peer = Peer { node, we_called, name: greeting.name, flow, questions };
+        let peer = Peer {
+            node,
+            side,
+            takes_calls,
+            since: Instant::now(),
+            has_stayed: false,
+            name: greeting.name,
+            flow,
+            questions,
+        };
         // From now on, its messages can be read.
         peer.flow.set_handled();
         self.peers.insert(id, peer);
@@ -661,6 +717,7 @@ impl<P: Pow> Node<P> {
     fn drop_peer(&mut self, id: PeerId, reason: &str) -> bool {
         let Some(peer) = self.peers.remove(&id) else { return false };
         peer.flow.close();
+        self.introductions.forget(id);
         self.say(&format!("disconnected from {}: {reason}", peer.node));
         true
     }
@@ -719,7 +776,7 @@ impl<P: Pow> Node<P> {
 
     fn call_nodes(&mut self) {
         let mut busy = self.busy_nodes();
-        let called = self.peers.values().filter(|peer| peer.we_called);
+        let called = self.peers.values().filter(|peer| peer.side == Side::Called);
         let mut groups: HashSet<Group> =
             called.clone().filter_map(|peer| group(peer.node.ip())).collect();
         groups.extend(self.calling.iter().filter_map(|node| group(node.ip())));
@@ -734,11 +791,89 @@ impl<P: Pow> Node<P> {
         }
     }
 
+    /// Asks one of the nodes that we called to name a partner, if there are too few.
+    fn seek_partners(&mut self) {
+        let now = Instant::now();
+        let mut count = self.meeting.len();
+        for peer in self.peers.values_mut().filter(|peer| peer.side == Side::Partner) {
+            count += 1;
+            if !peer.has_stayed && now - peer.since >= LONG {
+                peer.has_stayed = true;
+                self.search.stayed();
+            }
+        }
+        // During a first sync, this node has nothing to pass on.
+        if !self.shared.is_direct || count >= MAX_PARTNERS || self.hub.joining().is_some() {
+            return;
+        }
+        let called = self.peers.iter().filter(|(_, peer)| peer.side == Side::Called);
+        let called: Vec<_> = called.map(|(id, _)| *id).collect();
+        if let Some(id) = self.search.whom_to_ask(&called, now) {
+            self.peers[&id].flow.push(Message::GetPartner.to_bytes());
+        }
+    }
+
+    /// Brings a node that wants a partner together with another one.
+    fn introduce(&mut self, id: PeerId) {
+        let Some(peer) = self.peers.get(&id) else { return };
+        if peer.side != Side::Caller || peer.takes_calls {
+            return;
+        }
+        let is_local = self.config.genesis.network() == Network::Local;
+        let (node, name, now) = (peer.node, peer.name, Instant::now());
+        let other = self.introductions.ask(id, node, name, is_local, now);
+        let Some(other) = other.and_then(|other| self.peers.get(&other)) else { return };
+        peer.flow.push(Message::Partner { node: other.node, name: other.name }.to_bytes());
+        other.flow.push(Message::Partner { node, name }.to_bytes());
+    }
+
+    /// Calls the partner that a node has named, while that one calls us.
+    fn meet(&mut self, id: PeerId, node: SocketAddr, name: u64) {
+        if !self.search.was_asked(id, Instant::now()) {
+            return;
+        }
+        let node = canonical(node);
+        let place = group(node.ip());
+        let is_local = self.config.genesis.network() == Network::Local;
+        let partners = || self.peers.values().filter(|peer| peer.side == Side::Partner);
+        if partners().count() + self.meeting.len() >= MAX_PARTNERS {
+            return;
+        }
+        let is_near = partners().any(|peer| group(peer.node.ip()) == place);
+        // Whoever named it could be lying.
+        let is_suspicious = node.port() == 0 || !is_local && (place.is_none() || is_near);
+        let is_known = name == self.shared.name
+            || self.peers.values().any(|peer| peer.name == name)
+            || self.meeting.contains(&node);
+        if is_suspicious || is_known {
+            return;
+        }
+        let Ok(from) = self.peers[&id].flow.local_address() else { return };
+        self.meeting.insert(node);
+        let shared = self.shared.clone();
+        thread::spawn(move || {
+            let first = shared.name < name;
+            let connection = partners::meet(from, node, first)
+                .map_err(Into::into)
+                .and_then(|stream| greet(stream, first, &shared.genesis, &shared.greeting(false)));
+            match connection {
+                Ok(connection) if connection.greeting.name == name => {
+                    shared.converse(node, Side::Partner, connection);
+                }
+                Ok(connection) => {
+                    connection.flow.close();
+                    shared.tell(Event::Missed(node));
+                }
+                Err(_) => shared.tell(Event::Missed(node)),
+            }
+        });
+    }
+
     /// Calls some of the first nodes if this node is new, or the next one if no
     /// other can be reached.
     fn ask_first_node(&mut self) {
         let now = Instant::now();
-        if self.peers.values().any(|peer| peer.we_called) {
+        if self.peers.values().any(|peer| peer.side == Side::Called) {
             self.alone_since = now;
         }
         for _ in 0..std::mem::take(&mut self.first_at_start) {
@@ -820,7 +955,11 @@ impl<P: Pow> Node<P> {
         self.calling.insert(node);
         let shared = self.shared.clone();
         thread::spawn(move || {
-            let stream = TcpStream::connect_timeout(&node, CONNECT_TIME);
+            let stream = if shared.is_direct {
+                partners::call(node, CONNECT_TIME)
+            } else {
+                TcpStream::connect_timeout(&node, CONNECT_TIME)
+            };
             let connection = stream
                 .map_err(Into::into)
                 .and_then(|stream| greet(stream, true, &shared.genesis, &shared.greeting(false)));
@@ -833,7 +972,7 @@ impl<P: Pow> Node<P> {
                     connection.flow.close();
                     shared.tell(Event::Full(node, connection.greeting));
                 }
-                Ok(connection) => shared.converse(node, true, connection),
+                Ok(connection) => shared.converse(node, Side::Called, connection),
                 Err(_) => shared.tell(Event::Tried { node, name: None }),
             }
         });
@@ -988,7 +1127,11 @@ impl<P: Pow> Node<P> {
             peers: self
                 .peers
                 .values()
-                .map(|peer| PeerStatus { node: peer.node, outgoing: peer.we_called })
+                .map(|peer| PeerStatus {
+                    node: peer.node,
+                    outgoing: peer.side == Side::Called,
+                    is_direct: peer.side == Side::Partner,
+                })
                 .collect(),
             known_nodes: lock(&self.shared.book).len() as u64,
         })
@@ -1098,7 +1241,7 @@ impl Shared {
                             shared.was_called.store(true, Ordering::Relaxed);
                         }
                         place.set_flow(connection.flow.clone());
-                        shared.converse(from, false, connection);
+                        shared.converse(from, Side::Caller, connection);
                     }
                     Err(_) => {}
                 }
@@ -1108,11 +1251,11 @@ impl Shared {
     }
 
     /// Reads what a node says until the connection ends.
-    fn converse(&self, node: SocketAddr, we_called: bool, connection: Connection) {
+    fn converse(&self, node: SocketAddr, side: Side, connection: Connection) {
         let Connection { greeting, flow, mut incoming, outgoing } = connection;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let writer = thread::spawn(move || outgoing.run());
-        self.tell(Event::Connected { node, we_called, greeting, flow: flow.clone(), id });
+        self.tell(Event::Connected { node, side, greeting, flow: flow.clone(), id });
         while !self.stopped.load(Ordering::Relaxed) && flow.wait_handled() {
             let Ok(message) = incoming.next() else { break };
             self.tell(Event::Message(id, message));

@@ -1,6 +1,6 @@
 //! What nodes say to each other.
 
-use std::sync::Arc;
+use std::{net::SocketAddr, sync::Arc};
 
 use zero1_core::{
     block::{Block, BlockHeader, Coinbase, MAX_BLOCK_BYTES, MAX_BLOCK_COINS},
@@ -11,6 +11,8 @@ use zero1_core::{
     validation::MAX_TX_BYTES,
 };
 use zero1_storage::CoinPage;
+
+use crate::peer::Address;
 
 /// How many ids fit in a message.
 pub const MAX_IDS: usize = 2_500;
@@ -97,6 +99,15 @@ pub enum Message {
     /// Answers `GetParts` and `GetCoins` if the node does not know the unspent
     /// outputs as seen from this block.
     NoCoins(Hash256),
+    /// Asks the other node to name one that takes no calls either, and to tell that
+    /// one about us, so that both can call each other.
+    GetPartner,
+    /// Answers `GetPartner`, maybe later: where the other one calls from, and the name
+    /// from its greeting. It gets the same about us at the same moment.
+    Partner {
+        node: SocketAddr,
+        name: u64,
+    },
 }
 
 impl Message {
@@ -115,6 +126,16 @@ impl Message {
             Self::GetPayments(ids) => split(ids, MAX_BLOCK_BYTES / MAX_TX_BYTES, Self::GetPayments),
             other => vec![other],
         })
+    }
+}
+
+impl Message {
+    /// Reads a message that the program around the hub deals with.
+    pub fn about_partners(data: &[u8]) -> Option<Self> {
+        if !matches!(data.first(), Some(21 | 22)) {
+            return None;
+        }
+        Self::from_bytes(data).ok()
     }
 }
 
@@ -142,10 +163,12 @@ impl Encode for Message {
             Self::Coins { .. } => 18,
             Self::NoCoins(_) => 19,
             Self::QuietPayment(_) => 20,
+            Self::GetPartner => 21,
+            Self::Partner { .. } => 22,
         };
         tag.encode(out);
         match self {
-            Self::Ping | Self::GetPool => {}
+            Self::Ping | Self::GetPool | Self::GetPartner => {}
             Self::GetIds { known: ids }
             | Self::GetHeaders { known: ids }
             | Self::GetBlocks(ids)
@@ -188,6 +211,10 @@ impl Encode for Message {
                 block.encode(out);
                 encode_list(&page.coins, out);
                 u8::from(page.more).encode(out);
+            }
+            Self::Partner { node, name } => {
+                Address(*node).encode(out);
+                name.encode(out);
             }
         }
     }
@@ -234,6 +261,8 @@ impl Decode for Message {
             },
             19 => Self::NoCoins(Hash256::decode(input)?),
             20 => Self::QuietPayment(Transaction::decode(input)?),
+            21 => Self::GetPartner,
+            22 => Self::Partner { node: Address::decode(input)?.0, name: u64::decode(input)? },
             _ => return Err(DecodeError::Invalid("message kind")),
         })
     }

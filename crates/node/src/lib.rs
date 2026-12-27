@@ -16,6 +16,7 @@ mod hub;
 mod incoming;
 mod keys;
 mod message;
+mod partners;
 mod peer;
 mod places;
 mod program;

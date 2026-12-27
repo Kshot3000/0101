@@ -83,12 +83,13 @@ impl Running {
             first_nodes: Vec::new(),
             directory: Vec::new(),
             is_public: false,
+            is_direct: false,
             keep_signatures: None,
             verbose: false,
         };
         change(&mut config);
         let node = Node::start(config, FreePow).unwrap();
-        let listen = node.listen().unwrap();
+        let listen = node.listen().unwrap_or(([0, 0, 0, 0], 0).into());
         let thread = thread::spawn(move || node.run());
         let client = Client::open(folder).unwrap();
         Self { folder: folder.to_owned(), listen, thread, client }
@@ -230,7 +231,10 @@ fn volunteers_are_found_without_any_server() {
     wait_for(&mut volunteer.client, "its entry", |status| says(status, "this one is listed too"));
     let mut new = start(2, false, false);
     let status = wait_for(&mut new.client, "a connection", |status| !status.peers.is_empty());
-    assert_eq!(status.peers, [PeerStatus { node: volunteer.listen, outgoing: true }]);
+    assert_eq!(
+        status.peers,
+        [PeerStatus { node: volunteer.listen, outgoing: true, is_direct: false }]
+    );
     assert!(says(&status, "it names 1 addresses"));
     assert_eq!(listed.lock().unwrap()[6..], volunteer.listen.port().to_be_bytes());
     [quiet, volunteer, new].into_iter().for_each(Running::stop);
@@ -499,6 +503,39 @@ fn the_lower_name_decides_which_call_stays() {
         wait_for(&mut node.client, "the end", |s| s.peers.is_empty());
     }
     node.stop();
+}
+
+/// Nodes that take no calls stay together without the one that they called.
+#[test]
+fn homes_connect_to_each_other() {
+    let folders: Vec<_> = (0..4).map(|_| TempDir::new().unwrap()).collect();
+    let start_ms = old_start();
+    let volunteer = Running::start(folders[0].path(), start_ms, &[]);
+    let start = |place: usize, is_direct| {
+        Running::start_as(folders[place].path(), start_ms, |config| {
+            config.listen = None;
+            config.connect = vec![volunteer.listen];
+            config.is_direct = is_direct;
+        })
+    };
+    let mut hidden = start(1, false);
+    let mut homes = [start(2, true), start(3, true)];
+    let directly = |status: &Status| status.peers.iter().filter(|peer| peer.is_direct).count();
+    for home in &mut homes {
+        let status = wait_for(&mut home.client, "a partner", |status| directly(status) == 1);
+        assert_eq!(status.peers.len(), 2);
+        // Partners don't count as nodes that others could call.
+        assert_eq!(status.known_nodes, 1);
+    }
+    assert_eq!(hidden.client.status().unwrap().peers.len(), 1);
+    volunteer.stop();
+    wait_for(&mut hidden.client, "the end", |status| status.peers.is_empty());
+
+    let address = keys().address().to_text(Network::Local);
+    let [a, b] = &mut homes;
+    let block = mine(&mut a.client, &address, 0, &FreePow).header.id().to_string();
+    wait_for(&mut b.client, "the block", |status| status.tip == block);
+    homes.into_iter().chain([hidden]).for_each(Running::stop);
 }
 
 /// Someone asks for blocks without end and never takes them.

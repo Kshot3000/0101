@@ -40,7 +40,7 @@ pub struct Greeting {
     pub nodes: Vec<SocketAddr>,
 }
 
-struct Address(SocketAddr);
+pub struct Address(pub SocketAddr);
 
 impl Encode for Address {
     fn encode(&self, out: &mut Vec<u8>) {
@@ -186,6 +186,11 @@ impl Flow {
             state.queue.push_back(message);
             self.changed.notify_all();
         }
+    }
+
+    /// Where the connection starts on this computer.
+    pub fn local_address(&self) -> io::Result<SocketAddr> {
+        self.stream.local_addr()
     }
 
     /// How many bytes wait to be sent.

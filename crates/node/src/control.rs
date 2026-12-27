@@ -134,6 +134,8 @@ pub struct PeerStatus {
     pub node: SocketAddr,
     /// Whether this node started the connection.
     pub outgoing: bool,
+    /// Whether another node brought both together, because neither takes calls.
+    pub is_direct: bool,
 }
 
 /// A block that only lacks its nonce and mining hash.

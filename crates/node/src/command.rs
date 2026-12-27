@@ -42,6 +42,10 @@ Options:
                       a local network, which only this computer can reach. For
                       the test network, it is \"none\", or 0.0.0.0:10102 for a
                       public node.
+  --direct <yes|no>   Whether a node that takes no calls connects directly to up to
+                      four others like it. Another node brings them together.
+                      This spreads the work of passing on blocks, and each of
+                      them sees your internet address. Default: \"yes\".
   --router <yes|no>   Whether to ask the router at your home to let other nodes
                       in. It opens only the port of the node, and closes it when
                       the node stops, or an hour later. Default: \"yes\" for a
@@ -90,6 +94,7 @@ fn run(program: &str, mut arguments: impl Iterator<Item = String>) -> Result<(),
     let (mut folder, mut start, mut connect) = (None, None, Vec::new());
     let (mut network, mut listen, mut router) = (Network::Local, None, None);
     let (mut is_public, mut is_confined, mut until_closed) = (false, true, false);
+    let mut is_direct = true;
     let (mut control_port, mut keep_signatures) = (0, Some(KEEP_SIGNATURES));
     while let Some(argument) = arguments.next() {
         let mut value = || arguments.next().ok_or(format!("{argument} needs a value"));
@@ -114,6 +119,7 @@ fn run(program: &str, mut arguments: impl Iterator<Item = String>) -> Result<(),
             }
             "--router" => router = Some(yes_or_no(&argument, &value()?)?),
             "--public" => is_public = yes_or_no(&argument, &value()?)?,
+            "--direct" => is_direct = yes_or_no(&argument, &value()?)?,
             "--confine" => is_confined = yes_or_no(&argument, &value()?)?,
             "--until-closed" => until_closed = true,
             "--connect" => connect.push(parse(&value()?, "node")?),
@@ -163,6 +169,7 @@ fn run(program: &str, mut arguments: impl Iterator<Item = String>) -> Result<(),
                 first_nodes: if is_real { first_nodes(network) } else { Vec::new() },
                 directory: if is_real { entrances() } else { Vec::new() },
                 is_public,
+                is_direct,
                 keep_signatures,
                 verbose: true,
             };

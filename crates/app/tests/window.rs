@@ -203,6 +203,7 @@ fn people_can_do_everything() {
         first_nodes: Vec::new(),
         directory: Vec::new(),
         is_public: false,
+        is_direct: false,
         keep_signatures: None,
         verbose: false,
     };
@@ -419,6 +420,7 @@ fn the_window_joins_others() {
         first_nodes: Vec::new(),
         directory: Vec::new(),
         is_public: false,
+        is_direct: false,
         keep_signatures: None,
         verbose: false,
     };
@@ -529,7 +531,10 @@ fn a_first_sync_shows_how_far_it_is() {
         router: Some("no router answered".into()),
         directory: Some("it names 3 addresses".into()),
         is_public: false,
-        peers: vec![PeerStatus { node: ([1, 2, 3, 4], 5).into(), outgoing: true }; 2],
+        peers: vec![
+            PeerStatus { node: ([1, 2, 3, 4], 5).into(), outgoing: true, is_direct: false };
+            2
+        ],
         known_nodes: 2,
     }));
     pretend_node(&folder.path().join("test"), status.clone());
