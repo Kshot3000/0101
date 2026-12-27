@@ -28,6 +28,10 @@ impl Network {
         }
     }
 
+    pub fn from_name(name: &str) -> Option<Self> {
+        [Self::Main, Self::Test, Self::Local].into_iter().find(|network| network.name() == name)
+    }
+
     /// The first letters of every address on this network.
     pub const fn address_prefix(self) -> &'static str {
         match self {

@@ -45,7 +45,7 @@ The sections below do the same in a terminal. Both use the same files, so you ca
 
 ## Run a local network
 
-There is no public network yet. You can run a private one to try things out:
+There is no public network yet. A public test network, whose coins will have no value, is being prepared. The node, the wallet and the miner already have a setting for it, `--network test`, but it has not started. You can run a private one to try things out:
 
 ```sh
 cargo run --release -p zero1-node

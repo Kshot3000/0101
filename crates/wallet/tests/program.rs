@@ -61,6 +61,31 @@ fn word_after<'a>(text: &'a str, before: &str) -> &'a str {
     rest.split_whitespace().next().unwrap()
 }
 
+/// Without any options about files, each network has a wallet of its own.
+#[test]
+fn every_network_has_its_own_wallet() {
+    let home = TempDir::new().unwrap();
+    let run = |words: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_zero1-wallet"));
+        command.env("HOME", home.path()).env("USERPROFILE", home.path());
+        let mut child =
+            command.args(words).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        child.stdin.take().unwrap().write_all(b"\n").unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{words:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    assert!(word_after(&run(&["create"]), "first address: ").starts_with("lzo1"));
+    let test = run(&["create", "--network", "test"]);
+    assert!(word_after(&test, "first address: ").starts_with("tzo1"));
+    assert!(run(&["receive", "--network", "test"]).starts_with("tzo1"));
+    assert!(run(&["receive"]).starts_with("lzo1"));
+    let folder = home.path().join(".0101");
+    for name in ["local-wallet.json", "test-wallet.json"] {
+        assert!(folder.join(name).exists(), "{name}");
+    }
+}
+
 #[test]
 fn people_can_pay_each_other() {
     let folder = TempDir::new().unwrap();
