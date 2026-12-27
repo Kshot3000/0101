@@ -78,7 +78,7 @@ const REPORT: Duration = Duration::from_secs(60);
 /// How often to visit the public address book. It forgets a node after about half
 /// an hour.
 const VISIT: Duration = Duration::from_secs(15 * 60);
-/// How often if this node has reached no other.
+/// How often if this node has reached no other, or could not be listed.
 const VISIT_ALONE: Duration = Duration::from_secs(2 * 60);
 
 /// How often to ask the router again to let others in. It forgets after an hour,
@@ -524,6 +524,11 @@ impl<P: Pow> Node<P> {
             }
             Event::Visited(directory, result) => {
                 self.directory = Some(directory);
+                let is_listed = result.as_ref().is_ok_and(|findings| findings.listed > 0);
+                if self.listed_port.is_some() && !is_listed {
+                    // The book would forget this node before the next visit.
+                    self.next_visit = self.next_visit.min(Instant::now() + VISIT_ALONE);
+                }
                 let text = match result {
                     Ok(Findings { answered: false, .. }) => "nobody there answered".into(),
                     Ok(Findings { nodes, listed, .. }) => {

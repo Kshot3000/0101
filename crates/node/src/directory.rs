@@ -72,7 +72,8 @@ fn entry(genesis: &Hash256) -> Number {
 pub struct Directory {
     entrances: Vec<String>,
     entry: Number,
-    /// Computers that answered the last time, in case the entrances are gone.
+    /// Computers that answered the last time someone did, in case the entrances
+    /// are gone.
     known: Vec<Computer>,
     /// Whether computers at home can take part, which is of use only in tests.
     private: bool,
@@ -106,7 +107,7 @@ impl Directory {
     /// at the address that others see. This takes a few seconds.
     pub fn visit(&mut self, port: Option<u16>) -> io::Result<Findings> {
         let mut search = Search::new(self.private);
-        self.known.drain(..).for_each(|computer| search.suggest(computer));
+        self.known.iter().cloned().for_each(|computer| search.suggest(computer));
         for name in &self.entrances {
             // Some may no longer exist.
             for at in name.to_socket_addrs().into_iter().flatten() {
@@ -142,7 +143,10 @@ impl Directory {
 
         let answered = !search.answered.is_empty();
         let mut findings = Findings { answered, nodes: take_turns(&named), listed: 0 };
-        self.known = search.answered.clone();
+        // While this computer is offline, nobody answers.
+        if answered {
+            self.known = search.answered.clone();
+        }
         if let Some(port) = port {
             // Whatever still arrives for the first one came too late.
             let mut talk = Talk::new()?;
@@ -607,6 +611,13 @@ mod tests {
         // The second visit works without the entrances.
         first.entrances.clear();
         assert_eq!(first.visit(None).unwrap().nodes.len(), 2);
+
+        // While nobody answers, it does not forget whom to ask.
+        let nobody = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let SocketAddr::V4(at) = nobody.local_addr().unwrap() else { unreachable!() };
+        first.known = vec![Computer { at, distance: None, token: Vec::new() }];
+        assert!(!first.visit(None).unwrap().answered);
+        assert_eq!(first.known.len(), 1);
     }
 
     #[test]
