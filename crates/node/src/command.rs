@@ -179,10 +179,12 @@ fn run(program: &str, mut arguments: impl Iterator<Item = String>) -> Result<(),
             } else {
                 "none"
             };
-            let node = Node::start(config, MiningKeys::default())?;
+            // On Windows, a program that ends before it prints anything may get a second
+            // start with fewer limits. So this comes before it talks to strangers.
             let name = network.name();
             println!("0101 node on the {name} network that started at {start_ms}");
             println!("files: {}", folder.display());
+            let node = Node::start(config, MiningKeys::default())?;
             println!("limits for this program: {limits}");
             if until_closed {
                 let folder = folder.clone();
