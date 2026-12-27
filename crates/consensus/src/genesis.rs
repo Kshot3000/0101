@@ -32,6 +32,10 @@ struct Difficulty {
     lowest: u64,
 }
 
+/// The start of the public test network and its note, once they are announced.
+/// Afterwards, changing them would make another network.
+const TEST_NETWORK: Option<(u64, &str)> = None;
+
 /// `None` for the main network, whose settings follow from the test network.
 const fn difficulty(network: Network) -> Option<Difficulty> {
     match network {
@@ -91,6 +95,12 @@ impl Genesis {
             easiest: target_for(difficulty.lowest),
             depths: Depths::default(),
         })
+    }
+
+    /// The public test network, once its start is announced.
+    pub fn test_network() -> Option<Self> {
+        let (start_ms, note) = TEST_NETWORK?;
+        Some(Self::new(Network::Test, start_ms, note).expect("the note is short enough"))
     }
 
     /// Uses other limits than the real networks, so that tests need fewer

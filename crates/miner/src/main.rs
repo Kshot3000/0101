@@ -13,9 +13,11 @@ use zero1_core::{
     address::Address,
     block::{BLOCK_VERSION, Block, BlockHeader, Coinbase},
     hash::Hash256,
+    network::Network,
     pow::CompactTarget,
 };
 use zero1_miner::{Crew, Event, Memory, Miner, Mode, Settings, cores, duration};
+use zero1_node::{network_option, node_folder};
 
 const HELP: &str = "\
 Mines 0101 coins with the processor of this computer. There is no public
@@ -37,8 +39,10 @@ Options:
   --fast               Use 2.1 GB even if that much does not seem to be free.
   --alone              Mine even if the node has no connections or is behind.
                        Only the first node of a new network needs this.
-  --node <path>        The folder of the node. Default: .0101/local in your home
-                       folder.
+  --network <name>     \"local\", which is the default, or \"test\" for the public
+                       test network, which has not started yet.
+  --node <path>        The folder of the node. Default: .0101/local or .0101/test
+                       in your home folder.
 
 Mining gives way to other programs, so the computer stays usable. Press Ctrl+C
 to stop at any time. Nothing gets lost.";
@@ -62,7 +66,7 @@ type Error = Box<dyn std::error::Error>;
 
 fn run(mut arguments: impl Iterator<Item = String>) -> Result<(), Error> {
     let (mut address, mut threads, mut mode, mut node) = (None, None, None, None);
-    let (mut alone, mut test) = (false, false);
+    let (mut alone, mut test, mut network) = (false, false, Network::Local);
     while let Some(argument) = arguments.next() {
         let mut value = || arguments.next().ok_or(format!("{argument} needs a value"));
         match argument.as_str() {
@@ -83,6 +87,7 @@ fn run(mut arguments: impl Iterator<Item = String>) -> Result<(), Error> {
             "--light" => mode = Some(Mode::Light),
             "--fast" => mode = Some(Mode::Fast),
             "--alone" => alone = true,
+            "--network" => network = network_option(&value()?)?,
             "--node" => node = Some(PathBuf::from(value()?)),
             "test" => test = true,
             other => return Err(format!("{other} is not known. Try --help").into()),
@@ -102,10 +107,8 @@ fn run(mut arguments: impl Iterator<Item = String>) -> Result<(), Error> {
     }
 
     let address = address.ok_or("use --address to say who gets the coins. Try --help")?;
-    let node = match node {
-        Some(node) => node,
-        None => env::home_dir().ok_or("use --node to name the node's folder")?.join(".0101/local"),
-    };
+    let node =
+        node.or_else(|| node_folder(network)).ok_or("use --node to name the node's folder")?;
     mine(Settings { node, address, threads, mode, alone })
 }
 

@@ -91,6 +91,12 @@ fn the_first_block_never_changes() {
     assert_eq!(Block::from_bytes(&test.block().to_bytes()).as_ref(), Ok(test.block()));
 }
 
+/// Its start has to be announced first, so that nobody has a head start.
+#[test]
+fn the_test_network_has_not_started() {
+    assert_eq!(Genesis::test_network(), None);
+}
+
 #[test]
 fn every_start_is_its_own_network() {
     let new = |network, time, note: &str| Genesis::new(network, time, note);

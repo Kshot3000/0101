@@ -404,7 +404,12 @@ struct Program {
 
 impl Program {
     fn start(folder: &Path, start_ms: u64, connect: Option<SocketAddr>) -> Self {
+        Self::start_on("local", folder, start_ms, connect)
+    }
+
+    fn start_on(network: &str, folder: &Path, start_ms: u64, connect: Option<SocketAddr>) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_zero1-node"));
+        command.args(["--network", network]);
         command.arg("--folder").arg(folder).args(["--listen", "127.0.0.1:0"]);
         command.args(["--start", &start_ms.to_string()]);
         if let Some(node) = connect {
@@ -469,6 +474,46 @@ fn the_program_survives_being_killed() {
     assert!(run(&["stop"]).status.success());
     assert!(b.child.wait().unwrap().success());
     assert!(!run(&["status"]).status.success());
+}
+
+#[test]
+fn the_test_network_has_to_be_announced_first() {
+    let home = TempDir::new().unwrap();
+    let run = |arguments: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_zero1-node"));
+        command.env("HOME", home.path()).env("USERPROFILE", home.path());
+        let output = command.args(arguments).output().unwrap();
+        assert!(!output.status.success(), "{arguments:?}");
+        String::from_utf8(output.stderr).unwrap()
+    };
+    assert!(run(&["--network", "test"]).contains("has not started yet"));
+    assert!(run(&["--network", "main"]).contains("no main network yet"));
+    assert!(run(&["--network", "moon"]).contains("moon is not a network"));
+    assert!(run(&["--network", "test", "--start", "5"]).contains("--folder of its own"));
+    // Nothing was made for a network that does not exist.
+    assert_eq!(fs::read_dir(home.path()).unwrap().count(), 0);
+
+    // The same rules can be tried out in a rehearsal.
+    let folders = [(); 2].map(|()| TempDir::new().unwrap());
+    let start_ms = old_start();
+    let mut a = Program::start_on("test", folders[0].path(), start_ms, None);
+    let mut b = Program::start_on("test", folders[1].path(), start_ms, Some(a.listen));
+    wait_for(&mut b.client, "the connection", |s| s.peers.len() == 1);
+    let status = a.client.status().unwrap();
+    assert_eq!((status.network.as_str(), status.start_ms), ("test", start_ms));
+    let [local, test] = [Network::Local, Network::Test].map(|on| keys().address().to_text(on));
+    assert!(a.client.template(&local, &[]).is_err());
+    let target = a.client.template(&test, &[]).unwrap().block.header.target;
+    // The first block takes many computers, unlike on a local network.
+    let hashes = target.work().unwrap().as_u64();
+    assert_eq!(hashes, 1 << 17);
+
+    // A folder belongs to one network.
+    drop(a);
+    let folder = folders[0].path().to_str().unwrap();
+    let start = start_ms.to_string();
+    let other = ["--folder", folder, "--start", &start, "--listen", "none"];
+    assert!(run(&other).contains("belongs to another network"));
 }
 
 /// Connections that say nothing must not take up all places for long.

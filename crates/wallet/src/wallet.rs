@@ -285,9 +285,7 @@ impl Wallet {
             return Err(Error::OtherVersion);
         }
         let contents: Contents = serde_json::from_str(&text).map_err(|_| Error::Damaged)?;
-        let networks = [Network::Main, Network::Test, Network::Local];
-        let network = networks.into_iter().find(|network| network.name() == contents.network);
-        let network = network.ok_or(Error::Damaged)?;
+        let network = Network::from_name(&contents.network).ok_or(Error::Damaged)?;
         let read = |text: &String| Address::from_text(text, network).map_err(|_| Error::Damaged);
         let addresses: Vec<_> = contents.addresses.iter().map(read).collect::<Result<_, _>>()?;
         if contents.used > addresses.len() || contents.funded > addresses.len() {

@@ -4,10 +4,14 @@ use std::{env, net::SocketAddr, path::PathBuf, process::ExitCode};
 
 use zero1_consensus::genesis::Genesis;
 use zero1_core::network::Network;
-use zero1_node::{Config, KEEP_SIGNATURES, MiningKeys, Node, control::Client, start_time};
+use zero1_node::{
+    Config, KEEP_SIGNATURES, MiningKeys, Node, control::Client, network_option, node_folder,
+    start_time,
+};
 
 const HELP: &str = "\
 Runs a 0101 node. There is no public network yet, only local ones for testing.
+A public test network, whose coins will have no value, is being prepared.
 
 Usage: zero1-node [command] [options]
 
@@ -18,14 +22,19 @@ Commands:
   stop            Stop the running node.
 
 Options:
-  --folder <path>     Where the node keeps its files. Default: .0101/local in
-                      your home folder.
+  --network <name>    \"local\", which is the default, or \"test\" for the public
+                      test network.
+  --folder <path>     Where the node keeps its files. Default: .0101/local or
+                      .0101/test in your home folder.
   --start <time>      Join the local network that started at this time. The
                       first node of a network prints it. Without this option, a
-                      new folder gets a new network.
+                      new folder gets a new network. With \"--network test\",
+                      this makes a rehearsal of the test network, which needs a
+                      --folder of its own.
   --listen <address>  Where other nodes can connect. Default: 127.0.0.1:10101,
-                      which only this computer can reach. Use \"none\" to take no
-                      connections.
+                      which only this computer can reach. For the test network,
+                      it is 0.0.0.0:10102, which others can reach too. Use
+                      \"none\" to take no connections.
   --connect <node>    Stay connected to this node, such as 192.168.1.5:10101.
                       Can be given more than once.
   --keep-signatures <days>
@@ -39,6 +48,9 @@ Options:
                       By default, the system picks a free one.
 
 Pressing Ctrl+C is safe too. The node continues from its last saved block.";
+
+const NOT_STARTED: &str = "the public test network has not started yet. \
+    Watch https://github.com/Kshot3000/0101 for the date, and get the newest version then";
 
 /// The network aims for one block per second.
 const BLOCKS_PER_DAY: u64 = 24 * 60 * 60;
@@ -58,7 +70,7 @@ type Error = Box<dyn std::error::Error>;
 fn run(mut arguments: impl Iterator<Item = String>) -> Result<(), Error> {
     let mut words = Vec::new();
     let (mut folder, mut start, mut connect) = (None, None, Vec::new());
-    let mut listen: Option<SocketAddr> = Some(([127, 0, 0, 1], 10_101).into());
+    let (mut network, mut listen) = (Network::Local, None);
     let (mut control_port, mut keep_signatures) = (0, Some(KEEP_SIGNATURES));
     while let Some(argument) = arguments.next() {
         let mut value = || arguments.next().ok_or(format!("{argument} needs a value"));
@@ -71,11 +83,15 @@ fn run(mut arguments: impl Iterator<Item = String>) -> Result<(), Error> {
                 println!("zero1-node {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
             }
+            "--network" => network = network_option(&value()?)?,
             "--folder" => folder = Some(PathBuf::from(value()?)),
-            "--start" => start = Some(parse(&value()?, "time")?),
+            "--start" => start = Some(parse::<u64>(&value()?, "time")?),
             "--listen" => {
                 let value = value()?;
-                listen = if value == "none" { None } else { Some(parse(&value, "address")?) };
+                listen = Some(match value.as_str() {
+                    "none" => None,
+                    _ => Some(parse::<SocketAddr>(&value, "address")?),
+                });
             }
             "--connect" => connect.push(parse(&value()?, "node")?),
             "--keep-signatures" => {
@@ -97,17 +113,24 @@ fn run(mut arguments: impl Iterator<Item = String>) -> Result<(), Error> {
             word => words.push(word.to_owned()),
         }
     }
-    let folder = match folder {
-        Some(folder) => folder,
-        None => {
-            env::home_dir().ok_or("use --folder to say where to keep files")?.join(".0101/local")
-        }
-    };
+    if network == Network::Test && start.is_some() && folder.is_none() {
+        return Err("a rehearsal of the test network needs a --folder of its own".into());
+    }
+    let folder =
+        folder.or_else(|| node_folder(network)).ok_or("use --folder to say where to keep files")?;
 
     match words.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         [] | ["run"] => {
-            let start_ms = start_time(&folder, start)?;
-            let genesis = Genesis::new(Network::Local, start_ms, "")?;
+            let genesis = match (network, start) {
+                (Network::Test, None) => Genesis::test_network().ok_or(NOT_STARTED)?,
+                (Network::Test, Some(start)) => Genesis::new(network, start, "rehearsal")?,
+                _ => Genesis::new(network, start_time(&folder, start)?, "")?,
+            };
+            let start_ms = genesis.block().header.timestamp_ms;
+            let listen = listen.unwrap_or(Some(match network {
+                Network::Local => ([127, 0, 0, 1], 10_101).into(),
+                _ => ([0, 0, 0, 0], 10_102).into(),
+            }));
             let config = Config {
                 folder,
                 genesis,
@@ -119,10 +142,21 @@ fn run(mut arguments: impl Iterator<Item = String>) -> Result<(), Error> {
             };
             let folder = config.folder.clone();
             let node = Node::start(config, MiningKeys::default())?;
-            println!("0101 node on the local network that started at {start_ms}");
+            let name = network.name();
+            println!("0101 node on the {name} network that started at {start_ms}");
             println!("files: {}", folder.display());
             if let Some(listen) = node.listen() {
-                println!("others can join with: --start {start_ms} --connect {listen}");
+                let options = match (network, start) {
+                    (Network::Local, _) => format!("--start {start_ms} "),
+                    (_, Some(_)) => format!("--network {name} --start {start_ms} "),
+                    (_, None) => format!("--network {name} "),
+                };
+                let at = if listen.ip().is_unspecified() {
+                    format!("<address of this computer>:{}", listen.port())
+                } else {
+                    listen.to_string()
+                };
+                println!("others can join with: {options}--connect {at}");
             }
             node.run()?;
         }

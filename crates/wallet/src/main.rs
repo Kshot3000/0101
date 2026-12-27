@@ -10,7 +10,7 @@ use std::{
 };
 
 use zero1_core::{address::Address, amount::Amount, network::Network};
-use zero1_node::control::Client;
+use zero1_node::{control::Client, network_option, node_folder, wallet_file};
 use zero1_wallet::{
     Cost, Error as WalletError, State, Target, View, Wallet, from_phrase, new_secret, to_phrase,
 };
@@ -37,13 +37,16 @@ Commands:
                            the same wallet is used on two computers.
 
 Options:
-  --wallet <file>  Where the wallet is. Default: .0101/local-wallet.json in your
-                   home folder.
-  --node <folder>  The folder of the node to ask. Default: .0101/local in your
-                   home folder.
-  --fee <times>    Pay this many times the lowest fee, so that the payment is
-                   more likely to go first when many are waiting. Default: 1.
-  --yes            Pay without asking again.
+  --network <name>  \"local\", which is the default, or \"test\" for the public
+                    test network, which has not started yet. A wallet belongs to
+                    one network.
+  --wallet <file>   Where the wallet is. Default: .0101/local-wallet.json or
+                    .0101/test-wallet.json in your home folder.
+  --node <folder>   The folder of the node to ask. Default: .0101/local or
+                    .0101/test in your home folder.
+  --fee <times>     Pay this many times the lowest fee, so that the payment is
+                    more likely to go first when many are waiting. Default: 1.
+  --yes             Pay without asking again.
 
 Everything but \"create\", \"receive\", \"history\" and \"phrase\" needs a running
 node on this computer.";
@@ -61,6 +64,8 @@ fn main() -> ExitCode {
 type Error = Box<dyn std::error::Error>;
 
 struct Options {
+    /// For new wallets.
+    network: Network,
     wallet: PathBuf,
     node: PathBuf,
     fee: u64,
@@ -70,6 +75,7 @@ struct Options {
 fn run(mut arguments: impl Iterator<Item = String>) -> Result<(), Error> {
     let mut words = Vec::new();
     let (mut wallet, mut node, mut fee, mut yes) = (None, None, 1, false);
+    let mut network = Network::Local;
     while let Some(argument) = arguments.next() {
         let mut value = || arguments.next().ok_or(format!("{argument} needs a value"));
         match argument.as_str() {
@@ -81,6 +87,7 @@ fn run(mut arguments: impl Iterator<Item = String>) -> Result<(), Error> {
                 println!("zero1-wallet {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
             }
+            "--network" => network = network_option(&value()?)?,
             "--wallet" => wallet = Some(PathBuf::from(value()?)),
             "--node" => node = Some(PathBuf::from(value()?)),
             "--fee" => {
@@ -94,13 +101,10 @@ fn run(mut arguments: impl Iterator<Item = String>) -> Result<(), Error> {
             word => words.push(word.to_owned()),
         }
     }
-    let default = |option: Option<PathBuf>, name: &str, place: &str| match option {
-        Some(path) => Ok(path),
-        None => env::home_dir().map(|home| home.join(place)).ok_or(format!("use --{name}")),
-    };
     let options = Options {
-        wallet: default(wallet, "wallet", ".0101/local-wallet.json")?,
-        node: default(node, "node", ".0101/local")?,
+        network,
+        wallet: wallet.or_else(|| wallet_file(network)).ok_or("use --wallet")?,
+        node: node.or_else(|| node_folder(network)).ok_or("use --node")?,
         fee,
         yes,
     };
@@ -140,7 +144,7 @@ fn create(options: &Options) -> Result<(), Error> {
     let password = new_password()?;
     println!("Making the wallet...");
     let mut wallet =
-        Wallet::create(&options.wallet, Network::Local, &secret, &password, Cost::default())?;
+        Wallet::create(&options.wallet, options.network, &secret, &password, Cost::default())?;
     println!("The wallet is at {}", options.wallet.display());
     println!("Your first address: {}", wallet.new_address()?);
     Ok(())
@@ -152,7 +156,7 @@ fn restore(options: &Options) -> Result<(), Error> {
     let password = new_password()?;
     println!("Making the wallet...");
     let mut wallet =
-        Wallet::create(&options.wallet, Network::Local, &secret, &password, Cost::default())?;
+        Wallet::create(&options.wallet, options.network, &secret, &password, Cost::default())?;
     println!("The wallet is at {}", options.wallet.display());
     search(options, &mut wallet).map_err(|error| {
         format!("{error}\nThe wallet is ready, but its coins have not been found yet. Use the command \"search\" once a node is running").into()

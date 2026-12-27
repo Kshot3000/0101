@@ -173,6 +173,23 @@ fn a_lost_connection_is_no_reason_to_worry() {
 }
 
 #[test]
+fn it_finds_the_node_of_its_network() {
+    let home = TempDir::new().unwrap();
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis();
+    let node = Running::start(&home.path().join(".0101").join("test"), now as u64, &[]);
+    let output = Command::new(env!("CARGO_BIN_EXE_zero1-miner"))
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .args(["--light", "--alone", "--network", "test", "--address", "somewhere"])
+        .output()
+        .unwrap();
+    // Without a node, it would wait instead.
+    let said = String::from_utf8(output.stderr).unwrap();
+    assert!(said.contains("Error: ") && said.contains("address"), "{said}");
+    node.stop();
+}
+
+#[test]
 fn mistakes_are_explained() {
     let run = |arguments: &[&str]| {
         let program = env!("CARGO_BIN_EXE_zero1-miner");

@@ -349,7 +349,7 @@ const gap = rnd => -Math.log(1 - rnd());
 - [x] Discard old signatures by default. New nodes no longer need old blocks, so they are not sent without signatures either
 ## 4. Getting ready for a public test network
 None of this starts one. Its coins will have no value.
-- [ ] A test network setting for the node, the wallet and the miner, with files of its own. Until the start is announced, they say so instead of running
+- [x] A test network setting for the node, the wallet and the miner, with files of its own. Until the start is announced, the node says so instead of running
 - [ ] Finding the first nodes without typing an address: a built-in list, tried only when no other node is known
 - [ ] Taking connections at home: ask the router to let them in, and make room for new nodes when all places are taken
 - [ ] The test network in the program with a window: join others, share blocks, and show how far the first sync is
