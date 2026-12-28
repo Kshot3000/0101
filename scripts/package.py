@@ -338,8 +338,9 @@ def try_out(archive, version):
             node = [folder / "zero1-node", "--folder", files, "--listen", "none"]
             running.append(subprocess.Popen(node, stdout=log, stderr=log))
             miner = [folder / "zero1-miner", "--light", "--alone", "--node", files]
-            miner += ["--address", address]
-            running.append(subprocess.Popen(miner, stdout=log, stderr=log))
+            miner += ["--address", address, "--until-closed"]
+            pipe = subprocess.PIPE
+            running.append(subprocess.Popen(miner, stdin=pipe, stdout=log, stderr=log))
             end = time.monotonic() + 300
             while True:
                 said = (place / "log").read_text(errors="replace")
@@ -350,7 +351,10 @@ def try_out(archive, version):
                 time.sleep(0.5)
             print(run("zero1-wallet", "balance", "--wallet", wallet, "--node", files))
             run("zero1-node", "stop", "--folder", files)
-            assert running[0].wait(60) == 0
+            # On Windows, a limited program that is killed ends only a moment later, and
+            # until then its file can't be deleted.
+            running[1].stdin.close()
+            assert [program.wait(60) for program in running] == [0, 0]
         finally:
             for program in running:
                 program.kill()
