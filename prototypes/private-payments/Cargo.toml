@@ -1,0 +1,47 @@
+# A prototype. It is not part of the chain, the node or the wallet, and has
+# its own workspace so that none of them can depend on it by accident.
+[workspace]
+
+[package]
+name = "zero1-private-payments"
+description = "Prototype of a quantum-resistant private payment for 0101"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Kshot3000/0101"
+publish = false
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+# Rows and columns are easier to follow by number.
+needless_range_loop = "allow"
+
+[dependencies]
+bincode = "1.3.3"
+chacha20poly1305 = "0.11.0"
+ml-kem = { version = "0.3.8", features = ["getrandom"] }
+p3-air = "=0.9.0-rc.2"
+p3-challenger = "=0.9.0-rc.2"
+p3-commit = "=0.9.0-rc.2"
+p3-dft = "=0.9.0-rc.2"
+p3-field = "=0.9.0-rc.2"
+p3-fri = "=0.9.0-rc.2"
+p3-keccak = "=0.9.0-rc.2"
+p3-koala-bear = "=0.9.0-rc.2"
+p3-matrix = "=0.9.0-rc.2"
+p3-merkle-tree = "=0.9.0-rc.2"
+p3-poseidon2-air = "=0.9.0-rc.2"
+p3-symmetric = "=0.9.0-rc.2"
+p3-uni-stark = "=0.9.0-rc.2"
+rand = "0.10.1"
+sha3 = "0.10"
+thiserror = "2.0.24"
+
+[profile.release]
+overflow-checks = true
+
+[profile.test]
+opt-level = 2
