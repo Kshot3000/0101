@@ -119,6 +119,9 @@ fn a_payment_cannot_be_changed_on_its_way() {
         change(&mut changed);
         assert!(!changed.is_valid(), "change {i}");
     }
+    let mut longer = payment.clone();
+    longer.proof.push(0);
+    assert!(!longer.is_valid(), "a byte added to the proof");
     for at in (0..payment.proof.len()).step_by(payment.proof.len() / 40) {
         let mut changed = payment.clone();
         changed.proof[at] ^= 1;
@@ -159,6 +162,17 @@ fn no_more_coins_leave_than_came_in() {
     let payment = PrivatePayment::build(rich.root(), spends, outputs, 0, 5_000, 0, NOBODY).unwrap();
     assert_eq!(pool.add(&payment), Err(PoolError::Empty));
     assert_eq!(pool.balance(), 100);
+}
+
+#[test]
+fn payments_made_at_the_same_time_are_both_accepted() {
+    let pool = Pool::default();
+    let (alice, bob) = (Wallet::random(), Wallet::random());
+    let (first, second) = (deposit(&pool, &alice, 5), deposit(&pool, &bob, 7));
+    let mut pool = pool;
+    pool.add(&first).unwrap();
+    pool.add(&second).unwrap();
+    assert_eq!(pool.balance(), 12);
 }
 
 #[test]

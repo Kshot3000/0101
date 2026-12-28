@@ -70,6 +70,9 @@ impl Settings {
         log_final_length: 6,
     };
 
+    /// Far more than a proof with these settings needs.
+    pub const MAX_PROOF: usize = 200_000;
+
     fn parameters<M>(&self, mmcs: M) -> FriParameters<M> {
         FriParameters {
             log_blowup: self.log_blowup,
@@ -137,7 +140,14 @@ impl Settings {
     }
 
     pub fn verify(&self, proof: &[u8], public: &Public) -> bool {
-        bincode::deserialize::<Proof<Config>>(proof).is_ok_and(|proof| {
+        if proof.len() > Self::MAX_PROOF {
+            return false;
+        }
+        let proof = bincode::deserialize::<Proof<Config>>(proof).ok().filter(|decoded| {
+            // Extra bytes after the proof would let anyone change the payment.
+            bincode::serialized_size(decoded).is_ok_and(|size| size == proof.len() as u64)
+        });
+        proof.is_some_and(|proof| {
             // The table's length is part of the rules, not the prover's choice.
             proof.degree_bits == ROWS.trailing_zeros() as usize + 1
                 && verify(&self.config(), &PaymentAir::default(), &proof, &public.values()).is_ok()
