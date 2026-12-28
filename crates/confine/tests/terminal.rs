@@ -13,14 +13,15 @@ fn main() {
 mod unix {
     use std::{
         env,
-        io::{Error, Read},
+        fs::File,
+        io::{self, Error, Read},
         os::{
             fd::{FromRawFd, OwnedFd},
             unix::process::CommandExt,
         },
         path::Path,
         process::{Command, Stdio},
-        ptr,
+        ptr, thread,
     };
 
     use zero1_node::{Confined, confine};
@@ -46,7 +47,10 @@ mod unix {
         };
         assert_eq!(result, 0, "{}", Error::last_os_error());
         // SAFETY: they were opened for us.
-        let (_ours, its) = unsafe { (OwnedFd::from_raw_fd(ours), OwnedFd::from_raw_fd(its)) };
+        let (ours, its) = unsafe { (OwnedFd::from_raw_fd(ours), OwnedFd::from_raw_fd(its)) };
+        // The terminal shows what is typed. On macOS, a program cannot end before someone
+        // has read that.
+        thread::spawn(move || io::copy(&mut File::from(ours), &mut io::sink()));
         let mut command = Command::new(env::current_exe().unwrap());
         command.arg("inside").arg(folder).arg(if is_confined { "yes" } else { "no" });
         command.stdin(its).stdout(Stdio::piped());
