@@ -3,6 +3,7 @@
 use std::{net::SocketAddr, sync::Arc};
 
 use zero1_core::{
+    address::Address as CoinAddress,
     block::{Block, BlockHeader, Coinbase, MAX_BLOCK_BYTES, MAX_BLOCK_COINS},
     encoding::{Decode, DecodeError, Encode, Reader, encode_list},
     hash::Hash256,
@@ -108,6 +109,9 @@ pub enum Message {
         node: SocketAddr,
         name: u64,
     },
+    /// Tells a caller where a volunteer would like to be paid. Those who mine can share
+    /// a little of what they earn.
+    RewardAt(CoinAddress),
 }
 
 impl Message {
@@ -131,8 +135,8 @@ impl Message {
 
 impl Message {
     /// Reads a message that the program around the hub deals with.
-    pub fn about_partners(data: &[u8]) -> Option<Self> {
-        if !matches!(data.first(), Some(21 | 22)) {
+    pub fn for_program(data: &[u8]) -> Option<Self> {
+        if !matches!(data.first(), Some(21..=23)) {
             return None;
         }
         Self::from_bytes(data).ok()
@@ -165,6 +169,7 @@ impl Encode for Message {
             Self::QuietPayment(_) => 20,
             Self::GetPartner => 21,
             Self::Partner { .. } => 22,
+            Self::RewardAt(_) => 23,
         };
         tag.encode(out);
         match self {
@@ -216,6 +221,7 @@ impl Encode for Message {
                 Address(*node).encode(out);
                 name.encode(out);
             }
+            Self::RewardAt(address) => address.encode(out),
         }
     }
 }
@@ -263,6 +269,7 @@ impl Decode for Message {
             20 => Self::QuietPayment(Transaction::decode(input)?),
             21 => Self::GetPartner,
             22 => Self::Partner { node: Address::decode(input)?.0, name: u64::decode(input)? },
+            23 => Self::RewardAt(CoinAddress::decode(input)?),
             _ => return Err(DecodeError::Invalid("message kind")),
         })
     }

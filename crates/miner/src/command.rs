@@ -37,6 +37,10 @@ Options:
   --address <address>  Who gets the coins.
   --threads <n>        How many threads to use. Default: one for each processor
                        core. More are rarely faster. Fewer keep it cooler.
+  --share <yes|no>     Whether 1% of the mining is for volunteers. They let strangers
+                       call their nodes, and without them nobody could join.
+                       Your node picks from those that keep it up to date.
+                       Default: \"yes\".
   --light              Use 0.3 GB of memory instead of 2.1 GB. This is more than
                        ten times slower. It is the default if memory is short.
   --fast               Use 2.1 GB even if that much does not seem to be free.
@@ -72,12 +76,19 @@ const LOOK: Duration = Duration::from_millis(500);
 #[serde(rename_all = "snake_case")]
 pub enum Report {
     NoNode,
-    Behind { has_connections: bool },
+    Behind {
+        has_connections: bool,
+    },
     Preparing,
     NoMemory,
     Mining,
     Found,
-    Speed { hashes_per_second: f64, seconds_per_block: Option<f64> },
+    /// Found a block for a volunteer.
+    Shared,
+    Speed {
+        hashes_per_second: f64,
+        seconds_per_block: Option<f64>,
+    },
 }
 
 impl Report {
@@ -90,6 +101,7 @@ impl Report {
             Event::NoMemory => Self::NoMemory,
             Event::Mining => Self::Mining,
             Event::Found(_) => Self::Found,
+            Event::Shared(_) => Self::Shared,
             // Happens when two threads find a block at the same moment, or when the
             // clock was changed. The search goes on.
             Event::Refused(_) => return None,
@@ -120,6 +132,7 @@ fn run(program: &str, mut arguments: impl Iterator<Item = String>) -> Result<(),
     let (mut address, mut threads, mut mode, mut node) = (None, None, None, None);
     let (mut alone, mut test, mut network) = (false, false, Network::Local);
     let (mut is_confined, mut reports, mut until_closed) = (true, false, false);
+    let mut shares = true;
     while let Some(argument) = arguments.next() {
         let mut value = || arguments.next().ok_or(format!("{argument} needs a value"));
         match argument.as_str() {
@@ -143,6 +156,7 @@ fn run(program: &str, mut arguments: impl Iterator<Item = String>) -> Result<(),
             "--network" => network = network_option(&value()?)?,
             "--node" => node = Some(PathBuf::from(value()?)),
             "--confine" => is_confined = yes_or_no(&argument, &value()?)?,
+            "--share" => shares = yes_or_no(&argument, &value()?)?,
             "--report" => reports = true,
             "--until-closed" => until_closed = true,
             "test" => test = true,
@@ -182,7 +196,7 @@ fn run(program: &str, mut arguments: impl Iterator<Item = String>) -> Result<(),
         });
     }
     let (mode, threads) = (choose(mode), threads.unwrap_or_else(cores));
-    mine(Settings { node, address, threads, mode, alone }, reports)
+    mine(Settings { node, address, threads, mode, alone, shares }, reports)
 }
 
 fn choose(mode: Option<Mode>) -> Mode {
@@ -215,6 +229,7 @@ fn show(event: Event, reports: bool) -> Result<(), Error> {
         }
         Event::Mining => println!("Mining."),
         Event::Found(id) => println!("Found block {id}"),
+        Event::Shared(id) => println!("Found a block for a volunteer, as part of the 1%: {id}"),
         Event::Refused(reason) => println!("The node did not take a block: {reason}"),
     }
     Ok(())
@@ -241,7 +256,7 @@ fn mine(settings: Settings, reports: bool) -> Result<(), Error> {
         for event in events {
             match event {
                 Event::Found(_) => blocks += 1,
-                Event::Refused(_) => {}
+                Event::Shared(_) | Event::Refused(_) => {}
                 _ => {
                     is_mining = event == Event::Mining;
                     is_new = is_mining;

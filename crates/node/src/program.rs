@@ -106,6 +106,13 @@ const MAX_QUEUE_BYTES_OF_ALL: usize = 512_000_000;
 /// Honest nodes never have more open questions than this.
 const MAX_QUESTIONS: usize = 2_000;
 
+/// A volunteer earns something only after it has been connected for this long. So it
+/// takes more than showing up for a moment.
+const LONG_ENOUGH: Duration = Duration::from_secs(60 * 60);
+/// It must also have been the first to bring a new block in this time. With a block
+/// every second, any that keeps up is.
+const LATELY: Duration = Duration::from_secs(10 * 60);
+
 /// How long before a mining key takes effect to get it ready, in blocks.
 const KEY_LEAD: u64 = 600;
 
@@ -184,6 +191,9 @@ pub struct Config {
     /// Whether to list this node in that book, once others can call it. This shows
     /// everyone the address of its home, so only the owner can decide it.
     pub is_public: bool,
+    /// Where to be paid by miners who share something with volunteers. Everyone who
+    /// calls this node learns it, and so whose home these coins belong to.
+    pub reward: Option<Address>,
     /// Whether to connect directly to other homes that take no calls either. Both then
     /// learn each other's address. Only for nodes that don't `listen`.
     pub is_direct: bool,
@@ -307,6 +317,10 @@ struct Peer {
     name: u64,
     flow: Arc<Flow>,
     questions: VecDeque<Message>,
+    /// Where it would like to be paid.
+    reward: Option<Address>,
+    /// When it last was the first to bring a new block.
+    gave_block: Option<Instant>,
 }
 
 pub struct Node<P> {
@@ -617,9 +631,14 @@ impl<P: Pow> Node<P> {
                     None => {
                         self.hub.receive(id, &data, now_ms())?;
                         self.carry_out();
-                        match Message::about_partners(&data) {
+                        match Message::for_program(&data) {
                             Some(Message::GetPartner) => self.introduce(id),
                             Some(Message::Partner { node, name }) => self.meet(id, node, name),
+                            Some(Message::RewardAt(address)) => {
+                                if let Some(peer) = self.peers.get_mut(&id) {
+                                    peer.reward = Some(address);
+                                }
+                            }
                             _ => {}
                         }
                     }
@@ -696,9 +715,16 @@ impl<P: Pow> Node<P> {
             name: greeting.name,
             flow,
             questions,
+            reward: None,
+            gave_block: None,
         };
         // From now on, its messages can be read.
         peer.flow.set_handled();
+        if side == Side::Caller
+            && let Some(address) = self.config.reward
+        {
+            peer.flow.push(Message::RewardAt(address).to_bytes());
+        }
         self.peers.insert(id, peer);
         self.hub.connect(id, we_called, now_ms())?;
         self.carry_out();
@@ -725,7 +751,8 @@ impl<P: Pow> Node<P> {
     /// Does what the hub has decided.
     fn carry_out(&mut self) {
         for id in self.hub.take_givers() {
-            if let Some(peer) = self.peers.get(&id) {
+            if let Some(peer) = self.peers.get_mut(&id) {
+                peer.gave_block = Some(Instant::now());
                 peer.flow.set_gave_block();
             }
         }
@@ -1017,6 +1044,10 @@ impl<P: Pow> Node<P> {
                 }
                 Err(error) => Err(error),
             },
+            Request::VolunteerAddress => {
+                let network = self.config.genesis.network();
+                to_reply(&self.volunteer_address().map(|address| address.to_text(network)))
+            }
             Request::SubmitBlock { block } => match from_text(&block, "block") {
                 Ok(block) => self.submit_block(block)?,
                 Err(error) => Err(error),
@@ -1043,6 +1074,25 @@ impl<P: Pow> Node<P> {
                 to_reply(&())
             }
         })
+    }
+
+    /// Picks one of the volunteers that keep this node up to date. Only those that this
+    /// node chose to call count, because anyone can call us as often as they like.
+    fn volunteer_address(&self) -> Option<Address> {
+        // On one computer, nobody wants to wait for an hour.
+        let is_local = self.config.genesis.network() == Network::Local;
+        let long_enough = if is_local { Duration::ZERO } else { LONG_ENOUGH };
+        let is_useful = |peer: &&Peer| {
+            peer.side == Side::Called
+                && peer.since.elapsed() >= long_enough
+                && peer.gave_block.is_some_and(|time| time.elapsed() < LATELY)
+        };
+        let addresses = self.peers.values().filter(is_useful).filter_map(|peer| peer.reward);
+        let addresses: Vec<_> = addresses.collect();
+        let mut random = [0; 8];
+        getrandom::fill(&mut random).ok()?;
+        let place = u64::from_le_bytes(random).checked_rem(addresses.len() as u64)?;
+        addresses.get(place as usize).copied()
     }
 
     fn submit_block(&mut self, block: zero1_core::block::Block) -> Result<Reply, StorageError> {

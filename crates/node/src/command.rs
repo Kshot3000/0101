@@ -8,7 +8,7 @@ use crate::{
     entrances, first_nodes, network_option, node_folder, start_time, yes_or_no,
 };
 use zero1_consensus::genesis::Genesis;
-use zero1_core::network::Network;
+use zero1_core::{address::Address, network::Network};
 
 const HELP: &str = "\
 Runs a 0101 node. There is no public network yet, only local ones for testing.
@@ -38,6 +38,11 @@ Options:
                       BitTorrent programs. Anyone can then see your internet
                       address and that you run 0101. Default: \"no\". The node then
                       only calls others, and takes no calls.
+  --reward <address>  Where a volunteer gets coins. Those who mine share 1% with the
+                      volunteers that keep them up to date, unless they turn
+                      that off. Everyone who calls this node learns the address,
+                      so use a new one of your wallet, only for this. Without
+                      this option, a volunteer earns nothing.
   --listen <address>  Where other nodes can connect. Default: 127.0.0.1:10101 for
                       a local network, which only this computer can reach. For
                       the test network, it is \"none\", or 0.0.0.0:10102 for a
@@ -94,7 +99,7 @@ fn run(program: &str, mut arguments: impl Iterator<Item = String>) -> Result<(),
     let (mut folder, mut start, mut connect) = (None, None, Vec::new());
     let (mut network, mut listen, mut router) = (Network::Local, None, None);
     let (mut is_public, mut is_confined, mut until_closed) = (false, true, false);
-    let mut is_direct = true;
+    let (mut is_direct, mut reward) = (true, None);
     let (mut control_port, mut keep_signatures) = (0, Some(KEEP_SIGNATURES));
     while let Some(argument) = arguments.next() {
         let mut value = || arguments.next().ok_or(format!("{argument} needs a value"));
@@ -119,6 +124,7 @@ fn run(program: &str, mut arguments: impl Iterator<Item = String>) -> Result<(),
             }
             "--router" => router = Some(yes_or_no(&argument, &value()?)?),
             "--public" => is_public = yes_or_no(&argument, &value()?)?,
+            "--reward" => reward = Some(value()?),
             "--direct" => is_direct = yes_or_no(&argument, &value()?)?,
             "--confine" => is_confined = yes_or_no(&argument, &value()?)?,
             "--until-closed" => until_closed = true,
@@ -157,6 +163,12 @@ fn run(program: &str, mut arguments: impl Iterator<Item = String>) -> Result<(),
             };
             let start_ms = genesis.block().header.timestamp_ms;
             let listen = listen.unwrap_or(default_listen(network, is_public));
+            let reward = reward.map(|address| Address::from_text(&address, network));
+            let reward =
+                reward.transpose().map_err(|error| format!("--reward cannot be used: {error}"))?;
+            if reward.is_some() && listen.is_none() {
+                return Err("--reward is only for a node that others can call, see --public".into());
+            }
             // A rehearsal has to stay among those who know of it.
             let is_real = network == Network::Test && start.is_none();
             let config = Config {
@@ -169,6 +181,7 @@ fn run(program: &str, mut arguments: impl Iterator<Item = String>) -> Result<(),
                 first_nodes: if is_real { first_nodes(network) } else { Vec::new() },
                 directory: if is_real { entrances() } else { Vec::new() },
                 is_public,
+                reward,
                 is_direct,
                 keep_signatures,
                 verbose: true,

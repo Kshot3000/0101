@@ -235,7 +235,8 @@ impl Book {
         })
     }
 
-    /// Picks from those with the lowest rank, at random.
+    /// Picks from those with the lowest rank: first a group at random, then one of its
+    /// nodes. Whoever has many addresses near each other gets no more than others.
     fn draw<R: Ord>(
         &mut self,
         rank: impl Fn(&SocketAddr, &Entry) -> Option<R>,
@@ -244,7 +245,10 @@ impl Book {
         self.entries
             .iter()
             .filter_map(|(node, entry)| {
-                Some((rank(node, entry)?, self.random.hash_one((self.draws, node)), *node))
+                let by_node = self.random.hash_one((self.draws, node));
+                let by_group = group(node.ip())
+                    .map_or(by_node, |group| self.random.hash_one((self.draws, group)));
+                Some((rank(node, entry)?, by_group, by_node, *node))
             })
             .min()
             .map(|(.., node)| node)
@@ -429,6 +433,25 @@ mod tests {
         assert_eq!(book.choose(&HashSet::new(), &groups, 0), Some(node("2.2.2.2:1")));
         let connected = HashSet::from([node("2.2.2.2:1")]);
         assert_eq!(book.choose(&connected, &groups, 0), None);
+    }
+
+    /// Volunteers can earn coins, so someone may list a whole data center.
+    #[test]
+    fn many_addresses_near_each_other_count_little() {
+        let mut book = Book::new(false);
+        for number in 0..90 {
+            book.suggest(SocketAddr::from(([20, number, 1, 1], 1)));
+        }
+        for number in 0..300u32 {
+            let [.., a, b] = number.to_be_bytes();
+            // Ten networks with 30 addresses each.
+            book.suggest(SocketAddr::from(([30, (number % 10) as u8, a, b], 1)));
+        }
+        let is_fake =
+            |node: &SocketAddr| matches!(node.ip(), IpAddr::V4(ip) if ip.octets()[0] == 30);
+        let fakes = (0..2_000).filter_map(|_| choose(&mut book, 0)).filter(is_fake).count();
+        // A tenth of the networks, so about 200, not three quarters.
+        assert!((100..=320).contains(&fakes), "{fakes}");
     }
 
     #[test]

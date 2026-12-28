@@ -42,10 +42,18 @@ Only do this if you don't mind that. Someone could send so much traffic to your 
 
 If your router says no, you can open TCP port 10102 there yourself. If your provider shares one address among many customers, others can't call you, and you can't be a volunteer. Your node still works.
 
+### What a volunteer earns
+
+Miners share 1% of their mining with volunteers, unless they turn that off. No coins are added for this, and nobody pays a fee: about one in a hundred of a miner's attempts simply pays a volunteer instead. The miner's node picks from the volunteers that it chose to call, that have been connected for an hour, and that were lately the first to bring it a new block. How much you get depends on how many volunteers there are, so nobody can promise you an amount.
+
+In the program, leave "Earn coins for it" on when you become a volunteer. In a terminal, add `--reward <address>` with a new address of your wallet that you use for nothing else. Everyone who calls your node learns this address. So they can see what it earned and where those coins go, and that they belong to the home with your internet address. If you spend them together with other coins, those can be connected to you too. If you don't want that, volunteer without a reward.
+
+To mine without sharing, turn off "Share 1% with the volunteers who keep the network open" before you start mining, or start the miner with `--share no`.
+
 ## How your computer is protected
 
 - The node runs apart from your wallet. It can use only its own folder and the network, so someone who finds a hole in it can't reach your files or your keys. On Windows, this doesn't cover disks that know no rights, such as most USB sticks (exFAT or FAT32). Don't keep your 24 words on one.
-- The miner has the same limits. It also checks that every block it works on pays you, so someone who got into the node can't mine for themselves with your computer.
+- The miner has the same limits. It also checks that every block it works on pays you, apart from the 1% for volunteers. So someone who got into the node could at most take that 1%, and nothing if you don't share.
 - Give your wallet a password, so that a stolen file is of no use.
 - All code is open, and every change is tested. But nobody outside the project has examined it yet. Don't run it on a computer on which your livelihood depends.
 

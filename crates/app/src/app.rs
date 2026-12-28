@@ -64,6 +64,8 @@ pub struct App {
     everything: bool,
     /// What is wrong with the address or the amount.
     send_problem: Option<String>,
+    /// Whether to earn something as a volunteer.
+    wants_reward: bool,
     /// Whether the address was just copied.
     copied: Option<String>,
 }
@@ -80,6 +82,7 @@ impl App {
             amount: String::new(),
             everything: false,
             send_problem: None,
+            wants_reward: true,
             copied: None,
         }
     }
@@ -333,7 +336,21 @@ impl App {
             let plural = if state.found == 1 { "" } else { "s" };
             ui.label(format!("{} block{plural} found", grouped(state.found)));
         }
+        if state.shared > 0 {
+            let plural = if state.shared == 1 { "" } else { "s" };
+            look::quiet(ui, format!("{} more block{plural} for volunteers", grouped(state.shared)));
+        }
         if state.mining.is_off() {
+            if self.backend.is_shared() {
+                let mut shares = self.backend.shares();
+                let text = "Share 1% with the volunteers who keep the network open";
+                if ui.checkbox(&mut shares, text).changed()
+                    && let Err(error) = self.backend.set_shares(shares)
+                {
+                    let title = "That did not work";
+                    self.dialog = Some(Dialog::Message { title, text: error });
+                }
+            }
             if look::main_button(ui, "Start mining", true).clicked() {
                 self.backend.start_mining();
             }
@@ -472,22 +489,39 @@ impl App {
                     "Everyone can then see your internet address, so roughly where you live, and \
                      that you run 0101.",
                 );
-                let is_ready = *is_public == self.backend.wants_public();
-                let text = if *is_public { "Stop helping" } else { "Become a volunteer" };
+                let volunteer = self.backend.volunteer();
+                let is_ready = is_free && *is_public == volunteer.is_some();
                 if !is_ours {
                     look::quiet(
                         ui,
                         "This node was started in a terminal. The option \"--public yes\" does this \
                          there.",
                     );
-                } else if look::button(ui, text, is_ready).clicked()
-                    && let Err(error) = self.backend.volunteer(!is_public)
-                {
-                    let title = "That did not work";
-                    self.dialog = Some(Dialog::Message { title, text: error });
+                } else if *is_public {
+                    if look::button(ui, "Stop helping", is_ready).clicked()
+                        && let Err(error) = self.backend.stop_helping()
+                    {
+                        let title = "That did not work";
+                        self.dialog = Some(Dialog::Message { title, text: error });
+                    }
+                } else {
+                    ui.checkbox(&mut self.wants_reward, "Earn coins for it");
+                    look::quiet(
+                        ui,
+                        "Miners share 1% with volunteers, unless they turn that off. How much you \
+                         get depends on how many volunteers there are. Everyone who calls your \
+                         node learns the address for it, so they can see what it earned and where \
+                         those coins go.",
+                    );
+                    if look::button(ui, "Become a volunteer", is_ready).clicked() {
+                        self.backend.send(Command::Volunteer { earns: self.wants_reward });
+                    }
                 }
                 if *is_public {
                     look::quiet(ui, "You are a volunteer. Thank you!");
+                    if volunteer.is_some_and(|volunteer| volunteer.reward.is_some()) {
+                        look::quiet(ui, "What miners share with you arrives in your wallet.");
+                    }
                 }
             });
         }

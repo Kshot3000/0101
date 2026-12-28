@@ -772,6 +772,7 @@ fn a_real_node_replaces_its_file() {
             first_nodes: Vec::new(),
             directory: Vec::new(),
             is_public: false,
+            reward: None,
             is_direct: false,
             keep_signatures,
             verbose: false,

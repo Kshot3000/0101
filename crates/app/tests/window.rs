@@ -203,6 +203,7 @@ fn people_can_do_everything() {
         first_nodes: Vec::new(),
         directory: Vec::new(),
         is_public: false,
+        reward: None,
         is_direct: false,
         keep_signatures: None,
         verbose: false,
@@ -420,6 +421,7 @@ fn the_window_joins_others() {
         first_nodes: Vec::new(),
         directory: Vec::new(),
         is_public: false,
+        reward: None,
         is_direct: false,
         keep_signatures: None,
         verbose: false,
@@ -434,6 +436,7 @@ fn the_window_joins_others() {
         threads: 2,
         mode: Mode::Light,
         alone: true,
+        shares: true,
     };
     let mut miner = Miner::new(settings).unwrap();
     let mut found = 0;
@@ -457,8 +460,15 @@ fn the_window_joins_others() {
 
     // Nobody is a volunteer without having said so, and it lasts.
     assert!(!window.sees("You are a volunteer"));
+    let address = window.address();
     window.press("Become a volunteer");
     window.wait_to_see("You are a volunteer. Thank you!");
+    assert!(window.sees("What miners share with you arrives in your wallet."));
+    // Whoever calls the node learns that address, so it is for nothing else.
+    let file = folders[1].path().join("local-volunteer.txt");
+    let reward = fs::read_to_string(&file).unwrap().lines().last().unwrap().to_owned();
+    assert!(Address::from_text(&reward, Network::Local).is_ok());
+    assert!(![address, window.address()].contains(&reward));
     drop(window);
     let mut window = Window::open_in(folders[1].path(), Network::Local, true, &arguments);
     window.wait_to_see("1 connection");
@@ -468,7 +478,22 @@ fn the_window_joins_others() {
     window.wait_to_see("Become a volunteer");
     assert!(!window.sees("You are a volunteer"));
     window.wait_to_see("1 connection");
+    // It works without a reward too.
+    window.press("Earn coins for it");
+    window.press("Become a volunteer");
+    window.wait_to_see("You are a volunteer. Thank you!");
+    assert!(!window.sees("arrives in your wallet"));
+    assert!(!fs::read_to_string(&file).unwrap().contains("address"));
+    window.wait_to_see("1 connection");
     window.press("Home");
+
+    // Sharing can be turned off, and that lasts.
+    let keep_all = folders[1].path().join("local-keep-all.txt");
+    let share = "Share 1% with the volunteers who keep the network open";
+    window.press(share);
+    assert!(keep_all.exists());
+    window.press(share);
+    assert!(!keep_all.exists());
 
     // What is mined here arrives there.
     window.press("Start mining");
