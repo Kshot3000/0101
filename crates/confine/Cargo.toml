@@ -39,6 +39,7 @@ features = [
 
 [target.'cfg(windows)'.dev-dependencies]
 tempfile = "3.27.0"
+windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem", "Win32_System_Console"] }
 
 # These only to test the limits on other systems, which need no unsafe code themselves.
 [target.'cfg(unix)'.dev-dependencies]
@@ -47,5 +48,5 @@ tempfile = "3.27.0"
 zero1-node = { version = "0.1.0", path = "../node" }
 
 [[test]]
-name = "terminal"
+name = "calls"
 harness = false

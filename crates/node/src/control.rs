@@ -313,16 +313,29 @@ fn write_private(path: &Path, text: &str) -> io::Result<()> {
 /// in its place that never ends, or a link to it.
 fn read_small(path: &Path) -> io::Result<String> {
     const MAX_BYTES: u64 = 1_000;
-    if !fs::symlink_metadata(path)?.is_file() {
-        return Err(io::Error::other("control.json is not a file"));
-    }
+    let is_file = |about: fs::Metadata| match about.is_file() {
+        true => Ok(()),
+        false => Err(io::Error::other("control.json is not a file")),
+    };
+    is_file(fs::symlink_metadata(path)?)?;
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    // It could have been replaced just now. Then this neither follows a link nor waits.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(
+        &mut options,
+        libc::O_NOFOLLOW | libc::O_NONBLOCK,
+    );
+    let file = options.open(path)?;
+    is_file(file.metadata()?)?;
     let mut text = String::new();
-    fs::File::open(path)?.take(MAX_BYTES).read_to_string(&mut text)?;
+    file.take(MAX_BYTES).read_to_string(&mut text)?;
     Ok(text)
 }
 
-/// What the node says is shown in terminals, where some characters are commands.
-fn harmless(text: &str) -> String {
+/// What the node says is shown in terminals, where some characters are commands, and in
+/// the window, where a long text would leave no place for anything else.
+pub fn harmless(text: &str) -> String {
     const MAX_LENGTH: usize = 500;
     text.chars().filter(|letter| !letter.is_control()).take(MAX_LENGTH).collect()
 }
@@ -536,6 +549,10 @@ mod tests {
         {
             fs::remove_file(&path).unwrap();
             std::os::unix::fs::symlink("/dev/zero", &path).unwrap();
+            assert!(read_small(&path).is_err());
+            // This one would wait for someone who writes.
+            fs::remove_file(&path).unwrap();
+            assert!(std::process::Command::new("mkfifo").arg(&path).status().unwrap().success());
             assert!(read_small(&path).is_err());
         }
     }
