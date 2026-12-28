@@ -83,6 +83,7 @@ impl Running {
             first_nodes: Vec::new(),
             directory: Vec::new(),
             is_public: false,
+            reward: None,
             is_direct: false,
             keep_signatures: None,
             verbose: false,
@@ -536,6 +537,48 @@ fn homes_connect_to_each_other() {
     let block = mine(&mut a.client, &address, 0, &FreePow).header.id().to_string();
     wait_for(&mut b.client, "the block", |status| status.tip == block);
     homes.into_iter().chain([hidden]).for_each(Running::stop);
+}
+
+/// Those who mine learn where to pay the volunteers that serve them, and only those.
+#[test]
+fn volunteers_say_where_to_pay_them() {
+    let folders: Vec<_> = (0..4).map(|_| TempDir::new().unwrap()).collect();
+    let start_ms = old_start();
+    let address = |number| Seed::from_bytes([number; 32]).derive(0).address();
+    let start = |place: usize, reward: Option<u8>, connect: &[SocketAddr]| {
+        Running::start_as(folders[place].path(), start_ms, |config| {
+            config.reward = reward.map(address);
+            config.connect = connect.to_vec();
+        })
+    };
+    let mut paid = start(0, Some(10), &[]);
+    let unpaid = start(1, None, &[]);
+    let mut miner = start(2, None, &[paid.listen, unpaid.listen]);
+    // It calls the miner, and nobody asked it to. If that counted, anyone could collect.
+    let caller = start(3, Some(11), &[miner.listen]);
+    wait_for(&mut miner.client, "three nodes", |status| status.peers.len() == 3);
+    // So far, nobody has done anything for it.
+    assert_eq!(miner.client.volunteer_address().unwrap(), None);
+
+    let own = keys().address().to_text(Network::Local);
+    let block = mine(&mut paid.client, &own, 0, &FreePow).header.id().to_string();
+    wait_for(&mut miner.client, "the block", |status| status.tip == block);
+    // The other one may have been faster with that block, but not with all of them.
+    let mut number = 1;
+    let found = loop {
+        if let Some(found) = miner.client.volunteer_address().unwrap() {
+            break found;
+        }
+        assert!(number < 100);
+        let block = mine(&mut paid.client, &own, number, &FreePow).header.id().to_string();
+        wait_for(&mut miner.client, "the block", |status| status.tip == block);
+        number += 1;
+    };
+    assert_eq!(found, address(10).to_text(Network::Local));
+    paid.stop();
+    wait_for(&mut miner.client, "the end", |status| status.peers.len() == 2);
+    assert_eq!(miner.client.volunteer_address().unwrap(), None);
+    [unpaid, miner, caller].into_iter().for_each(Running::stop);
 }
 
 /// Someone asks for blocks without end and never takes them.

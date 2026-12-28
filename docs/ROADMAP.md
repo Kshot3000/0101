@@ -53,6 +53,7 @@ None of this starts one. Its coins will have no value.
 - [x] Enough places while there are few volunteers: each takes 96 connections, not 32
 - [x] Connections between nodes at home that are not listed anywhere, because volunteers alone cannot pass on full blocks to everyone
 - [x] Screen readers on Linux again, now that there is a fixed version of the library that they need
+- [x] Coins for volunteers: miners share 1% with those that keep their nodes up to date, unless they turn that off
 - [x] Guide for people who want to join, ready for the announcement
 
 ## 5. Needs Kshot

@@ -12,7 +12,7 @@ use std::{
 
 use tempfile::TempDir;
 use zero1_consensus::genesis::Genesis;
-use zero1_core::{keys::Seed, network::Network};
+use zero1_core::{address::Address, keys::Seed, network::Network};
 use zero1_miner::{Error, Event, Miner, Mode, Settings};
 use zero1_node::{
     Config, MiningKeys, Node,
@@ -28,6 +28,15 @@ struct Running {
 
 impl Running {
     fn start(folder: &Path, start_ms: u64, connect: &[SocketAddr]) -> Self {
+        Self::start_for(folder, start_ms, connect, None)
+    }
+
+    fn start_for(
+        folder: &Path,
+        start_ms: u64,
+        connect: &[SocketAddr],
+        reward: Option<Address>,
+    ) -> Self {
         let config = Config {
             folder: folder.to_owned(),
             genesis: Genesis::new(Network::Local, start_ms, "").unwrap(),
@@ -38,6 +47,7 @@ impl Running {
             first_nodes: Vec::new(),
             directory: Vec::new(),
             is_public: false,
+            reward,
             is_direct: false,
             keep_signatures: None,
             verbose: false,
@@ -163,6 +173,7 @@ fn a_lost_connection_is_no_reason_to_worry() {
         threads: 1,
         mode: Mode::Light,
         alone: false,
+        shares: true,
     })
     .unwrap();
     let mut events = Vec::new();
@@ -178,6 +189,62 @@ fn a_lost_connection_is_no_reason_to_worry() {
     assert_eq!(steps(&mut miner, 3), []);
     node.stop();
     assert_eq!(steps(&mut miner, 3), [Event::NoNode]);
+}
+
+#[test]
+fn volunteers_get_their_share() {
+    let folders = [TempDir::new().unwrap(), TempDir::new().unwrap()];
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis();
+    // Long enough ago that mining is as easy as it gets.
+    let start_ms = now as u64 - 6 * 60 * 60 * 1_000;
+    let [own, theirs, other] =
+        [1, 2, 3].map(|number| Seed::from_bytes([number; 32]).derive(0).address());
+    let mut volunteer = Running::start_for(folders[0].path(), start_ms, &[], Some(theirs));
+    let mut node = Running::start(folders[1].path(), start_ms, &[volunteer.listen]);
+    let settings = |place: usize, address: Address, shares| Settings {
+        node: folders[place].path().to_owned(),
+        address: address.to_text(Network::Local),
+        threads: 2,
+        mode: Mode::Light,
+        alone: true,
+        shares,
+    };
+    // The volunteer has to bring a block first.
+    let mut miner = Miner::new(settings(0, other, true)).unwrap();
+    while node.client.volunteer_address().unwrap().is_none() {
+        miner.step(&mut |_| {}).unwrap();
+    }
+    drop(miner);
+
+    let run = |shares, enough: u64| {
+        let mut miner = Miner::new(settings(1, own, shares)).unwrap();
+        let (mut found, mut shared) = (0, 0);
+        // Bringing blocks is what counts, so the time must not run out.
+        while shared == 0 && found < enough {
+            miner
+                .step(&mut |event| match event {
+                    Event::Found(_) => found += 1,
+                    Event::Shared(_) => shared += 1,
+                    _ => {}
+                })
+                .unwrap();
+        }
+        (found, shared)
+    };
+    let (found, shared) = run(true, 1_000);
+    // Two threads may find one at the same moment.
+    assert!((1..=2).contains(&shared) && found >= 20, "{found}, {shared}");
+    let mut coins =
+        |address| node.client.coins(Network::Local, &[address]).unwrap().coins.len() as u64;
+    // The newest block is paid by the next one.
+    assert!(coins(own) >= found - 1);
+    assert!(coins(theirs) <= shared);
+    assert_eq!(run(false, 150).1, 0);
+    // The blocks since then have paid for it.
+    assert_eq!(coins(theirs), shared);
+    assert!(volunteer.blocks() > found);
+    node.stop();
+    volunteer.stop();
 }
 
 /// Stands between a miner and its node, as someone who got into the node could, and has
@@ -223,6 +290,7 @@ fn nobody_can_redirect_the_reward() {
             threads: 1,
             mode: Mode::Light,
             alone: true,
+            shares: true,
         })
         .unwrap();
         miner.step(&mut |_| {})

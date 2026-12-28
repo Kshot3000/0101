@@ -73,6 +73,9 @@ pub enum Request {
         #[serde(default)]
         extra: String,
     },
+    /// Asks where one of the volunteers that keep this node up to date would like to be
+    /// paid. The answer is nothing if there is none. It is another one each time.
+    VolunteerAddress,
     SubmitBlock {
         block: String,
     },
@@ -429,6 +432,11 @@ impl Client {
             })
         };
         read().map_err(|_| ClientError::Unreadable)
+    }
+
+    /// See [`Request::VolunteerAddress`].
+    pub fn volunteer_address(&mut self) -> Result<Option<String>, ClientError> {
+        self.ask(Request::VolunteerAddress)
     }
 
     /// Hands in a mined block and returns its id.

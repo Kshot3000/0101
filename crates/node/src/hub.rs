@@ -499,8 +499,11 @@ impl<P: KeyedPow> Hub<P> {
         };
         let peer = self.peers.get_mut(&id).expect("the caller has checked this");
         match message {
-            // The program around the hub deals with the last two.
-            Message::Ping | Message::GetPartner | Message::Partner { .. } => {}
+            // The program around the hub deals with the last three.
+            Message::Ping
+            | Message::GetPartner
+            | Message::Partner { .. }
+            | Message::RewardAt(_) => {}
             Message::GetHeaders { known } => {
                 let (after, ids, more) = self.ids_after(&known)?;
                 let headers = ids.iter().filter_map(|id| self.chain.header(id).transpose());

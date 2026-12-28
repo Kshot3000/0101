@@ -34,6 +34,8 @@ const RETRY_MEMORY: Duration = Duration::from_secs(10);
 /// How long to go on if the node seems to be behind. This happens for a moment
 /// whenever it connects to others.
 const DOUBT: Duration = Duration::from_secs(30);
+/// One in this many hashes is for a volunteer.
+const SHARE: u64 = 100;
 
 #[derive(Clone, Debug)]
 pub struct Settings {
@@ -45,6 +47,8 @@ pub struct Settings {
     pub mode: Mode,
     /// Whether to mine even if the node knows no other nodes or is behind them.
     pub alone: bool,
+    /// Whether to mine a little for the volunteers that keep the node up to date.
+    pub shares: bool,
 }
 
 /// What people may want to know.
@@ -62,6 +66,8 @@ pub enum Event {
     NoMemory,
     Mining,
     Found(Hash256),
+    /// Found a block that pays a volunteer.
+    Shared(Hash256),
     /// The node did not take a block, for this reason.
     Refused(String),
 }
@@ -106,6 +112,40 @@ pub struct Miner {
     /// By earlier crews.
     hashes: u64,
     hashes_per_block: Option<f64>,
+    share: Share,
+    /// Whom the block pays that was asked for last.
+    payee: Address,
+}
+
+/// Keeps count of what is mined for volunteers. The node has no say in this, because
+/// someone may have got into it.
+#[derive(Default)]
+struct Share {
+    /// All hashes when the current block was started.
+    start: u64,
+    /// Whether that one is for a volunteer.
+    is_shared: bool,
+    /// How many hashes went into the last one that was not.
+    last: u64,
+    /// How many hashes were for volunteers so far.
+    shared: u64,
+}
+
+impl Share {
+    /// Says whether the next block can be for a volunteer, now that there were this many
+    /// `hashes` in all. It probably takes about as many as the last one, and even with
+    /// those, volunteers must not get more than their share.
+    fn is_due(&mut self, hashes: u64) -> bool {
+        let done = hashes - self.start;
+        self.start = hashes;
+        if self.is_shared {
+            self.shared += done;
+        } else if done > 0 {
+            self.last = done;
+        }
+        self.is_shared = false;
+        self.last > 0 && (self.shared + self.last).saturating_mul(SHARE) <= hashes
+    }
 }
 
 impl Miner {
@@ -130,6 +170,8 @@ impl Miner {
             state: None,
             hashes: 0,
             hashes_per_block: None,
+            share: Share::default(),
+            payee: address,
         })
     }
 
@@ -192,7 +234,8 @@ impl Miner {
             // The crew has stopped, so it needs a new block in any case.
             self.seen = None;
             match client.submit_block(block) {
-                Ok(id) => report(Event::Found(id)),
+                Ok(id) if block.coinbase.address == self.address => report(Event::Found(id)),
+                Ok(id) => report(Event::Shared(id)),
                 Err(ClientError::Refused(reason)) => report(Event::Refused(reason)),
                 Err(error) => return Err(error),
             }
@@ -213,15 +256,29 @@ impl Miner {
         if self.seen == now && self.renewed.elapsed() < RENEW {
             return Ok(None);
         }
-        let template = client.template(&self.settings.address, &self.extra)?;
+        let is_due = self.share.is_due(self.hashes());
+        let volunteer = if is_due && self.settings.shares {
+            // Whoever got into the node could send nonsense. That is no reason to stop.
+            client
+                .volunteer_address()?
+                .and_then(|text| Some((read_address(&text).ok()?, text)))
+                .filter(|(address, _)| *address != self.address)
+        } else {
+            None
+        };
+        self.share.is_shared = volunteer.is_some();
+        let (payee, text) =
+            volunteer.unwrap_or_else(|| (self.address, self.settings.address.clone()));
+        self.payee = payee;
+        let template = client.template(&text, &self.extra)?;
         (self.seen, self.renewed) = (now, Instant::now());
         Ok(Some(template))
     }
 
-    /// Whether mining this block pays us. Whoever got into the node could name someone
+    /// Whether mining this block pays us, or a volunteer when it is their turn. Whoever got into the node could name someone
     /// else. Once a block is mined, nobody can change that any more.
     fn is_ours(&self, block: &Block) -> bool {
-        block.coinbase.address == self.address
+        block.coinbase.address == self.payee
             && block.coinbase.extra == self.extra
             && block.header.tx_root == tx_root(&block.coinbase, &block.payments)
     }
@@ -314,6 +371,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn volunteers_never_get_more_than_their_share() {
+        // The lengths of our own turns and of those for volunteers, as someone who got
+        // into the node could choose them by naming new blocks.
+        for (own, shared) in [(1_000, 1_000), (100, 5_000), (5_000, 100)] {
+            let (mut share, mut hashes, mut given) = (Share::default(), 0, 0);
+            for turn in 0..200_000 {
+                let is_due = share.is_due(hashes);
+                assert!(turn > 0 || !is_due);
+                share.is_shared = is_due;
+                let done = if is_due { shared } else { own };
+                hashes += done;
+                given += if is_due { done } else { 0 };
+                assert!(given * SHARE <= hashes + shared * SHARE);
+            }
+            let part = given as f64 / hashes as f64;
+            assert!((0.009..=0.0103).contains(&part), "{part}");
+        }
+        // Without mining in between, it is never due.
+        let mut share = Share::default();
+        assert!((0..10).all(|_| !share.is_due(0)));
+    }
+
+    #[test]
     fn the_next_key_is_ready_before_it_is_needed() {
         let settings = Settings {
             node: PathBuf::new(),
@@ -321,6 +401,7 @@ mod tests {
             threads: 2,
             mode: Mode::Light,
             alone: true,
+            shares: true,
         };
         let mut miner = Miner::new(settings.clone()).unwrap();
         // Others who mine for the same address must not repeat the same work.

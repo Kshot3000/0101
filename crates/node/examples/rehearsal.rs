@@ -60,6 +60,7 @@ fn main() -> Result<(), Error> {
                 first_nodes: Vec::new(),
                 directory: Vec::new(),
                 is_public: false,
+                reward: None,
                 is_direct: *direct == "yes",
                 keep_signatures: Some(FINALITY),
                 verbose: true,
