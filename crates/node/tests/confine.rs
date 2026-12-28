@@ -22,7 +22,7 @@ fn main() {
         return;
     }
     if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
-        assert_eq!(confine(&env::temp_dir()), Ok(Confined::No));
+        assert_eq!(confine(&env::temp_dir(), "--folder"), Ok(Confined::No));
         println!("nothing is limited on this system yet");
         return;
     }
@@ -46,7 +46,7 @@ fn main() {
 }
 
 fn inside(own: &Path, home: &Path) {
-    let confined = confine(own).unwrap();
+    let confined = confine(own, "--folder").unwrap();
     println!("{confined:?}");
     if confined == Confined::No {
         // Some old or unusual Linux.

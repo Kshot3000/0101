@@ -8,7 +8,12 @@ use std::{
 };
 
 use thiserror::Error;
-use zero1_core::{block::Block, hash::Hash256};
+use zero1_core::{
+    address::{Address, AddressError},
+    block::{Block, tx_root},
+    hash::Hash256,
+    network::Network,
+};
 use zero1_node::control::{Client, ClientError, Template};
 
 use crate::{
@@ -65,12 +70,22 @@ pub enum Event {
 pub enum Error {
     #[error(transparent)]
     Node(#[from] ClientError),
+    #[error(transparent)]
+    Address(#[from] AddressError),
+    #[error("the system random number generator failed")]
+    Randomness,
+    #[error(
+        "the node wants this computer to mine for someone else. Something may have got into \
+         the node, so stop it and get the newest version"
+    )]
+    WrongReward,
     #[error("mining cannot start: {0}")]
     Mining(#[from] zero1_randomx::Error),
 }
 
 pub struct Miner {
     settings: Settings,
+    address: Address,
     /// Tells this miner's blocks apart from those of others who use the same
     /// address, so that they never try the same hashes.
     extra: [u8; 16],
@@ -94,12 +109,14 @@ pub struct Miner {
 }
 
 impl Miner {
-    pub fn new(settings: Settings) -> Result<Self, getrandom::Error> {
+    pub fn new(settings: Settings) -> Result<Self, Error> {
+        let address = read_address(&settings.address)?;
         let mut extra = [0; 16];
-        getrandom::fill(&mut extra)?;
+        getrandom::fill(&mut extra).map_err(|_| Error::Randomness)?;
         let (sender, receiver) = mpsc::channel();
         Ok(Self {
             settings,
+            address,
             extra,
             client: None,
             crew: None,
@@ -142,6 +159,7 @@ impl Miner {
             Ok(template)
         });
         match result {
+            Ok(Some(template)) if !self.is_ours(&template.block) => Err(Error::WrongReward),
             Ok(Some(template)) => self.follow(template, report),
             Ok(None) => Ok(()),
             // The node hangs up when it hears nothing for long, for example while
@@ -198,6 +216,14 @@ impl Miner {
         let template = client.template(&self.settings.address, &self.extra)?;
         (self.seen, self.renewed) = (now, Instant::now());
         Ok(Some(template))
+    }
+
+    /// Whether mining this block pays us. Whoever got into the node could name someone
+    /// else. Once a block is mined, nobody can change that any more.
+    fn is_ours(&self, block: &Block) -> bool {
+        block.coinbase.address == self.address
+            && block.coinbase.extra == self.extra
+            && block.header.tx_root == tx_root(&block.coinbase, &block.payments)
     }
 
     fn follow(&mut self, template: Template, report: &mut impl FnMut(Event)) -> Result<(), Error> {
@@ -267,10 +293,22 @@ impl Miner {
     }
 }
 
+/// The node says whether the address belongs to its network.
+fn read_address(text: &str) -> Result<Address, AddressError> {
+    let mut result = Err(AddressError::Malformed);
+    for network in [Network::Main, Network::Test, Network::Local] {
+        result = Address::from_text(text, network);
+        if !matches!(result, Err(AddressError::WrongNetwork)) {
+            break;
+        }
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use zero1_consensus::genesis::Genesis;
-    use zero1_core::{network::Network, pow::CompactTarget};
+    use zero1_core::{keys::Seed, pow::CompactTarget};
     use zero1_randomx::Verifier;
 
     use super::*;
@@ -279,7 +317,7 @@ mod tests {
     fn the_next_key_is_ready_before_it_is_needed() {
         let settings = Settings {
             node: PathBuf::new(),
-            address: String::new(),
+            address: Seed::from_bytes([1; 32]).derive(0).address().to_text(Network::Local),
             threads: 2,
             mode: Mode::Light,
             alone: true,

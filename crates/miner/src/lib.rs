@@ -3,6 +3,7 @@
 //! The [`Miner`] asks the node what to mine and hands in what it finds. A
 //! [`Crew`] of threads does the hashing, in [`Memory`] made for one mining key.
 
+pub mod command;
 mod crew;
 mod memory;
 mod miner;

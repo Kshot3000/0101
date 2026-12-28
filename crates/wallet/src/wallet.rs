@@ -90,9 +90,19 @@ pub enum Error {
              again the next time it is used. Do not pay a second time"
     )]
     Unconfirmed(ClientError),
+    #[error(
+        "the node asks for a fee far above the usual one. Do not pay now. If this lasts, \
+         something may be wrong with the node, so start it again with a newer version"
+    )]
+    AbsurdFee,
     #[error("the wallet made a payment that does not follow the rules")]
     Internal,
 }
+
+/// The highest fee that a node can ask for, a thousand times the usual one. An ordinary
+/// payment then costs 1.5 coins. Whoever got into the node could otherwise burn
+/// everything as a fee, or earn it, if nobody looks closely.
+const MAX_FEE_RATE: FeeRate = FeeRate(20_000_000);
 
 /// What a wallet needs from a node.
 pub trait NodeLink {
@@ -515,6 +525,9 @@ impl Wallet {
         }
         if self.addresses.len() <= self.contents.used {
             return Err(Error::Locked);
+        }
+        if view.min_fee_rate > MAX_FEE_RATE {
+            return Err(Error::AbsurdFee);
         }
         let funds = Funds {
             coins: &view.spendable,

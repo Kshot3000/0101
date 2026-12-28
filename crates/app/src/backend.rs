@@ -1,15 +1,14 @@
 //! What works behind the window: a node, a wallet and a miner.
 //!
-//! Each has a thread of its own, so the window never has to wait for them. The one
-//! of the node only watches a program of its own. They keep a [`State`] up to date,
+//! Each has a thread of its own, so the window never has to wait for them. Those of the
+//! node and the miner only watch programs of their own. They keep a [`State`] up to date,
 //! which the window shows, and answer its [`Command`]s with [`Event`]s.
 
 use std::{
-    cell::Cell,
     fs,
-    io::{ErrorKind, Read},
+    io::{self, BufRead, BufReader, ErrorKind, Read},
     path::{Path, PathBuf},
-    process::{self, Stdio},
+    process::{self, Child, Stdio},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, Ordering},
@@ -20,7 +19,7 @@ use std::{
 };
 
 use zero1_core::{address::Address, amount::Amount, network::Network};
-use zero1_miner::{Event as MinerEvent, Miner, Mode, Settings};
+use zero1_miner::{Mode, command::Report};
 use zero1_node::{
     Joining,
     control::{Client, ClientError, Status},
@@ -37,8 +36,12 @@ const LOOK_SOON: Duration = Duration::from_secs(1);
 /// How often to look whether a node that someone else started still runs, and
 /// to try again if ours cannot start.
 const RETRY: Duration = Duration::from_secs(2);
-/// The speed shown is that of the time since the last one, which this long ago.
-const MEASURE: Duration = Duration::from_secs(5);
+/// How much of the complaints of the node or the miner to keep, in bytes.
+const MAX_ERRORS: u64 = 10_000;
+/// How long a report of the miner can be, in bytes.
+const MAX_REPORT: u64 = 1_000;
+/// With this as its first argument, the program is a miner without a window.
+pub const MINER: &str = "miner";
 /// How long to wait for everything to end when the window closes. Nothing gets
 /// lost if it takes longer.
 const PATIENCE: Duration = Duration::from_secs(10);
@@ -59,6 +62,7 @@ pub struct Options {
     pub node: NodeProgram,
 }
 
+/// It is also the miner, if its first argument is [`MINER`].
 #[derive(Clone, Debug)]
 pub struct NodeProgram {
     pub path: PathBuf,
@@ -422,22 +426,24 @@ impl Backend {
         }
         let mode = self.options.mode;
         let mode = mode.unwrap_or(if Mode::Fast.fits() { Mode::Fast } else { Mode::Light });
-        let settings = Settings {
-            node: self.options.node_folder(),
-            address: purse.address.clone(),
-            threads: self.options.threads,
-            mode,
-            // Blocks that build on old ones would earn nothing.
-            alone: !self.is_shared(),
-        };
+        let mut command = process::Command::new(&self.options.node.path);
+        command.arg(MINER).arg("--node").arg(self.options.node_folder());
+        command.args(["--address", &purse.address]);
+        command.args(["--threads", &self.options.threads.to_string()]);
+        command.args(["--report", "--until-closed"]);
+        command.arg(if mode == Mode::Light { "--light" } else { "--fast" });
+        if !self.is_shared() {
+            // Otherwise, blocks that build on old ones would earn nothing.
+            command.arg("--alone");
+        }
         state.mining = Mining::Preparing;
         drop(state);
         self.stop_mining = Arc::default();
         let (state, stop, wake) = (self.state.clone(), self.stop_mining.clone(), self.wake.clone());
-        // Dropping the miner frees its memory, so the thread shows that it has
-        // ended only after that.
+        // The memory is free once the program has ended, so the thread shows that only
+        // then.
         self.threads.push(thread::spawn(move || {
-            let result = mine(settings, &state, &stop, &wake);
+            let result = mine(command, mode == Mode::Light, &state, &stop, &wake);
             lock(&state).mining = result.map_or_else(Mining::Failed, |()| Mining::Off);
             wake();
         }));
@@ -521,12 +527,7 @@ fn run_program(
     }
     command.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
     let mut child = command.spawn().map_err(|error| format!("The node cannot start: {error}"))?;
-    let mut errors = child.stderr.take().expect("it was asked for");
-    let errors = thread::spawn(move || {
-        let mut text = String::new();
-        let _ = errors.read_to_string(&mut text);
-        text
-    });
+    let errors = read_errors(&mut child);
     // The node stops when this is dropped, even if this program crashes.
     let mut input = child.stdin.take();
     let mut end = None;
@@ -548,13 +549,10 @@ fn run_program(
         thread::sleep(Duration::from_millis(20));
     };
     drop(input);
-    let errors = errors.join().unwrap_or_default();
     if status.success() {
         return Ok(());
     }
-    let text = errors.trim();
-    let text = text.strip_prefix("Error: ").unwrap_or(text);
-    Err(if text.is_empty() { format!("The node ended: {status}") } else { text.into() })
+    Err(what_it_said(errors).unwrap_or_else(|| format!("The node ended: {status}")))
 }
 
 /// Shows what the node does until it can no longer be reached or `is_over`.
@@ -599,66 +597,102 @@ fn watch_node(
     }
 }
 
-fn mine(settings: Settings, state: &Shared, stop: &AtomicBool, wake: &Wake) -> Result<(), String> {
-    let is_light = settings.mode == Mode::Light;
-    let mut miner = Miner::new(settings).map_err(|error| error.to_string())?;
-    // When the last measurement began, and the hashes until then. `None` while it
-    // does not mine.
-    let mut measured = None;
-    let show = |mining: Mining| {
-        let mut state = lock(state);
-        // Whoever pressed the button should see that it did something.
-        if state.mining != Mining::Stopping {
-            state.mining = mining;
-        }
-        drop(state);
-        wake();
-    };
-    while !stop.load(Ordering::Relaxed) {
-        // Whether it has begun or stopped to mine.
-        let change = Cell::new(None);
-        let pause = |mining| {
-            change.set(Some(false));
-            show(mining);
-        };
-        let result = miner.step(&mut |event| match event {
-            MinerEvent::NoNode => pause(Mining::Waiting("Waiting for the node")),
-            MinerEvent::Behind { has_connections: false } => {
-                pause(Mining::Waiting("Waiting for a connection to others"))
-            }
-            MinerEvent::Behind { .. } => pause(Mining::Waiting("Waiting for the newest blocks")),
-            MinerEvent::NoMemory => {
-                pause(Mining::Waiting("Waiting for other programs to free some memory"))
-            }
-            MinerEvent::Preparing => pause(Mining::Preparing),
-            MinerEvent::Mining => {
-                change.set(Some(true));
-                show(Mining::On { speed: None, pace: None, is_light });
-            }
-            MinerEvent::Found(_) => {
-                lock(state).found += 1;
+/// Mines with a program of its own until `stop` is set. All that a miner hears comes from
+/// the node, so neither should be where the keys of the wallet are.
+fn mine(
+    mut command: process::Command,
+    is_light: bool,
+    state: &Shared,
+    stop: &AtomicBool,
+    wake: &Wake,
+) -> Result<(), String> {
+    command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command.spawn().map_err(|error| format!("The miner cannot start: {error}"))?;
+    let errors = read_errors(&mut child);
+    let output = child.stdout.take().expect("it was asked for");
+    let reports = {
+        let (state, wake) = (state.clone(), wake.clone());
+        thread::spawn(move || {
+            // Whoever got into it could send a line that never ends.
+            let mut output = BufReader::new(output);
+            let mut line = String::new();
+            while let Ok(1..) = output.by_ref().take(MAX_REPORT).read_line(&mut line) {
+                let Ok(report) = serde_json::from_str(&line) else { return };
+                show_report(report, is_light, &state);
                 wake();
+                line.clear();
             }
-            // Happens when two threads find a block at the same moment, or when
-            // the clock was changed. The search goes on.
-            MinerEvent::Refused(_) => {}
-        });
-        result.map_err(|error| error.to_string())?;
-        if let Some(is_mining) = change.get() {
-            measured = is_mining.then(|| (Instant::now(), miner.hashes()));
+        })
+    };
+    // The miner stops when this is dropped, even if this program crashes.
+    let mut input = child.stdin.take();
+    let mut end = None;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(error) => return Err(error.to_string()),
         }
-        if let Some((last, hashes)) = measured
-            && last.elapsed() >= MEASURE
-        {
-            let speed = (miner.hashes() - hashes) as f64 / last.elapsed().as_secs_f64();
-            if speed > 0.0 {
-                let pace = miner.hashes_per_block().map(|hashes| hashes / speed);
-                show(Mining::On { speed: Some(speed), pace, is_light });
+        // Without reports, nobody could tell what it does.
+        if stop.load(Ordering::Relaxed) || reports.is_finished() {
+            input = None;
+            if Instant::now() > *end.get_or_insert_with(|| Instant::now() + PATIENCE / 2) {
+                let _ = child.kill();
             }
-            measured = Some((Instant::now(), miner.hashes()));
         }
+        thread::sleep(Duration::from_millis(20));
+    };
+    drop(input);
+    let _ = reports.join();
+    if stop.load(Ordering::Relaxed) {
+        return Ok(());
     }
-    Ok(())
+    Err(what_it_said(errors).unwrap_or_else(|| format!("The miner ended: {status}")))
+}
+
+fn show_report(report: Report, is_light: bool, state: &Shared) {
+    let mining = match report {
+        Report::Found => {
+            lock(state).found += 1;
+            return;
+        }
+        Report::NoNode => Mining::Waiting("Waiting for the node"),
+        Report::Behind { has_connections: false } => {
+            Mining::Waiting("Waiting for a connection to others")
+        }
+        Report::Behind { .. } => Mining::Waiting("Waiting for the newest blocks"),
+        Report::NoMemory => Mining::Waiting("Waiting for other programs to free some memory"),
+        Report::Preparing => Mining::Preparing,
+        Report::Mining => Mining::On { speed: None, pace: None, is_light },
+        Report::Speed { hashes_per_second, seconds_per_block } => {
+            Mining::On { speed: Some(hashes_per_second), pace: seconds_per_block, is_light }
+        }
+    };
+    let mut state = lock(state);
+    // Whoever pressed the button should see that it did something.
+    if state.mining != Mining::Stopping {
+        state.mining = mining;
+    }
+}
+
+/// Collects what a program complains about.
+fn read_errors(child: &mut Child) -> JoinHandle<String> {
+    let mut errors = child.stderr.take().expect("it was asked for");
+    thread::spawn(move || {
+        let mut text = Vec::new();
+        let _ = errors.by_ref().take(MAX_ERRORS).read_to_end(&mut text);
+        // It must not wait for someone to read the rest.
+        let _ = io::copy(&mut errors, &mut io::sink());
+        String::from_utf8_lossy(&text).into_owned()
+    })
+}
+
+/// Why a program ended, in its own words.
+fn what_it_said(errors: JoinHandle<String>) -> Option<String> {
+    let errors = errors.join().unwrap_or_default();
+    // Other lines are only remarks.
+    let text = errors.split_once("Error: ").map_or(&*errors, |(_, text)| text).trim();
+    (!text.is_empty()).then(|| text.to_owned())
 }
 
 /// Why a command did not work.

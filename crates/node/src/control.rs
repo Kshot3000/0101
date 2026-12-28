@@ -309,6 +309,24 @@ fn write_private(path: &Path, text: &str) -> io::Result<()> {
     options.open(path)?.write_all(text.as_bytes())
 }
 
+/// Reads the file of the node. A stranger who got into the node could put something else
+/// in its place that never ends, or a link to it.
+fn read_small(path: &Path) -> io::Result<String> {
+    const MAX_BYTES: u64 = 1_000;
+    if !fs::symlink_metadata(path)?.is_file() {
+        return Err(io::Error::other("control.json is not a file"));
+    }
+    let mut text = String::new();
+    fs::File::open(path)?.take(MAX_BYTES).read_to_string(&mut text)?;
+    Ok(text)
+}
+
+/// What the node says is shown in terminals, where some characters are commands.
+fn harmless(text: &str) -> String {
+    const MAX_LENGTH: usize = 500;
+    text.chars().filter(|letter| !letter.is_control()).take(MAX_LENGTH).collect()
+}
+
 fn answer(stream: &TcpStream, secret: &str, ask: &impl Fn(Request) -> Reply) -> io::Result<()> {
     stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(FIRST_LINE_TIME))?;
@@ -377,11 +395,10 @@ pub struct Client {
 impl Client {
     /// Connects to the node that uses this folder.
     pub fn open(folder: &Path) -> Result<Self, ClientError> {
-        let text =
-            fs::read_to_string(folder.join(FILE_NAME)).map_err(|error| match error.kind() {
-                io::ErrorKind::NotFound => ClientError::NotRunning,
-                _ => error.into(),
-            })?;
+        let text = read_small(&folder.join(FILE_NAME)).map_err(|error| match error.kind() {
+            io::ErrorKind::NotFound => ClientError::NotRunning,
+            _ => error.into(),
+        })?;
         // A node that is just starting may not have written all of it yet.
         let file: ControlFile = serde_json::from_str(&text).map_err(|_| ClientError::NotRunning)?;
         // A node that was stopped by force leaves the file behind.
@@ -493,7 +510,33 @@ impl Client {
         match serde_json::from_str(&line).map_err(|_| ClientError::Unreadable)? {
             Answer::Ok(value) => serde_json::from_value(value).map_err(|_| ClientError::Unreadable),
             Answer::Error(error) if error == STOPPING => Err(ClientError::NotRunning),
-            Answer::Error(error) => Err(ClientError::Refused(error)),
+            Answer::Error(error) => Err(ClientError::Refused(harmless(&error))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_node_that_was_taken_over_cannot_send_commands_to_the_terminal() {
+        assert_eq!(harmless("no\u{1b}]0;title\u{7}\r\n\u{9b}2J, Zoë"), "no]0;title2J, Zoë");
+        assert_eq!(harmless(&"a".repeat(10_000)).len(), 500);
+    }
+
+    #[test]
+    fn only_a_small_file_is_read() {
+        let folder = tempfile::TempDir::new().unwrap();
+        let path = folder.path().join(FILE_NAME);
+        assert!(matches!(Client::open(folder.path()), Err(ClientError::NotRunning)));
+        fs::write(&path, "x".repeat(5_000)).unwrap();
+        assert_eq!(read_small(&path).unwrap().len(), 1_000);
+        #[cfg(unix)]
+        {
+            fs::remove_file(&path).unwrap();
+            std::os::unix::fs::symlink("/dev/zero", &path).unwrap();
+            assert!(read_small(&path).is_err());
         }
     }
 }

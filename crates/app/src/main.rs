@@ -11,7 +11,7 @@ use eframe::{
 };
 use zero1_app::{
     App,
-    backend::{Backend, NodeProgram, Options},
+    backend::{Backend, MINER, NodeProgram, Options},
     look,
 };
 use zero1_consensus::genesis::Genesis;
@@ -46,7 +46,7 @@ To rehearse the test network with \"--network test\" and a --folder of its own:
 const NOT_STARTED: &str = "the public test network has not started yet. \
     Watch https://github.com/Kshot3000/0101 for the date, and get the newest version then";
 
-/// With this as its first argument, the program is a node without a window.
+/// With these as its first argument, the program is a node or a miner without a window.
 const NODE: &str = "node";
 
 type Error = Box<dyn std::error::Error>;
@@ -54,6 +54,9 @@ type Error = Box<dyn std::error::Error>;
 fn main() -> ExitCode {
     if env::args().nth(1).as_deref() == Some(NODE) {
         return command::main("zero1 node", env::args().skip(2));
+    }
+    if env::args().nth(1).as_deref() == Some(MINER) {
+        return zero1_miner::command::main("zero1 miner", env::args().skip(2));
     }
     match run(env::args().skip(1)) {
         Ok(()) => ExitCode::SUCCESS,
