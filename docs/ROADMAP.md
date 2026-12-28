@@ -43,7 +43,7 @@ None of this starts one. Its coins will have no value.
 - [x] Finding the first nodes without typing an address: a built-in list, tried only when no other node can be reached. It is empty until there are first nodes
 - [x] Taking connections at home: ask the router to let them in, and make room for new nodes when all places are taken
 - [x] The test network in the program with a window: join others, share blocks, and show how far the first sync is
-- [ ] Dress rehearsal on one computer: many real nodes with the delays and bandwidth of home connections, and full blocks for hours
+- [x] Dress rehearsal on one computer: many real nodes with the delays and bandwidth of home connections, and full blocks for hours
 - [x] Finding the first nodes without any servers: volunteers list theirs in the public address book of BitTorrent programs. Every other node stays unlisted, takes no calls and leaves the router closed
 - [x] Protecting the computer on Linux and macOS: the node runs apart from the wallet, with access only to its own folder and the network, so that a hole in it cannot reach anything else
 - [x] The same protection on Windows
