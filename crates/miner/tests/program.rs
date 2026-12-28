@@ -236,11 +236,10 @@ fn volunteers_get_their_share() {
     assert!((1..=2).contains(&shared) && found >= 20, "{found}, {shared}");
     let mut coins =
         |address| node.client.coins(Network::Local, &[address]).unwrap().coins.len() as u64;
-    // The newest block is paid by the next one.
-    assert!(coins(own) >= found - 1);
     assert!(coins(theirs) <= shared);
     assert_eq!(run(false, 150).1, 0);
-    // The blocks since then have paid for it.
+    // Later blocks pay for the newest ones, and by now there are many.
+    assert!(coins(own) >= found);
     assert_eq!(coins(theirs), shared);
     assert!(volunteer.blocks() > found);
     node.stop();
