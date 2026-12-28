@@ -43,7 +43,7 @@ pub fn confine(folder: &Path, option: &str) -> Result<Confined, String> {
 
 #[cfg(target_os = "linux")]
 mod system {
-    use std::{collections::BTreeMap, env::consts::ARCH, fs};
+    use std::{collections::BTreeMap, env::consts::ARCH, fs, process};
 
     use landlock::{
         ABI, Access, AccessFs, BitFlags, Ruleset, RulesetAttr, RulesetCreatedAttr, RulesetError,
@@ -79,26 +79,52 @@ mod system {
     ];
 
     /// What a node never does, but a stranger could use to get around the rest.
-    const FORBIDDEN: [i64; 17] = [
+    const FORBIDDEN: &[i64] = &[
         libc::SYS_add_key,
         libc::SYS_bpf,
         libc::SYS_execve,
         libc::SYS_execveat,
+        // A copy of itself could stay after the owner has stopped it.
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_fork,
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_vfork,
         // This could do everything else, past this filter.
         libc::SYS_io_uring_setup,
         libc::SYS_keyctl,
         libc::SYS_kill,
         libc::SYS_mount,
+        libc::SYS_mq_open,
+        // Memory and messages that other programs of the same user share, for example
+        // with what draws the screen.
+        libc::SYS_msgctl,
+        libc::SYS_msgget,
+        libc::SYS_msgrcv,
+        libc::SYS_msgsnd,
         libc::SYS_perf_event_open,
         libc::SYS_pidfd_open,
+        libc::SYS_pidfd_send_signal,
         libc::SYS_process_vm_readv,
         libc::SYS_process_vm_writev,
         libc::SYS_ptrace,
         libc::SYS_request_key,
+        libc::SYS_rt_sigqueueinfo,
+        libc::SYS_rt_tgsigqueueinfo,
+        libc::SYS_semctl,
+        libc::SYS_semget,
+        libc::SYS_semop,
+        libc::SYS_semtimedop,
         libc::SYS_setns,
+        libc::SYS_shmat,
+        libc::SYS_shmctl,
+        libc::SYS_shmget,
+        libc::SYS_tkill,
         libc::SYS_unshare,
         libc::SYS_userfaultfd,
     ];
+
+    /// Some systems have a second number for each call, which has this added.
+    const X32: i64 = 0x4000_0000;
 
     /// These type into the terminal that the program was started from. Whatever they
     /// type would run there once the program ends, without any limits.
@@ -112,8 +138,10 @@ mod system {
         let files = limit_files(folder).map_err(|error| error.to_string())?;
         let is_filtered = match TargetArch::try_from(ARCH) {
             Ok(arch) => {
-                let filter = filter(arch).map_err(|error| error.to_string())?;
-                apply_filter(&filter).map_err(|error| error.to_string())?;
+                for filter in [filter(arch), no_new_clone(arch)] {
+                    let filter = filter.map_err(|error| error.to_string())?;
+                    apply_filter(&filter).map_err(|error| error.to_string())?;
+                }
                 true
             }
             Err(_) => false,
@@ -132,21 +160,44 @@ mod system {
         });
         let other_network = other_network.into_iter().collect::<Result<_, _>>()?;
         // Without a rule, a call is always refused.
-        let mut calls: BTreeMap<_, _> = FORBIDDEN.map(|call| (call, Vec::new())).into();
+        let mut calls: BTreeMap<_, _> = FORBIDDEN.iter().map(|call| (*call, Vec::new())).collect();
         calls.insert(libc::SYS_socket, vec![SeccompRule::new(other_network)?]);
         let typing = TYPING.map(|request| {
             let (size, equal) = (SeccompCmpArgLen::Dword, SeccompCmpOp::Eq);
             SeccompRule::new(vec![SeccompCondition::new(1, size, equal, request.into())?])
         });
         calls.insert(libc::SYS_ioctl, typing.into_iter().collect::<Result<_, _>>()?);
+        let one_rule = |place, size, operator, value| {
+            let condition = SeccompCondition::new(place, size, operator, value)?;
+            Ok::<_, seccompiler::BackendError>(vec![SeccompRule::new(vec![condition])?])
+        };
+        // Threads are fine, but not copies of the program.
+        let thread = libc::CLONE_THREAD as u64;
+        let no_thread = SeccompCmpOp::MaskedEq(thread);
+        calls.insert(libc::SYS_clone, one_rule(0, SeccompCmpArgLen::Qword, no_thread, 0)?);
+        // The system ends a program that has failed with a signal from itself.
+        let own = u64::from(process::id());
+        let to_others = one_rule(0, SeccompCmpArgLen::Dword, SeccompCmpOp::Ne, own)?;
+        calls.insert(libc::SYS_tgkill, to_others);
         if arch == TargetArch::x86_64 {
-            // Some systems have a second number for each call.
-            const X32: i64 = 0x4000_0000;
+            // For these it is a different one: ioctl, execve, ptrace, rt_sigqueueinfo,
+            // rt_tgsigqueueinfo, process_vm_readv, process_vm_writev and execveat.
+            const OTHERS: [i64; 8] = [514, 520, 521, 524, 536, 539, 540, 545];
             let again: Vec<_> =
                 calls.iter().map(|(call, rules)| (call | X32, rules.clone())).collect();
             calls.extend(again);
+            calls.extend(OTHERS.map(|call| (call | X32, Vec::new())));
         }
         let refuse = SeccompAction::Errno(libc::EACCES as u32);
+        SeccompFilter::new(calls, SeccompAction::Allow, refuse, arch)?.try_into()
+    }
+
+    /// A filter can't see whether the newer form of `clone` starts a thread. If it does
+    /// not seem to exist, programs use the older one.
+    fn no_new_clone(arch: TargetArch) -> Result<BpfProgram, seccompiler::BackendError> {
+        let numbers = [libc::SYS_clone3, libc::SYS_clone3 | X32];
+        let calls = numbers.map(|call| (call, Vec::new())).into();
+        let refuse = SeccompAction::Errno(libc::ENOSYS as u32);
         SeccompFilter::new(calls, SeccompAction::Allow, refuse, arch)?.try_into()
     }
 
@@ -182,7 +233,8 @@ mod system {
     /// are out of reach, except for those that look up names on the internet. The folder
     /// itself has to stay, because the next start would follow a link in its place.
     /// Without the rule about devices, it could type into the terminal that it was
-    /// started from, and that would run there without any limits.
+    /// started from, and that would run there without any limits. The rule after it is
+    /// about memory that other programs share.
     const RULES: &str = r#"(version 1)
 (allow default)
 (deny file-write*)
@@ -195,6 +247,7 @@ mod system {
 (allow process-exec* (literal (param "PROGRAM")))
 (deny process-fork)
 (deny file-ioctl)
+(deny ipc-sysv*)
 (deny appleevent-send)
 (deny network-outbound (remote unix-socket))
 (allow network-outbound (literal "/private/var/run/mDNSResponder"))

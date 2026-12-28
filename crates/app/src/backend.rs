@@ -22,7 +22,7 @@ use zero1_core::{address::Address, amount::Amount, network::Network};
 use zero1_miner::{Mode, command::Report};
 use zero1_node::{
     Joining,
-    control::{Client, ClientError, Status},
+    control::{Client, ClientError, Status, harmless},
 };
 use zero1_wallet::{
     Cost, Error as WalletError, Plan, PlanError, State as SentState, Target, View, Wallet,
@@ -737,8 +737,9 @@ fn read_errors(child: &mut Child) -> JoinHandle<String> {
 fn what_it_said(errors: JoinHandle<String>) -> Option<String> {
     let errors = errors.join().unwrap_or_default();
     // Other lines are only remarks.
-    let text = errors.split_once("Error: ").map_or(&*errors, |(_, text)| text).trim();
-    (!text.is_empty()).then(|| text.to_owned())
+    let text = errors.split_once("Error: ").map_or(&*errors, |(_, text)| text);
+    let text = harmless(&text.split_whitespace().collect::<Vec<_>>().join(" "));
+    (!text.is_empty()).then_some(text)
 }
 
 /// Why a command did not work.
