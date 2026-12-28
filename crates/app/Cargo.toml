@@ -17,6 +17,7 @@ path = "src/main.rs"
 
 [dependencies]
 eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "wayland", "x11"] }
+serde_json = "1.0.157"
 zero1-consensus = { version = "0.1.0", path = "../consensus" }
 zero1-core = { version = "0.1.0", path = "../core" }
 zero1-miner = { version = "0.1.0", path = "../miner" }
@@ -39,6 +40,5 @@ rfd = { version = "0.17.2", default-features = false }
 
 [dev-dependencies]
 egui_kittest = "0.38.1"
-serde_json = "1.0.157"
 tempfile = "3.27.0"
 

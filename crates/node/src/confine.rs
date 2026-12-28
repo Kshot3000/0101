@@ -1,15 +1,16 @@
-//! Limits what a node can do on its computer.
+//! Limits what a node or a miner can do on its computer.
 //!
 //! A node talks to strangers. If one of them ever finds a hole in it, they should
 //! not get at the wallet, or at anything else that its owner has. So the program
 //! gives up what it doesn't need before it talks to anyone: it can write only in
 //! its own folder, cannot read the files of its owner, and cannot start programs.
-//! There is no way back.
+//! There is no way back. A miner does the same, because all that it hears comes from
+//! the node.
 //!
 //! - Linux does this through [Landlock], which programs can use without any special
 //!   rights. Older versions of Linux know only parts of it, or none. A filter for
 //!   system calls also keeps the node from other programs, such as the one that
-//!   draws the screen, which could do for it what it cannot do itself.
+//!   draws the screen or the terminal, which could do for it what it cannot do itself.
 //! - macOS does it only for programs that are started inside, so this one starts
 //!   itself again through `sandbox-exec`.
 //! - Windows also does it only for programs that are started inside. So this one
@@ -32,11 +33,12 @@ pub enum Confined {
 
 /// Gives up everything but `folder`, which has to exist, and the network. This has
 /// to come before other threads start, because those would keep what they can do. On
-/// macOS and Windows, it returns only in the program that starts inside.
-pub fn confine(folder: &Path) -> Result<Confined, String> {
+/// macOS and Windows, it returns only in the program that starts inside. `option` is the
+/// one that tells this program its folder.
+pub fn confine(folder: &Path, option: &str) -> Result<Confined, String> {
     // Windows has a second form for paths, which not every part of it understands.
     let folder = if cfg!(windows) { path::absolute(folder) } else { folder.canonicalize() };
-    system::confine(&folder.map_err(|error| error.to_string())?)
+    system::confine(&folder.map_err(|error| error.to_string())?, option)
 }
 
 #[cfg(target_os = "linux")]
@@ -98,11 +100,15 @@ mod system {
         libc::SYS_userfaultfd,
     ];
 
+    /// These type into the terminal that the program was started from. Whatever they
+    /// type would run there once the program ends, without any limits.
+    const TYPING: [u32; 2] = [libc::TIOCSTI as u32, libc::TIOCLINUX as u32];
+
     /// The internet, and what the system says about its connections. What is missing
     /// here leads to other programs on this computer.
     const NETWORKS: [i32; 3] = [libc::AF_INET, libc::AF_INET6, libc::AF_NETLINK];
 
-    pub fn confine(folder: &Path) -> Result<Confined, String> {
+    pub fn confine(folder: &Path, _option: &str) -> Result<Confined, String> {
         let files = limit_files(folder).map_err(|error| error.to_string())?;
         let is_filtered = match TargetArch::try_from(ARCH) {
             Ok(arch) => {
@@ -128,6 +134,11 @@ mod system {
         // Without a rule, a call is always refused.
         let mut calls: BTreeMap<_, _> = FORBIDDEN.map(|call| (call, Vec::new())).into();
         calls.insert(libc::SYS_socket, vec![SeccompRule::new(other_network)?]);
+        let typing = TYPING.map(|request| {
+            let (size, equal) = (SeccompCmpArgLen::Dword, SeccompCmpOp::Eq);
+            SeccompRule::new(vec![SeccompCondition::new(1, size, equal, request.into())?])
+        });
+        calls.insert(libc::SYS_ioctl, typing.into_iter().collect::<Result<_, _>>()?);
         if arch == TargetArch::x86_64 {
             // Some systems have a second number for each call.
             const X32: i64 = 0x4000_0000;
@@ -170,6 +181,8 @@ mod system {
     /// Other programs, which could start more programs,
     /// are out of reach, except for those that look up names on the internet. The folder
     /// itself has to stay, because the next start would follow a link in its place.
+    /// Without the rule about devices, it could type into the terminal that it was
+    /// started from, and that would run there without any limits.
     const RULES: &str = r#"(version 1)
 (allow default)
 (deny file-write*)
@@ -181,6 +194,7 @@ mod system {
 (deny process-exec*)
 (allow process-exec* (literal (param "PROGRAM")))
 (deny process-fork)
+(deny file-ioctl)
 (deny appleevent-send)
 (deny network-outbound (remote unix-socket))
 (allow network-outbound (literal "/private/var/run/mDNSResponder"))
@@ -195,7 +209,7 @@ mod system {
 (allow signal (target self))
 "#;
 
-    pub fn confine(folder: &Path) -> Result<Confined, String> {
+    pub fn confine(folder: &Path, _option: &str) -> Result<Confined, String> {
         if env::var_os(INSIDE).is_some() {
             return Ok(Confined::Fully);
         }
@@ -224,7 +238,7 @@ mod system {
 
     use super::*;
 
-    pub fn confine(folder: &Path) -> Result<Confined, String> {
+    pub fn confine(folder: &Path, option: &str) -> Result<Confined, String> {
         match zero1_confine::limits(folder).map_err(|error| error.to_string())? {
             Limits::All => return Ok(Confined::Fully),
             Limits::Most => return Ok(Confined::Partly),
@@ -233,7 +247,7 @@ mod system {
         // It starts in the folder, because it couldn't use the current one. So a path
         // that depends on that would mislead it. The last one counts.
         let mut arguments: Vec<_> = env::args_os().skip(1).collect();
-        arguments.extend(["--folder".into(), folder.into()]);
+        arguments.extend([option.into(), folder.into()]);
         let code = zero1_confine::run(folder, &arguments);
         process::exit(code.map_err(|error| error.to_string())?)
     }
@@ -243,7 +257,7 @@ mod system {
 mod system {
     use super::*;
 
-    pub fn confine(_folder: &Path) -> Result<Confined, String> {
+    pub fn confine(_folder: &Path, _option: &str) -> Result<Confined, String> {
         Ok(Confined::No)
     }
 }

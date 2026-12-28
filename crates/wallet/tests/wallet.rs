@@ -323,6 +323,12 @@ fn refused_payments_leave_no_trace() {
     assert_eq!(wallet.sent(), []);
     let view = wallet.update(&mut node).unwrap();
     assert_eq!(view.balance(), units(5 * 84 * COIN));
+    // Whoever got into the node could ask for everything as a fee.
+    let mut absurd = wallet.update(&mut node).unwrap();
+    absurd.min_fee_rate.0 *= 1_001;
+    for target in [Target::Pay(to, units(COIN)), Target::PayAll(to)] {
+        assert!(matches!(wallet.plan(&absurd, target, 1), Err(Error::AbsurdFee)));
+    }
     // Paying a multiple of the fee works.
     let plan = |times| wallet.plan(&view, Target::Pay(to, units(COIN)), times).unwrap();
     assert_eq!(plan(3).fee.units(), 3 * plan(1).fee.units());

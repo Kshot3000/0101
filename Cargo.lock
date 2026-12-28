@@ -4820,8 +4820,10 @@ name = "zero1-confine"
 version = "0.1.0"
 dependencies = [
  "getrandom 0.4.4",
+ "libc",
  "tempfile",
  "windows-sys 0.61.2",
+ "zero1-node",
 ]
 
 [[package]]
@@ -4856,6 +4858,8 @@ name = "zero1-miner"
 version = "0.1.0"
 dependencies = [
  "getrandom 0.4.4",
+ "serde",
+ "serde_json",
  "sysinfo",
  "tempfile",
  "thiserror 2.0.24",

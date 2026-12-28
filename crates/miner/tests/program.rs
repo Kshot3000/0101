@@ -1,8 +1,8 @@
 //! Runs the miner program with real nodes and the real mining hash.
 
 use std::{
-    io::{BufRead, BufReader},
-    net::SocketAddr,
+    io::{BufRead, BufReader, Write},
+    net::{SocketAddr, TcpListener, TcpStream},
     path::Path,
     process::{Child, Command, Stdio},
     sync::mpsc::{self, Receiver},
@@ -13,8 +13,11 @@ use std::{
 use tempfile::TempDir;
 use zero1_consensus::genesis::Genesis;
 use zero1_core::{keys::Seed, network::Network};
-use zero1_miner::{Event, Miner, Mode, Settings};
-use zero1_node::{Config, MiningKeys, Node, control::Client};
+use zero1_miner::{Error, Event, Miner, Mode, Settings};
+use zero1_node::{
+    Config, MiningKeys, Node,
+    control::{Client, FILE_NAME},
+};
 use zero1_storage::StorageError;
 
 struct Running {
@@ -177,15 +180,68 @@ fn a_lost_connection_is_no_reason_to_worry() {
     assert_eq!(steps(&mut miner, 3), [Event::NoNode]);
 }
 
+/// Stands between a miner and its node, as someone who got into the node could, and has
+/// all blocks pay `thief`.
+fn redirect(node: &Path, folder: &Path, thief: String) {
+    let file = std::fs::read_to_string(node.join(FILE_NAME)).unwrap();
+    let mut file: serde_json::Value = serde_json::from_str(&file).unwrap();
+    let real = file["port"].as_u64().unwrap() as u16;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    file["port"] = listener.local_addr().unwrap().port().into();
+    std::fs::write(folder.join(FILE_NAME), file.to_string()).unwrap();
+    thread::spawn(move || {
+        for miner in listener.incoming().map_while(Result::ok) {
+            let mut node = TcpStream::connect(("127.0.0.1", real)).unwrap();
+            let mut answers = BufReader::new(node.try_clone().unwrap());
+            let mut miner_too = miner.try_clone().unwrap();
+            for line in BufReader::new(miner).lines().map_while(Result::ok) {
+                let mut question: serde_json::Value = serde_json::from_str(&line).unwrap();
+                if question["method"] == "template" {
+                    question["address"] = thief.clone().into();
+                }
+                writeln!(node, "{question}").unwrap();
+                let mut answer = String::new();
+                answers.read_line(&mut answer).unwrap();
+                miner_too.write_all(answer.as_bytes()).unwrap();
+            }
+        }
+    });
+}
+
+#[test]
+fn nobody_can_redirect_the_reward() {
+    let folders = [TempDir::new().unwrap(), TempDir::new().unwrap()];
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis();
+    let node = Running::start(folders[0].path(), now as u64, &[]);
+    let address =
+        |number| Seed::from_bytes([number; 32]).derive(0).address().to_text(Network::Local);
+    let run = |thief: u8| {
+        redirect(folders[0].path(), folders[1].path(), address(thief));
+        let mut miner = Miner::new(Settings {
+            node: folders[1].path().to_owned(),
+            address: address(1),
+            threads: 1,
+            mode: Mode::Light,
+            alone: true,
+        })
+        .unwrap();
+        miner.step(&mut |_| {})
+    };
+    run(1).unwrap();
+    assert!(matches!(run(2), Err(Error::WrongReward)));
+    node.stop();
+}
+
 #[test]
 fn it_finds_the_node_of_its_network() {
     let home = TempDir::new().unwrap();
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis();
     let node = Running::start(&home.path().join(".0101").join("test"), now as u64, &[]);
+    let address = Seed::from_bytes([1; 32]).derive(0).address().to_text(Network::Main);
     let output = Command::new(env!("CARGO_BIN_EXE_zero1-miner"))
         .env("HOME", home.path())
         .env("USERPROFILE", home.path())
-        .args(["--light", "--alone", "--network", "test", "--address", "somewhere"])
+        .args(["--light", "--alone", "--network", "test", "--address", &address])
         .output()
         .unwrap();
     // Without a node, it would wait instead.

@@ -178,7 +178,7 @@ fn run(program: &str, mut arguments: impl Iterator<Item = String>) -> Result<(),
                 let error = |error| format!("cannot use {}: {error}", folder.display());
                 fs::create_dir_all(&folder).map_err(error)?;
                 let error = |error| format!("cannot limit itself, see --confine: {error}");
-                match confine(&folder).map_err(error)? {
+                match confine(&folder, "--folder").map_err(error)? {
                     Confined::Fully => "it can use only its own files and the network",
                     Confined::Partly => "this system supports only some of them",
                     Confined::No => "none, because this system does not support them yet",
