@@ -34,8 +34,8 @@ pub fn random_digest() -> Digest {
 
 pub fn to_bytes(digest: &Digest) -> [u8; 32] {
     let mut bytes = [0; 32];
-    for (chunk, x) in bytes.chunks_exact_mut(4).zip(digest) {
-        chunk.copy_from_slice(&x.as_canonical_u32().to_le_bytes());
+    for (chunk, x) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(digest) {
+        *chunk = x.as_canonical_u32().to_le_bytes();
     }
     bytes
 }
@@ -44,8 +44,8 @@ pub fn to_bytes(digest: &Digest) -> [u8; 32] {
 /// spent note could be written in two ways and be spent twice.
 pub fn from_bytes(bytes: &[u8; 32]) -> Option<Digest> {
     let mut digest = [F::ZERO; 8];
-    for (chunk, x) in bytes.chunks_exact(4).zip(&mut digest) {
-        let number = u32::from_le_bytes(chunk.try_into().expect("four bytes"));
+    for (chunk, x) in bytes.as_chunks::<4>().0.iter().zip(&mut digest) {
+        let number = u32::from_le_bytes(*chunk);
         if number >= F::ORDER_U32 {
             return None;
         }

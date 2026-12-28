@@ -583,7 +583,7 @@ pub fn table(
 
     let mut table = Vec::with_capacity((ROWS * COLUMNS) << spare);
     let mut sum = [F::ZERO; 4];
-    for (row, hash) in rows.iter().zip(hashes.values.chunks_exact(HASH_COLUMNS)) {
+    for (row, hash) in rows.iter().zip(hashes.values.as_chunks::<HASH_COLUMNS>().0) {
         table.extend_from_slice(hash);
         table.push(F::from_bool(row.step_right));
         table.push(F::from_u32(row.path));
