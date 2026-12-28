@@ -15,15 +15,15 @@ private = { ignore = false }
 
 [advisories]
 ignore = [
-    # Only the Linux version of the screen reader support uses zbus, and the window
-    # program leaves that out for now. The lock file still lists it. The CI makes
-    # sure that it is in no program.
-    { id = "RUSTSEC-2026-0724", reason = "zbus is not part of any program" },
+    # zbus 5.19.1 has the correction too, but the list of advisories names only 6.9.0.
+    # Older ones are not allowed, see below.
+    { id = "RUSTSEC-2026-0724", reason = "corrected in 5.19.1" },
 ]
 
 [bans]
 multiple-versions = "allow"
 wildcards = "deny"
+deny = [{ crate = "zbus:<5.19.1", reason = "RUSTSEC-2026-0724" }]
 
 [sources]
 unknown-registry = "deny"
