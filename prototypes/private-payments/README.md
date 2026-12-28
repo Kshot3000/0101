@@ -44,6 +44,10 @@ second would hold about 9 of them per second. In a quarter of each block, about 
 - **Security level.** ML-DSA-87 signatures are at NIST's highest level, and this proof
   is not. Hashes inside the proof have 248 bits, so finding two inputs with the same
   hash takes about 2^124 steps.
+- **Quantum computers weaken it.** The 128 bits count steps of an ordinary computer.
+  For forging a proof, Grover's search could in theory roughly halve them, as it does
+  for AES-128. Finding two inputs with the same hash also takes fewer than 2^124 steps
+  on a quantum computer in theory, though with an enormous memory.
 - **A young hash function.** The proof uses Poseidon2, which is fast to prove but much
   younger than SHA-3.
 - **Long addresses.** A private address has 1,600 bytes because it contains an
@@ -51,6 +55,9 @@ second would hold about 9 of them per second. In a quarter of each block, about 
 - **Traces remain.** Amounts that go into and out of the private part are public. An
   amount that goes in and soon comes out again gives its owner away.
 - **Early library.** Plonky3 0.9 is a release candidate.
+- **Not tied to a network or to public coins.** The proof covers no name of a network,
+  so a payment could be replayed on a test network with the same notes. Nothing ties
+  the public coins that come in to the public payment that pays for them.
 - **Not built:** blocks, a tree of notes that can be stored, receipts for a single
   payment, and wiping keys from memory.
 

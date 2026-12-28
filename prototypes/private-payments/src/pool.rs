@@ -70,7 +70,7 @@ impl Pool {
     }
 
     pub fn add(&mut self, payment: &PrivatePayment) -> Result<(), PoolError> {
-        // Without coins from the pool, any root will do, as nothing is looked up in it.
+        // Every root the pool ever had counts, including the empty tree's.
         let root = to_bytes(&payment.root);
         if !self.roots.contains(&root) && payment.root != self.root() {
             return Err(PoolError::UnknownRoot);
@@ -93,6 +93,7 @@ impl Pool {
         }
         self.balance = balance;
         self.spent.extend(spent);
+        self.roots.insert(to_bytes(&self.root()));
         self.notes.extend(payment.commitments);
         self.roots.insert(to_bytes(&self.root()));
         Ok(())
