@@ -333,6 +333,9 @@ fn people_can_do_everything() {
     mine(&mut client, &home, 1);
     mine(&mut client, &friend, 1);
     fs::remove_file(folder.path().join("local-wallet.json")).unwrap();
+    // As a volunteer who was paid at an address of the wallet that is gone.
+    let volunteer = folder.path().join("local-volunteer.txt");
+    fs::write(&volunteer, &friend).unwrap();
     let mut window = Window::open(folder.path());
     window.press("I already have 24 words");
     window.enter("Type in your 24 words, with spaces between them:", "horse horse");
@@ -344,6 +347,12 @@ fn people_can_do_everything() {
     window.press("Continue");
     window.press("Bring back the wallet");
     window.wait_to_see("84 more were mined");
+    // From now on, this one is paid, at an address that had no coins before.
+    window.wait_for("the new address", |_| {
+        fs::read_to_string(&volunteer).is_ok_and(|text| text.lines().count() == 3)
+    });
+    let text = fs::read_to_string(&volunteer).unwrap();
+    assert!(![&home, &friend].iter().any(|address| text.contains(*address)));
     drop(window);
     client.stop().unwrap();
     node.join().unwrap().unwrap();

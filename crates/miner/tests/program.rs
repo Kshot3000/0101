@@ -1,11 +1,15 @@
 //! Runs the miner program with real nodes and the real mining hash.
 
 use std::{
+    collections::{BTreeMap, BTreeSet},
     io::{BufRead, BufReader, Write},
     net::{SocketAddr, TcpListener, TcpStream},
     path::Path,
     process::{Child, Command, Stdio},
-    sync::mpsc::{self, Receiver},
+    sync::{
+        Arc, Mutex,
+        mpsc::{self, Receiver},
+    },
     thread::{self, JoinHandle},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -193,7 +197,7 @@ fn a_lost_connection_is_no_reason_to_worry() {
 
 #[test]
 fn volunteers_get_their_share() {
-    let folders = [TempDir::new().unwrap(), TempDir::new().unwrap()];
+    let folders = [(); 3].map(|()| TempDir::new().unwrap());
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis();
     // Long enough ago that mining is as easy as it gets.
     let start_ms = now as u64 - 6 * 60 * 60 * 1_000;
@@ -216,8 +220,18 @@ fn volunteers_get_their_share() {
     }
     drop(miner);
 
+    // What the blocks are to say, for each address.
+    let asked = Arc::new(Mutex::new(BTreeMap::<String, BTreeSet<String>>::new()));
+    let log = asked.clone();
+    stand_between(folders[1].path(), folders[2].path(), move |question| {
+        if question["method"] == "template" {
+            let [address, extra] =
+                ["address", "extra"].map(|name| question[name].as_str().unwrap().to_owned());
+            log.lock().unwrap().entry(address).or_default().insert(extra);
+        }
+    });
     let run = |shares, enough: u64| {
-        let mut miner = Miner::new(settings(1, own, shares)).unwrap();
+        let mut miner = Miner::new(settings(2, own, shares)).unwrap();
         let (mut found, mut shared) = (0, 0);
         // Bringing blocks is what counts, so the time must not run out.
         while shared == 0 && found < enough {
@@ -237,6 +251,11 @@ fn volunteers_get_their_share() {
     let mut coins =
         |address| node.client.coins(Network::Local, &[address]).unwrap().coins.len() as u64;
     assert!(coins(theirs) <= shared);
+    // Nobody can see that both come from the same miner.
+    let [ours, for_them] = [own, theirs]
+        .map(|address| asked.lock().unwrap()[&address.to_text(Network::Local)].clone());
+    assert_eq!(ours.len(), 1);
+    assert!(!for_them.is_empty() && ours.is_disjoint(&for_them));
     assert_eq!(run(false, 150).1, 0);
     // Later blocks pay for the newest ones, and by now there are many.
     assert!(coins(own) >= found);
@@ -246,9 +265,13 @@ fn volunteers_get_their_share() {
     volunteer.stop();
 }
 
-/// Stands between a miner and its node, as someone who got into the node could, and has
-/// all blocks pay `thief`.
-fn redirect(node: &Path, folder: &Path, thief: String) {
+/// Stands between a miner and its node, as someone who got into the node could, and
+/// changes what the miner asks.
+fn stand_between(
+    node: &Path,
+    folder: &Path,
+    mut change: impl FnMut(&mut serde_json::Value) + Send + 'static,
+) {
     let file = std::fs::read_to_string(node.join(FILE_NAME)).unwrap();
     let mut file: serde_json::Value = serde_json::from_str(&file).unwrap();
     let real = file["port"].as_u64().unwrap() as u16;
@@ -262,9 +285,7 @@ fn redirect(node: &Path, folder: &Path, thief: String) {
             let mut miner_too = miner.try_clone().unwrap();
             for line in BufReader::new(miner).lines().map_while(Result::ok) {
                 let mut question: serde_json::Value = serde_json::from_str(&line).unwrap();
-                if question["method"] == "template" {
-                    question["address"] = thief.clone().into();
-                }
+                change(&mut question);
                 writeln!(node, "{question}").unwrap();
                 let mut answer = String::new();
                 answers.read_line(&mut answer).unwrap();
@@ -282,7 +303,12 @@ fn nobody_can_redirect_the_reward() {
     let address =
         |number| Seed::from_bytes([number; 32]).derive(0).address().to_text(Network::Local);
     let run = |thief: u8| {
-        redirect(folders[0].path(), folders[1].path(), address(thief));
+        let thief = address(thief);
+        stand_between(folders[0].path(), folders[1].path(), move |question| {
+            if question["method"] == "template" {
+                question["address"] = thief.clone().into();
+            }
+        });
         let mut miner = Miner::new(Settings {
             node: folders[1].path().to_owned(),
             address: address(1),

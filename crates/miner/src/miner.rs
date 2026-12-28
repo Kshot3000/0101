@@ -1,6 +1,7 @@
 //! Keeps a crew busy with what the node wants to have mined.
 
 use std::{
+    io,
     path::PathBuf,
     sync::mpsc::{self, Receiver, Sender},
     thread,
@@ -36,6 +37,9 @@ const RETRY_MEMORY: Duration = Duration::from_secs(10);
 const DOUBT: Duration = Duration::from_secs(30);
 /// One in this many hashes is for a volunteer.
 const SHARE: u64 = 100;
+/// How long to mine one block for a volunteer at most. A new one comes much sooner,
+/// unless someone got into the node and it says nothing more.
+const LONGEST_SHARE: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Debug)]
 pub struct Settings {
@@ -113,37 +117,50 @@ pub struct Miner {
     hashes: u64,
     hashes_per_block: Option<f64>,
     share: Share,
-    /// Whom the block pays that was asked for last.
-    payee: Address,
+    /// Whom the block pays that was asked for last, and what tells it apart.
+    payee: (Address, [u8; 16]),
 }
 
 /// Keeps count of what is mined for volunteers. The node has no say in this, because
 /// someone may have got into it.
 #[derive(Default)]
 struct Share {
-    /// All hashes when the current block was started.
-    start: u64,
+    /// All hashes that were counted so far.
+    counted: u64,
+    /// How many of them went into the current block.
+    turn: u64,
     /// Whether that one is for a volunteer.
     is_shared: bool,
     /// How many hashes went into the last one that was not.
     last: u64,
-    /// How many hashes were for volunteers so far.
+    /// How many hashes were for volunteers.
     shared: u64,
 }
 
 impl Share {
+    /// Call this only once another block is being mined. Until then, all hashes count
+    /// for the one before, no matter what the node has said or left out.
+    fn start(&mut self, hashes: u64, is_shared: bool) {
+        self.count(hashes);
+        (self.turn, self.is_shared) = (0, is_shared);
+    }
+
+    fn count(&mut self, hashes: u64) {
+        let new = hashes - self.counted;
+        self.counted = hashes;
+        self.turn += new;
+        if self.is_shared {
+            self.shared += new;
+        } else if self.turn > 0 {
+            self.last = self.turn;
+        }
+    }
+
     /// Says whether the next block can be for a volunteer, now that there were this many
     /// `hashes` in all. It probably takes about as many as the last one, and even with
     /// those, volunteers must not get more than their share.
     fn is_due(&mut self, hashes: u64) -> bool {
-        let done = hashes - self.start;
-        self.start = hashes;
-        if self.is_shared {
-            self.shared += done;
-        } else if done > 0 {
-            self.last = done;
-        }
-        self.is_shared = false;
+        self.count(hashes);
         self.last > 0 && (self.shared + self.last).saturating_mul(SHARE) <= hashes
     }
 }
@@ -171,7 +188,7 @@ impl Miner {
             hashes: 0,
             hashes_per_block: None,
             share: Share::default(),
-            payee: address,
+            payee: (address, extra),
         })
     }
 
@@ -266,20 +283,27 @@ impl Miner {
         } else {
             None
         };
-        self.share.is_shared = volunteer.is_some();
-        let (payee, text) =
-            volunteer.unwrap_or_else(|| (self.address, self.settings.address.clone()));
+        let (payee, text) = match volunteer {
+            Some((address, text)) => {
+                // With the usual one, everyone could see that this block comes from the
+                // same miner as those that pay us. The volunteer may know our home.
+                let mut extra = [0; 16];
+                getrandom::fill(&mut extra).map_err(io::Error::other)?;
+                ((address, extra), text)
+            }
+            None => ((self.address, self.extra), self.settings.address.clone()),
+        };
         self.payee = payee;
-        let template = client.template(&text, &self.extra)?;
+        let template = client.template(&text, &payee.1)?;
         (self.seen, self.renewed) = (now, Instant::now());
         Ok(Some(template))
     }
 
-    /// Whether mining this block pays us, or a volunteer when it is their turn. Whoever got into the node could name someone
-    /// else. Once a block is mined, nobody can change that any more.
+    /// Whether mining this block pays us, or a volunteer when it is their turn. Whoever
+    /// got into the node could name someone else. Once a block is mined, nobody can
+    /// change that any more.
     fn is_ours(&self, block: &Block) -> bool {
-        block.coinbase.address == self.payee
-            && block.coinbase.extra == self.extra
+        (block.coinbase.address, &block.coinbase.extra[..]) == (self.payee.0, &self.payee.1)
             && block.header.tx_root == tx_root(&block.coinbase, &block.payments)
     }
 
@@ -287,7 +311,12 @@ impl Miner {
         let Settings { mode, threads, .. } = self.settings;
         match &self.crew {
             Some((key, crew)) if *key == template.key => {
-                crew.mine(template.block);
+                let is_shared = template.block.coinbase.address != self.address;
+                self.share.start(self.hashes + crew.hashes(), is_shared);
+                match is_shared {
+                    true => crew.mine_briefly(template.block, LONGEST_SHARE),
+                    false => crew.mine(template.block),
+                }
                 self.enter(Event::Mining, report);
             }
             _ => {
@@ -379,7 +408,7 @@ mod tests {
             for turn in 0..200_000 {
                 let is_due = share.is_due(hashes);
                 assert!(turn > 0 || !is_due);
-                share.is_shared = is_due;
+                share.start(hashes, is_due);
                 let done = if is_due { shared } else { own };
                 hashes += done;
                 given += if is_due { done } else { 0 };
@@ -391,6 +420,26 @@ mod tests {
         // Without mining in between, it is never due.
         let mut share = Share::default();
         assert!((0..10).all(|_| !share.is_due(0)));
+    }
+
+    /// Someone who got into the node could promise a new block and never send it, so that
+    /// the one for a volunteer goes on.
+    #[test]
+    fn a_node_that_breaks_off_does_not_stretch_the_share() {
+        let mut share = Share::default();
+        share.start(999_000, false);
+        assert!(share.is_due(1_000_000));
+        share.start(1_000_000, true);
+        for hashes in [1_100_000, 1_500_000, 2_000_000] {
+            assert!(!share.is_due(hashes));
+        }
+        share.start(2_000_000, false);
+        assert_eq!(share.shared, 1_000_000);
+        // The debt lasts, however short our own turns are.
+        for hashes in (2_000_000..100_000_000).step_by(100_000) {
+            assert!(!share.is_due(hashes), "{hashes}");
+            share.start(hashes, false);
+        }
     }
 
     #[test]
