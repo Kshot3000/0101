@@ -982,18 +982,23 @@ impl Keeper {
             wallet.address()?;
         }
         self.wallet = Some(wallet);
-        // Otherwise the rewards would go on to the wallet that was here before.
-        let earns = lock(&self.volunteer).as_ref().is_some_and(|wanted| wanted.reward.is_some());
-        if earns {
-            self.start_helping(true)?;
+        let found = if is_old { self.search().map(|_| ()) } else { Ok(()) };
+        // Otherwise the rewards would go on to the wallet that was here before. This comes
+        // after the search, which needs the node, and shows which addresses were used.
+        let earned = lock(&self.volunteer).as_ref().is_some_and(|wanted| wanted.reward.is_some());
+        if earned {
+            self.start_helping(found.is_ok())?;
         }
-        if is_old && let Err(Trouble::Other(error)) = self.search() {
-            return Err(Trouble::Other(format!(
-                "{error} The wallet is ready, but its coins have not been found yet. Use \
-                 \"Search for coins\" under \"More\" once the node has caught up."
-            )));
+        let Err(Trouble::Other(error)) = found else { return Ok(Event::Created) };
+        let mut text = format!(
+            "{error} The wallet is ready, but its coins have not been found yet. Use \
+             \"Search for coins\" under \"More\" once the node has caught up."
+        );
+        if earned {
+            text += " Until you become a volunteer again after that, your node helps others \
+                     without earning coins.";
         }
-        Ok(Event::Created)
+        Err(Trouble::Other(text))
     }
 
     /// The rewards go to an address that is not used for anything else, because all who
@@ -1004,6 +1009,13 @@ impl Keeper {
         let mut reward = None;
         if earns {
             let Some(wallet) = &mut self.wallet else { return Err(Trouble::NeedsPassword) };
+            if wallet.needs_search() {
+                return Err(Trouble::Other(
+                    "This wallet was restored, and its coins have not been found yet. Use \
+                     \"Search for coins\" first, or help without earning coins."
+                        .into(),
+                ));
+            }
             let address = wallet.new_address()?;
             // The window shows the newest one, for people to give to others.
             wallet.new_address()?;

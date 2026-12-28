@@ -7,6 +7,7 @@ use std::{
         mpsc::Sender,
     },
     thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 
 use zero1_core::block::Block;
@@ -16,7 +17,8 @@ use crate::memory::{Memory, step_back};
 
 enum Work {
     Pause,
-    Mine(Arc<Block>),
+    /// Pauses at this time, if there is one.
+    Mine(Arc<Block>, Option<Instant>),
     Stop,
 }
 
@@ -42,13 +44,13 @@ impl Shared {
     }
 
     /// Waits for a block to mine. `None` means to stop.
-    fn next(&self) -> Option<(u64, Arc<Block>)> {
+    fn next(&self) -> Option<(u64, Arc<Block>, Option<Instant>)> {
         let mut work = self.lock();
         loop {
             match &*work {
                 Work::Pause => {}
-                Work::Mine(block) => {
-                    return Some((self.number.load(Ordering::Relaxed), block.clone()));
+                Work::Mine(block, end) => {
+                    return Some((self.number.load(Ordering::Relaxed), block.clone(), *end));
                 }
                 Work::Stop => return None,
             }
@@ -66,9 +68,13 @@ impl Shared {
     }
 
     fn mine(&self, mut vm: Vm, mut nonce: u64) {
-        while let Some((number, block)) = self.next() {
+        while let Some((number, block, end)) = self.next() {
             let mut header = block.header.clone();
             while self.number.load(Ordering::Relaxed) == number {
+                if end.is_some_and(|end| Instant::now() >= end) {
+                    self.finish(number);
+                    break;
+                }
                 header.nonce = nonce;
                 nonce = nonce.wrapping_add(1);
                 header.mining_hash = vm.hash(&header.mining_input());
@@ -123,7 +129,12 @@ impl Crew {
 
     /// Searches for this block instead of the last one, until it is found.
     pub fn mine(&self, block: Block) {
-        self.shared.set(Work::Mine(Arc::new(block)));
+        self.shared.set(Work::Mine(Arc::new(block), None));
+    }
+
+    /// The same, but gives up after this time.
+    pub fn mine_briefly(&self, block: Block, time: Duration) {
+        self.shared.set(Work::Mine(Arc::new(block), Some(Instant::now() + time)));
     }
 
     pub fn pause(&self) {

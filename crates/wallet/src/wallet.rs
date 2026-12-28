@@ -636,6 +636,12 @@ impl Wallet {
         self.save()
     }
 
+    /// See [`View::needs_search`]. Until then, a new address may be one that was used
+    /// before.
+    pub fn needs_search(&self) -> bool {
+        self.contents.needs_search
+    }
+
     /// Looks for addresses of this wallet that have coins, beyond those that it
     /// knows. Needed after restoring it from its phrase. `report` is told how
     /// many addresses were tried.

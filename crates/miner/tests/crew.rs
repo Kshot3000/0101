@@ -80,6 +80,12 @@ fn a_crew_does_as_it_is_told() {
     crew.pause();
     wait_for_rest(&crew);
 
+    // It gives up when the time is over.
+    let before = crew.hashes();
+    crew.mine_briefly(block(10, IMPOSSIBLE), Duration::from_millis(300));
+    wait_for_rest(&crew);
+    assert!(crew.hashes() > before);
+
     // It stops even in the middle of the search.
     crew.mine(block(9, IMPOSSIBLE));
     drop(crew);
