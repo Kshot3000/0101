@@ -1,14 +1,14 @@
 # Builds the programs for people to download and tries them out on every system.
 #
-# Nothing is published by itself. Pushing a tag such as v0.1.0 also prepares a
-# release with the packages as a draft, which only the owner of the repository
-# can see until they publish it.
+# Nothing is published by itself. To prepare a release of the version in Cargo.toml,
+# start this by hand on main ("Run workflow"). It makes a draft with the packages,
+# which only the owner of the repository can see until they publish it. That also
+# makes the tag.
 name: Packages
 
 on:
   pull_request:
-  push:
-    tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -37,7 +37,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libxkbcommon-x11-0
       - run: python3 scripts/package.py
         shell: bash
-      - if: github.ref_type == 'tag'
+      - if: github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.os }}
@@ -48,15 +48,13 @@ jobs:
           retention-days: 1
 
   draft:
-    if: github.ref_type == 'tag'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     needs: package
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-      - run: grep -Fqx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
       - uses: actions/download-artifact@v4
         with:
           path: packages
@@ -66,7 +64,20 @@ jobs:
           sums=$(sha256sum -- *)
           echo "$sums" | tee SHA256SUMS.txt
         working-directory: packages
-      - run: gh release create "$GITHUB_REF_NAME" packages/* --draft --verify-tag --title "0101 ${GITHUB_REF_NAME#v}" --notes "$NOTES"
+      # A tag that exists already would win over the commit that this was built from.
+      - run: |
+          version=$(ls packages | sed -n 's/^0101-\(.*\)-linux-x64\.tar\.gz$/\1/p')
+          if gh api "repos/$GH_REPO/git/ref/tags/v$version"; then
+            echo "Version $version is published already. Raise it in Cargo.toml."
+            exit 1
+          fi
+          gh release create "v$version" packages/* --draft --target "$GITHUB_SHA" --title "0101 $version" --notes "$NOTES"
         env:
           GH_TOKEN: ${{ github.token }}
-          NOTES: For private test networks only. The coins have no value. The programs are not signed yet.
+          GH_REPO: ${{ github.repository }}
+          NOTES: |
+            A test version. Its coins have no value, and a network may be started anew.
+
+            [This guide](https://github.com/Kshot3000/0101/blob/main/docs/JOIN.md) explains how to start a network or join one.
+
+            Windows and macOS warn that they do not know the maker, because the programs are not signed yet. Nobody outside the project has examined the code yet, so do not run it on a computer on which your livelihood depends.
