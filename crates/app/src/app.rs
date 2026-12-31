@@ -6,8 +6,8 @@ use std::{
 };
 
 use eframe::egui::{
-    CentralPanel, Context, Frame, Grid, Id, Key, Margin, Modal, Panel, RichText, ScrollArea,
-    TextEdit, Ui, vec2,
+    CentralPanel, Checkbox, Context, Frame, Grid, Id, Key, Margin, Modal, Panel, RichText,
+    ScrollArea, TextEdit, Ui, vec2,
 };
 use zero1_core::{address::Address, amount::Amount};
 use zero1_miner::duration;
@@ -64,9 +64,7 @@ pub struct App {
     everything: bool,
     /// What is wrong with the address or the amount.
     send_problem: Option<String>,
-    /// Whether to earn something as a volunteer.
-    wants_reward: bool,
-    /// Whether the address was just copied.
+    /// The address or invitation that was just copied.
     copied: Option<String>,
 }
 
@@ -82,7 +80,6 @@ impl App {
             amount: String::new(),
             everything: false,
             send_problem: None,
-            wants_reward: true,
             copied: None,
         }
     }
@@ -278,6 +275,11 @@ impl App {
             }
         });
         look::card(ui, |ui| self.show_mining(ui, state));
+        if let NodeState::Running { progress: Progress::UpToDate, connections: 0, .. } = &state.node
+            && self.backend.is_shared()
+        {
+            self.show_invitation(ui, state);
+        }
         look::quiet(
             ui,
             if self.backend.is_shared() {
@@ -338,19 +340,11 @@ impl App {
         }
         if state.shared > 0 {
             let plural = if state.shared == 1 { "" } else { "s" };
-            look::quiet(ui, format!("{} more block{plural} for volunteers", grouped(state.shared)));
+            let text =
+                format!("{} more block{plural} for people who run nodes", grouped(state.shared));
+            look::quiet(ui, text);
         }
         if state.mining.is_off() {
-            if self.backend.is_shared() {
-                let mut shares = self.backend.shares();
-                let text = "Share 1% with the volunteers who keep the network open";
-                if ui.checkbox(&mut shares, text).changed()
-                    && let Err(error) = self.backend.set_shares(shares)
-                {
-                    let title = "That did not work";
-                    self.dialog = Some(Dialog::Message { title, text: error });
-                }
-            }
             if look::main_button(ui, "Start mining", true).clicked() {
                 self.backend.start_mining();
             }
@@ -433,8 +427,66 @@ impl App {
         });
     }
 
+    /// How others get in, and whether they can.
+    fn show_invitation(&mut self, ui: &mut Ui, state: &State) {
+        let NodeState::Running { invitation, invitation_at_home, is_reachable, router, .. } =
+            &state.node
+        else {
+            return;
+        };
+        let Some(invitation) = invitation else { return };
+        look::card(ui, |ui| {
+            look::heading(ui, "Invite others");
+            ui.label("Whoever has this can join with a node of their own:");
+            ui.label(RichText::new(invitation).family(look::bold()));
+            let is_copied = self.copied.as_ref() == Some(invitation);
+            let text = if is_copied { "Copied" } else { "Copy invitation" };
+            if look::main_button(ui, text, true).clicked() {
+                ui.ctx().copy_text(invitation.clone());
+                self.copied = Some(invitation.clone());
+            }
+            if let Some(at_home) = invitation_at_home {
+                look::quiet(ui, format!("For another computer in your home: {at_home}"));
+            }
+            if *is_reachable == Some(false) {
+                let why = router.as_ref().map_or(String::new(), |router| format!(" {router}."));
+                look::problem(ui, format!("Others cannot call this computer yet.{why}"));
+            }
+        });
+    }
+
+    fn show_node(&mut self, ui: &mut Ui, state: &State) {
+        let NodeState::Running { connections, is_reachable, router, directory, .. } = &state.node
+        else {
+            return;
+        };
+        look::card(ui, |ui| {
+            look::heading(ui, "Your node");
+            ui.label(match connections {
+                0 => "Not connected to other computers yet.".into(),
+                1 => "Connected to 1 other computer.".into(),
+                count => format!("Connected to {count} other computers."),
+            });
+            ui.label(match is_reachable {
+                Some(true) => "Others can call it, which helps new people join.",
+                Some(false) => "It works, but others cannot call it.",
+                None => "Finding out whether others can call it.",
+            });
+            if let Some(router) = router {
+                look::quiet(ui, format!("Your router: {router}."));
+            }
+            if let Some(directory) = directory {
+                look::quiet(ui, format!("Public address book: {directory}."));
+            }
+        });
+        self.show_invitation(ui, state);
+    }
+
     fn show_more(&mut self, ui: &mut Ui, state: &State) {
         let is_free = state.working.is_none();
+        if self.backend.is_shared() {
+            self.show_node(ui, state);
+        }
         look::card(ui, |ui| {
             look::heading(ui, "Backup words");
             ui.label("Your 24 words bring all coins back if this computer breaks or gets lost.");
@@ -460,69 +512,18 @@ impl App {
                 self.backend.send(Command::Combine);
             }
         });
-        if let NodeState::Running { connections, router, directory, is_public, is_ours, .. } =
-            &state.node
-            && self.backend.is_shared()
-        {
+        if self.backend.is_shared() {
             look::card(ui, |ui| {
-                look::heading(ui, "Connections");
-                ui.label(match connections {
-                    0 => "Not connected to other computers yet.".into(),
-                    1 => "Connected to 1 other computer.".into(),
-                    count => format!("Connected to {count} other computers."),
-                });
-                if let Some(router) = router {
-                    look::quiet(ui, format!("Your router: {router}."));
+                look::heading(ui, "Mining for the network");
+                let mut shares = self.backend.shares();
+                let text = "Share 1% of my mining with people who run nodes";
+                if ui.add_enabled(state.mining.is_off(), Checkbox::new(&mut shares, text)).changed()
+                    && let Err(error) = self.backend.set_shares(shares)
+                {
+                    let title = "That did not work";
+                    self.dialog = Some(Dialog::Message { title, text: error });
                 }
-                if let Some(directory) = directory {
-                    look::quiet(ui, format!("Public address book: {directory}."));
-                }
-            });
-            look::card(ui, |ui| {
-                look::heading(ui, "Help new people join");
-                ui.label(
-                    "New nodes find the network through volunteers. A volunteer's computer takes \
-                     calls from strangers, opens a port of the router at home, and is listed in a \
-                     public address book.",
-                );
-                ui.label(
-                    "Everyone can then see your internet address, so roughly where you live, and \
-                     that you run 0101.",
-                );
-                let volunteer = self.backend.volunteer();
-                let is_ready = is_free && *is_public == volunteer.is_some();
-                if !is_ours {
-                    look::quiet(
-                        ui,
-                        "This node was started in a terminal. The option \"--public yes\" does this \
-                         there.",
-                    );
-                } else if *is_public {
-                    if look::button(ui, "Stop helping", is_ready).clicked()
-                        && let Err(error) = self.backend.stop_helping()
-                    {
-                        let title = "That did not work";
-                        self.dialog = Some(Dialog::Message { title, text: error });
-                    }
-                } else {
-                    ui.checkbox(&mut self.wants_reward, "Earn coins for it");
-                    look::quiet(
-                        ui,
-                        "Miners share 1% with volunteers, unless they turn that off. How much you \
-                         get depends on how many volunteers there are. Everyone who calls your \
-                         node learns the address for it, so they can see what it earned and where \
-                         those coins go.",
-                    );
-                    if look::button(ui, "Become a volunteer", is_ready).clicked() {
-                        self.backend.send(Command::Volunteer { earns: self.wants_reward });
-                    }
-                }
-                if *is_public {
-                    look::quiet(ui, "You are a volunteer. Thank you!");
-                    if volunteer.is_some_and(|volunteer| volunteer.reward.is_some()) {
-                        look::quiet(ui, "What miners share with you arrives in your wallet.");
-                    }
-                }
+                look::quiet(ui, "You run one too, so others share theirs with you.");
             });
         }
         look::quiet(
@@ -604,12 +605,6 @@ impl App {
     }
 }
 
-impl eframe::App for App {
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
-        self.show(ui);
-    }
-}
-
 /// Two buttons. `true` means to go on, and `false` to go back.
 fn choose(ui: &mut Ui, text: &str, is_ready: bool, has_entered: bool) -> Option<bool> {
     ui.add_space(6.0);
@@ -664,7 +659,7 @@ fn show_welcome(ui: &mut Ui, is_shared: bool, has_private_wallet: bool) -> Optio
                 "This is the test network, where people try 0101 out together. Its coins have \
                  no value."
             } else {
-                "For now, you try it out on a private network that exists only on this \
+                "You try it out on a private network that exists only on this \
                  computer. Its coins have no value."
             },
         );

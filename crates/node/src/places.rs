@@ -5,7 +5,10 @@ use std::{env, net::SocketAddr, path::PathBuf};
 
 use zero1_core::network::Network;
 
-/// Nodes of the public test network that new ones ask for others, such as
+/// The network of all programs if they are not told otherwise.
+pub const DEFAULT_NETWORK: Network = Network::Test;
+
+/// Nodes of the test network that new ones ask for others, such as
 /// `203.0.113.5:10102` or `first.example.org:10102`. They should belong to
 /// different people, because a new node believes them until it finds more.
 const FIRST_TEST_NODES: &[&str] = &[];
@@ -21,12 +24,12 @@ pub fn first_nodes(network: Network) -> Vec<String> {
 }
 
 /// Where a node takes connections. Those of a local network come only from this
-/// computer. On a network with strangers, a node takes none unless its owner
-/// wants it to be public.
-pub fn default_listen(network: Network, is_public: bool) -> Option<SocketAddr> {
+/// computer. On any other network, everyone can call every node, because that is how
+/// new ones get in.
+pub fn default_listen(network: Network) -> SocketAddr {
     match network {
-        Network::Local => Some(([127, 0, 0, 1], 10_101).into()),
-        Network::Main | Network::Test => is_public.then_some(([0, 0, 0, 0], 10_102).into()),
+        Network::Local => ([127, 0, 0, 1], 10_101).into(),
+        Network::Main | Network::Test => ([0, 0, 0, 0], 10_102).into(),
     }
 }
 
@@ -62,13 +65,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn nobody_is_reachable_without_having_agreed() {
+    fn only_nodes_of_a_shared_network_can_be_called() {
         for network in [Network::Test, Network::Main] {
-            assert_eq!(default_listen(network, false), None);
-            assert!(default_listen(network, true).unwrap().ip().is_unspecified());
+            assert!(default_listen(network).ip().is_unspecified());
         }
-        for is_public in [false, true] {
-            assert!(default_listen(Network::Local, is_public).unwrap().ip().is_loopback());
-        }
+        assert!(default_listen(Network::Local).ip().is_loopback());
     }
 }

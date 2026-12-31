@@ -15,16 +15,15 @@ use zero1_core::{
     address::Address,
     block::{BLOCK_VERSION, Block, BlockHeader, Coinbase},
     hash::Hash256,
-    network::Network,
     pow::CompactTarget,
 };
-use zero1_node::{Confined, confine, network_option, node_folder, yes_or_no};
+use zero1_node::{Confined, DEFAULT_NETWORK, confine, network_option, node_folder, yes_or_no};
 
 use crate::{Crew, Event, Memory, Miner, Mode, Settings, cores, duration};
 
 const HELP: &str = "\
-Mines 0101 coins with the processor of this computer. There is no public
-network yet, only local ones for testing, whose coins have no value.
+Mines 0101 coins with the processor of this computer. So far, there are only
+networks for testing, whose coins have no value.
 
 Usage: zero1-miner --address <address> [options]
        zero1-miner test [options]
@@ -37,10 +36,9 @@ Options:
   --address <address>  Who gets the coins.
   --threads <n>        How many threads to use. Default: one for each processor
                        core. More are rarely faster. Fewer keep it cooler.
-  --share <yes|no>     Whether 1% of the mining is for volunteers. They let strangers
-                       call their nodes, and without them nobody could join.
-                       Your node picks from those that keep it up to date.
-                       Default: \"yes\".
+  --share <yes|no>     Whether 1% of the mining is for people who run nodes. Your
+                       node picks from those that keep it up to date. Default:
+                       \"yes\".
   --light              Use 0.3 GB of memory instead of 2.1 GB. This is more than
                        ten times slower. It is the default if memory is short.
   --fast               Use 2.1 GB even if that much does not seem to be free.
@@ -52,11 +50,10 @@ Options:
                        programs that start a miner.
   --until-closed       Stop when the standard input ends, for the same.
   --alone              Mine even if the node has no connections or is behind.
-                       Only the first node of a new network needs this.
-  --network <name>     \"local\", which is the default, or \"test\" for the public
-                       test network, which has not started yet.
-  --node <path>        The folder of the node. Default: .0101/local or .0101/test
-                       in your home folder.
+                       Only the first node of a private network needs this.
+  --network local      Mine on the private network of this computer.
+  --node <path>        The folder of the node. Default: .0101/test in your home
+                       folder.
 
 Mining gives way to other programs, so the computer stays usable. Press Ctrl+C
 to stop at any time. Nothing gets lost.";
@@ -130,7 +127,7 @@ type Error = Box<dyn std::error::Error>;
 
 fn run(program: &str, mut arguments: impl Iterator<Item = String>) -> Result<(), Error> {
     let (mut address, mut threads, mut mode, mut node) = (None, None, None, None);
-    let (mut alone, mut test, mut network) = (false, false, Network::Local);
+    let (mut alone, mut test, mut network) = (false, false, DEFAULT_NETWORK);
     let (mut is_confined, mut reports, mut until_closed) = (true, false, false);
     let mut shares = true;
     while let Some(argument) = arguments.next() {
@@ -220,7 +217,7 @@ fn show(event: Event, reports: bool) -> Result<(), Error> {
         }
         Event::Behind { has_connections: false } => {
             println!("Waiting, because the node has no connections to other nodes.");
-            println!("If it is the first of a new network, start the miner with --alone.");
+            println!("If it is the only one of a private network, start the miner with --alone.");
         }
         Event::Behind { .. } => println!("Waiting for the node to fetch all blocks."),
         Event::Preparing => println!("Preparing the memory. This can take a minute."),
@@ -229,7 +226,9 @@ fn show(event: Event, reports: bool) -> Result<(), Error> {
         }
         Event::Mining => println!("Mining."),
         Event::Found(id) => println!("Found block {id}"),
-        Event::Shared(id) => println!("Found a block for a volunteer, as part of the 1%: {id}"),
+        Event::Shared(id) => {
+            println!("Found a block for someone who runs a node, as part of the 1%: {id}")
+        }
         Event::Refused(reason) => println!("The node did not take a block: {reason}"),
     }
     Ok(())

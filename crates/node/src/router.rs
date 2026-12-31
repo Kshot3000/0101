@@ -114,6 +114,11 @@ impl Home {
         }
     }
 
+    /// The address of this computer in the home network.
+    pub fn local(&self) -> Ipv4Addr {
+        self.local
+    }
+
     /// Asks the router to send calls for one of its ports to `local_port` here.
     /// `port` is the one we would like.
     pub fn open(&self, local_port: u16, port: u16) -> Result<Opening, RouterError> {

@@ -7,22 +7,20 @@ use std::{env, path::PathBuf, process::ExitCode};
 
 use eframe::{
     NativeOptions,
-    egui::{ViewportBuilder, vec2},
+    egui::{Context, ViewportBuilder, vec2},
 };
 use zero1_app::{
-    App,
+    Front,
     backend::{Backend, MINER, NodeProgram, Options},
     look,
 };
-use zero1_consensus::genesis::Genesis;
 use zero1_core::network::Network;
 use zero1_miner::{Mode, cores};
-use zero1_node::{command, network_option};
+use zero1_node::{Membership, command, network_option};
 
 const HELP: &str = "\
-Opens a window that runs a 0101 node, keeps a wallet and mines. It joins the
-public test network once that has started. Until then, there is only a private
-network on this computer to try things out.
+Opens a window that runs a 0101 node, keeps a wallet and mines. The first time,
+it asks which network to join, or starts a new one.
 
 Usage: zero1 [options]
 
@@ -30,21 +28,17 @@ Options:
   --folder <path>  Where to keep all files. Default: .0101 in your home folder.
   --light          Mine with 0.3 GB of memory instead of 2.1 GB, which is more
                    than ten times slower.
-  --network <name> \"local\" for the private network, or \"test\" for the public
-                   test network.
   --router <yes|no>
-                   Whether a volunteer's node asks the router at home to let
-                   others in. Default: \"yes\".
-
-To rehearse the test network with \"--network test\" and a --folder of its own:
-  --start <time>   When it started, as the first node prints it.
+                   Whether to ask the router at home to let other nodes in.
+                   Default: \"yes\".
   --listen <address>
-                   Where others can connect, such as 0.0.0.0:10102. Default:
-                   nowhere.
-  --connect <node> Stay connected to this node, such as 192.168.1.5:10102.";
+                   Where others can call the node. Default: 0.0.0.0:10102. With
+                   \"none\", nobody can.
+  --connect <node> Stay connected to this node, such as 192.168.1.5:10102.
+  --network local  Use the private network of this computer without asking.
 
-const NOT_STARTED: &str = "the public test network has not started yet. \
-    Watch https://github.com/Kshot3000/0101 for the date, and get the newest version then";
+To rehearse with \"--network test\" and a --folder of its own:
+  --start <time>   When the rehearsal started, as its first node prints it.";
 
 /// With these as its first argument, the program is a node or a miner without a window.
 const NODE: &str = "node";
@@ -62,9 +56,7 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("Error: {error}");
-            if error.is::<eframe::Error>() {
-                show_problem(&format!("The window cannot open. {error}"));
-            }
+            show_problem(&format!("The window cannot open: {error}"));
             ExitCode::FAILURE
         }
     }
@@ -101,31 +93,42 @@ fn run(mut arguments: impl Iterator<Item = String>) -> Result<(), Error> {
     if start.is_some() && network != Some(Network::Test) {
         return Err("--start is only for \"--network test\"".into());
     }
-    let is_started = Genesis::test_network().is_some();
-    let network = network.unwrap_or(if is_started { Network::Test } else { Network::Local });
-    match (network, &start) {
-        (Network::Local, _) => {
-            if let Some(option) = arguments_of_node.first() {
-                return Err(format!("{option} is only for \"--network test\"").into());
-            }
-            // Not even other programs on this computer need to connect.
-            arguments_of_node.extend(["--listen".into(), "none".into()]);
-        }
-        (_, None) if !is_started => return Err(NOT_STARTED.into()),
-        (_, None) => {}
-        (_, Some(_)) if folder.is_none() => {
-            return Err("a rehearsal of the test network needs a --folder of its own".into());
-        }
-        (_, Some(start)) => arguments_of_node.extend(["--start".into(), start.clone()]),
+    if start.is_some() && folder.is_none() {
+        return Err("a rehearsal of the test network needs a --folder of its own".into());
     }
-    arguments_of_node.splice(0..0, [NODE, "--network", network.name()].map(String::from));
-    let is_shared = network != Network::Local;
-    let node = NodeProgram { path: env::current_exe()?, arguments: arguments_of_node };
+    if network == Some(Network::Local)
+        && let Some(option) = arguments_of_node.first()
+    {
+        return Err(format!("{option} is not for the private network").into());
+    }
     let folder = match folder {
         Some(folder) => folder,
         None => env::home_dir().ok_or("use --folder to say where to keep files")?.join(".0101"),
     };
-    let options = Options { folder, mode, threads: cores(), network, is_shared, node };
+    let node_folder = folder.join(Network::Test.name());
+    // Nobody has to choose twice, or if there is one network for everyone.
+    let network = match network {
+        Some(Network::Local) => network,
+        _ if start.is_some() || Membership::read(&node_folder)?.is_some() => Some(Network::Test),
+        _ => None,
+    };
+    let path = env::current_exe()?;
+    let open = move |network: Network, ctx: &Context| {
+        let is_shared = network != Network::Local;
+        let mut arguments = [NODE, "--network", network.name()].map(String::from).to_vec();
+        if is_shared {
+            arguments.extend(arguments_of_node.iter().cloned());
+            arguments.extend(start.iter().flat_map(|start| ["--start".into(), start.clone()]));
+        } else {
+            // Not even other programs on this computer need to connect.
+            arguments.extend(["--listen", "none"].map(String::from));
+        }
+        let node = NodeProgram { path: path.clone(), arguments };
+        let folder = folder.clone();
+        let options = Options { folder, mode, threads: cores(), network, is_shared, node };
+        let ctx = ctx.clone();
+        Backend::start(options, move || ctx.request_repaint())
+    };
 
     let viewport = ViewportBuilder::default()
         .with_title("0101")
@@ -136,11 +139,9 @@ fn run(mut arguments: impl Iterator<Item = String>) -> Result<(), Error> {
     eframe::run_native(
         "0101",
         native,
-        Box::new(|context| {
+        Box::new(move |context| {
             look::set_up(&context.egui_ctx);
-            let ctx = context.egui_ctx.clone();
-            let backend = Backend::start(options, move || ctx.request_repaint());
-            Ok(Box::new(App::new(backend)))
+            Ok(Box::new(Front::new(&node_folder, network, &context.egui_ctx, open)))
         }),
     )?;
     Ok(())

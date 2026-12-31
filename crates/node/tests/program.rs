@@ -82,7 +82,8 @@ impl Running {
             connect: Vec::new(),
             first_nodes: Vec::new(),
             directory: Vec::new(),
-            is_public: false,
+            invitation: None,
+            is_first: false,
             reward: None,
             is_direct: false,
             keep_signatures: None,
@@ -202,43 +203,40 @@ fn pretend_directory() -> (String, Arc<Mutex<Vec<u8>>>) {
 }
 
 #[test]
-fn volunteers_are_found_without_any_server() {
+fn nodes_are_found_without_any_server() {
     let folders = [(); 4].map(|()| TempDir::new().unwrap());
     let (directory, listed) = pretend_directory();
     let start_ms = old_start();
-    let start = |place: usize, is_public, ask_router| {
+    let start = |place: usize, change: fn(&mut Config)| {
         Running::start_as(folders[place].path(), start_ms, |config| {
             config.directory = vec![directory.clone()];
-            config.is_public = is_public;
-            config.ask_router = ask_router;
+            change(config);
         })
     };
     let says = |status: &Status, text: &str| {
         status.directory.as_ref().is_some_and(|visit| visit.contains(text))
     };
 
-    // Nobody hears of this one, even though it could be called.
-    let mut quiet = start(0, false, false);
+    // One that nobody can call is not listed.
+    let mut quiet = start(0, |config| config.listen = None);
     let status = wait_for(&mut quiet.client, "a first visit", |status| status.directory.is_some());
-    assert_eq!(status.directory.unwrap(), "it names 0 addresses");
+    assert!(says(&status, "it names 0 addresses, but not this one"));
+    assert_eq!(status.is_reachable, Some(false));
     // This one waits until the router lets others in, which never happens here.
-    let mut closed = start(3, true, true);
+    let mut closed = start(3, |config| config.ask_router = true);
     let status = wait_for(&mut closed.client, "a visit", |status| status.directory.is_some());
     assert!(says(&status, "but not this one, because others cannot call it"));
     assert!(listed.lock().unwrap().is_empty());
     closed.stop();
 
-    let mut volunteer = start(1, true, false);
-    wait_for(&mut volunteer.client, "its entry", |status| says(status, "this one is listed too"));
-    let mut new = start(2, false, false);
+    let mut open = start(1, |_| {});
+    wait_for(&mut open.client, "its entry", |status| says(status, "this one is listed too"));
+    let mut new = start(2, |config| config.listen = None);
     let status = wait_for(&mut new.client, "a connection", |status| !status.peers.is_empty());
-    assert_eq!(
-        status.peers,
-        [PeerStatus { node: volunteer.listen, outgoing: true, is_direct: false }]
-    );
+    assert_eq!(status.peers, [PeerStatus { node: open.listen, outgoing: true, is_direct: false }]);
     assert!(says(&status, "it names 1 addresses"));
-    assert_eq!(listed.lock().unwrap()[6..], volunteer.listen.port().to_be_bytes());
-    [quiet, volunteer, new].into_iter().for_each(Running::stop);
+    assert_eq!(listed.lock().unwrap()[6..], open.listen.port().to_be_bytes());
+    [quiet, open, new].into_iter().for_each(Running::stop);
 }
 
 #[test]
@@ -441,7 +439,7 @@ fn a_full_node_names_others() {
     let mut full = Running::start(folders[1].path(), start_ms, &[other.listen]);
     wait_for(&mut full.client, "the connection", |s| s.peers.len() == 1);
     let genesis = Genesis::new(Network::Local, start_ms, "").unwrap().id();
-    let _crowd: Vec<_> = (1..=32)
+    let _crowd: Vec<_> = (1..=96)
         .map(|name| {
             let stream = TcpStream::connect(full.listen).unwrap();
             let mut link = connect(stream.try_clone().unwrap(), stream, &genesis).unwrap();
@@ -449,12 +447,12 @@ fn a_full_node_names_others() {
             link
         })
         .collect();
-    wait_for(&mut full.client, "the crowd", |s| s.peers.len() == 33);
+    wait_for(&mut full.client, "the crowd", |s| s.peers.len() == 97);
 
     // The next caller hears of the other node before the connection ends.
     let stream = TcpStream::connect(full.listen).unwrap();
     let mut link = connect(stream.try_clone().unwrap(), stream, &genesis).unwrap();
-    link.0.send(&hello(33)).unwrap();
+    link.0.send(&hello(97)).unwrap();
     let greeting = link.1.receive().unwrap();
     assert_eq!(greeting[10..15], [1, 1, 0, 0, 0]);
     assert!(greeting.ends_with(&other.listen.port().to_bytes()));
@@ -511,11 +509,11 @@ fn the_lower_name_decides_which_call_stays() {
 fn homes_connect_to_each_other() {
     let folders: Vec<_> = (0..4).map(|_| TempDir::new().unwrap()).collect();
     let start_ms = old_start();
-    let volunteer = Running::start(folders[0].path(), start_ms, &[]);
+    let open = Running::start(folders[0].path(), start_ms, &[]);
     let start = |place: usize, is_direct| {
         Running::start_as(folders[place].path(), start_ms, |config| {
             config.listen = None;
-            config.connect = vec![volunteer.listen];
+            config.connect = vec![open.listen];
             config.is_direct = is_direct;
         })
     };
@@ -529,7 +527,7 @@ fn homes_connect_to_each_other() {
         assert_eq!(status.known_nodes, 1);
     }
     assert_eq!(hidden.client.status().unwrap().peers.len(), 1);
-    volunteer.stop();
+    open.stop();
     wait_for(&mut hidden.client, "the end", |status| status.peers.is_empty());
 
     let address = keys().address().to_text(Network::Local);
@@ -539,9 +537,9 @@ fn homes_connect_to_each_other() {
     homes.into_iter().chain([hidden]).for_each(Running::stop);
 }
 
-/// Those who mine learn where to pay the volunteers that serve them, and only those.
+/// Those who mine learn where to pay the nodes that serve them, and only those.
 #[test]
-fn volunteers_say_where_to_pay_them() {
+fn nodes_say_where_to_pay_them() {
     let folders: Vec<_> = (0..4).map(|_| TempDir::new().unwrap()).collect();
     let start_ms = old_start();
     let address = |number| Seed::from_bytes([number; 32]).derive(0).address();
@@ -768,12 +766,15 @@ fn the_program_survives_being_killed() {
 
     let run = |arguments: &[&str]| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_zero1-node"));
-        command.arg("--folder").arg(folders[1].path()).args(arguments).output().unwrap()
+        command.args(["--network", "local", "--folder"]).arg(folders[1].path());
+        command.args(arguments).output().unwrap()
     };
-    let output = run(&["status"]);
+    let output = run(&["status", "--json"]);
     assert!(output.status.success());
     let status: Status = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!((status.tip, status.blocks), (tip, 15));
+    let text = String::from_utf8(run(&["status"]).stdout).unwrap();
+    assert!(text.contains("15 (up to date)") && text.contains("1 (1 out, 0 in)"), "{text}");
     // One folder belongs to one node and one network.
     assert!(!run(&["--listen", "none"]).status.success());
     assert!(!run(&["--start", "5"]).status.success());
@@ -788,7 +789,7 @@ fn the_program_survives_being_killed() {
 }
 
 #[test]
-fn the_test_network_has_to_be_announced_first() {
+fn a_node_needs_a_network() {
     let home = TempDir::new().unwrap();
     let run = |arguments: &[&str]| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_zero1-node"));
@@ -797,7 +798,13 @@ fn the_test_network_has_to_be_announced_first() {
         assert!(!output.status.success(), "{arguments:?}");
         String::from_utf8(output.stderr).unwrap()
     };
-    assert!(run(&["--network", "test"]).contains("has not started yet"));
+    for arguments in [&[][..], &["--network", "test"]] {
+        let error = run(arguments);
+        assert!(error.contains("zero1-node join") && error.contains("zero1-node start-network"));
+    }
+    assert!(run(&["join", "nonsense"]).contains("not an invitation"));
+    assert!(run(&["join", &format!("0101-{}", u64::MAX)]).contains("only in the future"));
+    assert!(run(&["start-network", "--network", "local"]).contains("does not go with"));
     assert!(run(&["--network", "main"]).contains("no main network yet"));
     assert!(run(&["--network", "moon"]).contains("moon is not a network"));
     assert!(run(&["--network", "test", "--start", "5"]).contains("--folder of its own"));
@@ -806,11 +813,10 @@ fn the_test_network_has_to_be_announced_first() {
 
     // A start time that cannot be right does not spoil the folder.
     let folder = TempDir::new().unwrap();
-    let start = |start| ["--folder", folder.path().to_str().unwrap(), "--start", start];
-    run(&start(&u64::MAX.to_string()));
+    let path = folder.path().to_str().unwrap();
+    run(&["--network", "local", "--folder", path, "--start", &u64::MAX.to_string()]);
     assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 0);
     assert!(run(&["--router", "maybe"]).contains("yes or no"));
-    assert!(run(&["--public", "maybe"]).contains("yes or no"));
 
     // The same rules can be tried out in a rehearsal.
     let folders = [(); 2].map(|()| TempDir::new().unwrap());
@@ -831,15 +837,68 @@ fn the_test_network_has_to_be_announced_first() {
     drop(a);
     let folder = folders[0].path().to_str().unwrap();
     let start = start_ms.to_string();
-    let other = ["--folder", folder, "--start", &start, "--listen", "none"];
+    let network = ["--network", "local", "--listen", "none"];
+    let other = [&network[..], &["--folder", folder, "--start", &start]].concat();
     assert!(run(&other).contains("belongs to another network"));
+}
+
+/// What people do: one starts a network, and others join with what it prints.
+#[test]
+fn people_start_a_network_and_others_join() {
+    let homes = [(); 2].map(|()| TempDir::new().unwrap());
+    let run = |place: usize, arguments: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_zero1-node"));
+        command.env("HOME", homes[place].path()).env("USERPROFILE", homes[place].path());
+        // On this computer only, so it asks neither the router nor the public address book.
+        command.args(["--listen", "127.0.0.1:0", "--until-closed"]).args(arguments);
+        let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines().map(Result::unwrap);
+        let invitation = lines.find_map(|line| Some(line.split_once("zero1-node join ")?.1.into()));
+        thread::spawn(move || lines.for_each(drop));
+        let client = Client::open(&homes[place].path().join(".0101/test")).unwrap();
+        let invitation: String = invitation.expect("it says how to join");
+        (child, client, invitation)
+    };
+    let stop = |mut child: Child| {
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+    };
+
+    let (first, mut first_client, invitation) = run(0, &["start-network"]);
+    // It does not have to wait for others.
+    let status = first_client.status().unwrap();
+    assert!(status.caught_up && status.peers.is_empty() && status.network == "test");
+    let at = status.listen.unwrap();
+    let (second, mut second_client, _) = run(1, &["join", &format!("{invitation}@{at}")]);
+    let status = wait_for(&mut second_client, "the first node", |s| s.peers.len() == 1);
+    assert_eq!(status.genesis, first_client.status().unwrap().genesis);
+    assert_eq!(status.invitation, Some(invitation.clone()));
+    stop(second);
+    wait_for(&mut first_client, "the end", |s| s.peers.is_empty());
+    // It has just heard from others, so it waits for them a while before it goes on alone.
+    let is_known = first_client.status().unwrap().known_nodes > 0;
+    assert_eq!(first_client.status().unwrap().caught_up, !is_known);
+
+    // From now on, both only have to be started.
+    let (second, mut second_client, again) = run(1, &[]);
+    assert_eq!(again, invitation);
+    wait_for(&mut second_client, "the first node", |s| s.peers.len() == 1);
+    stop(first);
+    // The second one never goes on alone.
+    let status = wait_for(&mut second_client, "the end", |s| s.peers.is_empty());
+    assert!(!status.caught_up);
+    stop(second);
+    let (first, _, again) = run(0, &["run"]);
+    assert_eq!(again, invitation);
+    stop(first);
 }
 
 #[test]
 fn a_node_does_not_outlive_the_program_that_started_it() {
     let folder = TempDir::new().unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_zero1-node"));
-    command.arg("--folder").arg(folder.path()).args(["--listen", "none", "--until-closed"]);
+    command.args(["--network", "local", "--folder"]).arg(folder.path());
+    command.args(["--listen", "none", "--until-closed"]);
     let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
     let limits = lines.find(|line| line.as_ref().unwrap().starts_with("limits")).unwrap().unwrap();
@@ -858,7 +917,7 @@ fn silent_connections_are_dropped() {
     let start_ms = old_start();
     let node = Running::start(folder.path(), start_ms, &[]);
     let start = Instant::now();
-    let silent: Vec<_> = (0..56)
+    let silent: Vec<_> = (0..120)
         .map(|_| {
             let mut stream = TcpStream::connect(node.listen).unwrap();
             thread::spawn(move || {

@@ -1,10 +1,11 @@
 0101 @VERSION@
 
-Open the program 0101 in this folder. It makes a wallet for you, earns coins
-with the processor of your computer, and pays with them.
+Open the program 0101 in this folder. The first time, it asks whether to join a
+network, start one, or try things out alone. Then it makes a wallet for you,
+runs a node, earns coins with the processor of your computer, and pays with them.
 
-There is no public network yet. For now, everything happens on a private test
-network that exists only on your computer, and the coins have no value.
+To join a network, you need an invitation from someone in it. So far, all
+networks are for testing, and their coins have no value.
 
 Windows and macOS may warn that they do not know these programs, because the
 programs are not signed yet. If you got them from the address at the end of this
@@ -30,12 +31,14 @@ How fast is this computer?
 
   @RUN@zero1-miner test
 
-Try out everything. Each program needs a terminal of its own:
+Run a node, and mine. Each program needs a terminal of its own:
 
-  1. @RUN@zero1-node
+  1. @RUN@zero1-node join <invitation>
+     Or start a new network: @RUN@zero1-node start-network
+     From the second time on, @RUN@zero1-node is enough.
   2. @RUN@zero1-wallet create
      Write down the 24 words. It also shows your first address.
-  3. @RUN@zero1-miner --alone --address <your address>
+  3. @RUN@zero1-miner --address <your address>
   4. @RUN@zero1-wallet balance
 
 They use the same wallet as the program 0101, unless you tell them otherwise.

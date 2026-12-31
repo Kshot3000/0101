@@ -11,7 +11,7 @@ Items are built in order. Each one is finished when its tests pass in CI and it 
 - [x] Chain state: apply and undo blocks in order, coinbase amounts from the reward index, unique coinbase ids
 - [x] Finality: how old a block can be before it can no longer be merged or reordered
 - [x] Freeze the header format: a quick check of the mining work before the slow one, and a hash of the unspent coins for new nodes
-- [x] Genesis blocks for the local and test networks. The test network's own is made when its start is announced
+- [x] Genesis blocks for the local and test networks. The test network's own is made by whoever starts it
 
 ## 2. Local network
 
@@ -39,25 +39,26 @@ Items are built in order. Each one is finished when its tests pass in CI and it 
 
 None of this starts one. Its coins will have no value.
 
-- [x] A test network setting for the node, the wallet and the miner, with files of its own. Until the start is announced, the node says so instead of running
+- [x] A test network setting for the node, the wallet and the miner, with files of its own
 - [x] Finding the first nodes without typing an address: a built-in list, tried only when no other node can be reached. It is empty until there are first nodes
 - [x] Taking connections at home: ask the router to let them in, and make room for new nodes when all places are taken
 - [x] The test network in the program with a window: join others, share blocks, and show how far the first sync is
 - [x] Dress rehearsal on one computer: many real nodes with the delays and bandwidth of home connections, and full blocks for hours
-- [x] Finding the first nodes without any servers: volunteers list theirs in the public address book of BitTorrent programs. Every other node stays unlisted, takes no calls and leaves the router closed
+- [x] Finding the first nodes without any servers: those that can be called are listed in the public address book of BitTorrent programs
 - [x] Protecting the computer on Linux and macOS: the node runs apart from the wallet, with access only to its own folder and the network, so that a hole in it cannot reach anything else
 - [x] The same protection on Windows
 - [x] The same protection for people who mine: the miner is limited like the node, and works only on blocks that pay its owner
 - [x] Protecting privacy: payments first travel quietly from node to node, so that it is hard to tell which one they came from
 - [x] Writing less to the disk: new blocks are saved every ten seconds, not one by one
-- [x] Enough places while there are few volunteers: each takes 96 connections, not 32
-- [x] Connections between nodes at home that are not listed anywhere, because volunteers alone cannot pass on full blocks to everyone
+- [x] Enough places while few nodes can be called: each takes 96 connections, not 32
+- [x] Connections between homes that nobody can call, because the others alone cannot pass on full blocks to everyone
 - [x] Screen readers on Linux again, now that there is a fixed version of the library that they need
-- [x] Coins for volunteers: miners share 1% with those that keep their nodes up to date, unless they turn that off
-- [x] Guide for people who want to join, ready for the announcement
+- [x] Coins for running a node: miners share 1% with those that keep theirs up to date, unless they turn that off
+- [x] Nodes as simple as those of other coins: one command or button starts a network, an invitation lets others join, and every node takes calls. No privacy settings
+- [x] Guide for people who want to run a node
 
 ## 5. Needs Kshot
 
-- [ ] Public testnet: start time, announcement, and a few miners who are there from the start
+- [ ] Public testnet: start it with your own node, publish the downloads, and invite a few people who mine from the start
 - [ ] Independent security audit
 - [ ] Legal advice, then launch

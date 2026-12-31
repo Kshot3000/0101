@@ -73,7 +73,7 @@ pub enum Request {
         #[serde(default)]
         extra: String,
     },
-    /// Asks where one of the volunteers that keep this node up to date would like to be
+    /// Asks where one of the nodes that keep this one up to date would like to be
     /// paid. The answer is nothing if there is none. It is another one each time.
     VolunteerAddress,
     SubmitBlock {
@@ -109,7 +109,7 @@ pub struct Status {
     /// All blocks after genesis.
     pub blocks: u64,
     /// Whether there is nothing left to fetch from other nodes. A node without
-    /// connections cannot know.
+    /// connections cannot know, unless it is the first one of its network.
     pub caught_up: bool,
     /// How far the first sync is, during one. `blocks` does not grow until it ends.
     pub joining: Option<Joining>,
@@ -125,8 +125,12 @@ pub struct Status {
     pub router: Option<String>,
     /// How the last visit to the public address book of BitTorrent programs went.
     pub directory: Option<String>,
-    /// Whether its owner lets everyone know where it is.
-    pub is_public: bool,
+    /// Whether others can call this node. `None` as long as nobody knows.
+    pub is_reachable: Option<bool>,
+    /// What others need to join this network, if they can.
+    pub invitation: Option<String>,
+    /// The same for a computer in the same home.
+    pub invitation_at_home: Option<String>,
     pub peers: Vec<PeerStatus>,
     /// How many other nodes it has heard of.
     pub known_nodes: u64,

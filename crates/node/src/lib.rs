@@ -14,6 +14,7 @@ pub mod control;
 mod directory;
 mod hub;
 mod incoming;
+mod invitation;
 mod keys;
 mod message;
 mod partners;
@@ -26,9 +27,11 @@ pub use book::Book;
 pub use confine::{Confined, confine};
 pub use directory::{Directory, Findings, entrances};
 pub use hub::{Action, ChainFiles, Hub, Joining, PeerId, Reason};
+pub use invitation::{Invitation, InvitationError, Membership};
 pub use keys::{MiningKeys, Pow};
 pub use message::{MAX_IDS, Message};
 pub use places::{
-    default_listen, first_nodes, network_option, node_folder, wallet_file, yes_or_no,
+    DEFAULT_NETWORK, default_listen, first_nodes, network_option, node_folder, wallet_file,
+    yes_or_no,
 };
 pub use program::{Config, KEEP_SIGNATURES, Node, NodeError, start_time};
