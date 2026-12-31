@@ -125,8 +125,11 @@ pub struct Status {
     pub router: Option<String>,
     /// How the last visit to the public address book of BitTorrent programs went.
     pub directory: Option<String>,
-    /// Whether others can call this node. `None` as long as nobody knows.
+    /// Whether others can call this node, as far as the router knows. `None` as long as
+    /// nobody knows.
     pub is_reachable: Option<bool>,
+    /// Whether anyone from outside has, which proves it.
+    pub was_called: bool,
     /// What others need to join this network, if they can.
     pub invitation: Option<String>,
     /// The same for a computer in the same home.
@@ -316,8 +319,8 @@ fn write_private(path: &Path, text: &str) -> io::Result<()> {
     options.open(path)?.write_all(text.as_bytes())
 }
 
-/// Reads a small file in the folder of the node. A stranger who got into the node could put something else
-/// in its place that never ends, or a link to it.
+/// Reads a small file in the folder of the node. A stranger who got into the node could
+/// put something else in its place that never ends, or a link to it.
 pub(crate) fn read_small(path: &Path) -> io::Result<String> {
     const MAX_BYTES: u64 = 1_000;
     let is_file = |about: fs::Metadata| match about.is_file() {

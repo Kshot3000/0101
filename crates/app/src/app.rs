@@ -456,7 +456,8 @@ impl App {
     }
 
     fn show_node(&mut self, ui: &mut Ui, state: &State) {
-        let NodeState::Running { connections, is_reachable, router, directory, .. } = &state.node
+        let NodeState::Running { connections, is_reachable, was_called, router, directory, .. } =
+            &state.node
         else {
             return;
         };
@@ -468,7 +469,8 @@ impl App {
                 count => format!("Connected to {count} other computers."),
             });
             ui.label(match is_reachable {
-                Some(true) => "Others can call it, which helps new people join.",
+                Some(true) if *was_called => "Others can call it, which helps new people join.",
+                Some(true) => "Others can probably call it, but nobody has yet.",
                 Some(false) => "It works, but others cannot call it.",
                 None => "Finding out whether others can call it.",
             });

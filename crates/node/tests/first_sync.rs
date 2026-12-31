@@ -688,6 +688,31 @@ fn missing_blocks_start_a_first_sync() {
     world.assert_same_as(1);
 }
 
+/// The first node of a network, or one that slept, may mine something before it finds the
+/// others. Its newest block then says nothing about how far behind it is.
+#[test]
+fn own_blocks_do_not_hide_how_far_behind_a_node_is() {
+    let joined: Lie = |message| match message {
+        Message::Block(block) if block.header.timestamp_ms < START + (FORK + 50) * STEP => {
+            Some(Message::NoBlock(block.header.id()))
+        }
+        message => Some(message),
+    };
+    let mut world = World::new(Some("short"), &[]);
+    for _ in 0..5 {
+        world.now += 1_000;
+        let now = world.now;
+        mine(&mut world.node, 7, now);
+    }
+    world.others.push((open(&chain("main")), joined));
+    world.connect(0);
+    world.run(60_000);
+    // The other one also got the blocks that this node had mined for nothing.
+    assert_eq!(tip(&world.node), tip(&world.others[0].0));
+    assert!(world.node.is_caught_up() && world.has_joined());
+    assert!(world.ended.is_empty());
+}
+
 /// After a first sync, some nodes may not have the next blocks, or say so to do
 /// harm. As long as there are others, that must not start it all over again.
 #[test]

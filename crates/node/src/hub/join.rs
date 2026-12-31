@@ -31,11 +31,14 @@ use crate::message::Message;
 /// A node whose tip is older than this joins anew. The unspent outputs it can
 /// get are 12 to 13 hours old, so for much less it would gain little. Other
 /// nodes keep signatures for at least a day, so until then it can catch up.
-pub(super) const FAR_BEHIND_MS: u64 = 20 * 60 * 60 * 1_000;
+const FAR_BEHIND_MS: u64 = 20 * 60 * 60 * 1_000;
 /// Nodes that have joined themselves have no blocks from before their start. If
 /// another node misses one, this much is enough to join anew. The start is then
 /// still ahead of it.
-pub(super) const MISSES_BLOCKS_MS: u64 = 14 * 60 * 60 * 1_000;
+const MISSES_BLOCKS_MS: u64 = 14 * 60 * 60 * 1_000;
+/// Without any new block for this long, a node was off or had no connections. What comes
+/// right after that may be only its own.
+const SLEEP_MS: u64 = 60 * 60 * 1_000;
 /// How long to wait for more nodes to compare with.
 const WAIT_MS: u64 = 10_000;
 /// If the tip of a chain is older than this and another node has much more, the
@@ -150,11 +153,33 @@ impl<P: KeyedPow> Hub<P> {
         })
     }
 
-    /// Starts a first sync if the node is at least `behind_ms` behind. Returns
+    /// Starts a first sync if the node connects to another one and is far behind. Returns
     /// whether it did.
-    pub(super) fn start_joining(&mut self, behind_ms: u64, now_ms: u64) -> bool {
+    pub(super) fn join_if_far_behind(&mut self, now_ms: u64) -> bool {
         let headers = self.chain.headers();
         let time = headers.timestamp(&headers.dag().selected_tip()).unwrap_or(0);
+        self.join_if_older(time, FAR_BEHIND_MS, now_ms)
+    }
+
+    /// The same if another node lacks a block that this one needs. That says more than
+    /// the age of the newest block here: after a long sleep, or if this is the first node
+    /// of its network, it may have mined a few before it found the others.
+    pub(super) fn join_if_blocks_are_missing(&mut self, now_ms: u64) -> bool {
+        self.join_if_older(self.time_before_sleep(), MISSES_BLOCKS_MS, now_ms)
+    }
+
+    /// When the last block came before this node was off for a while, or the newest one if
+    /// it was not. The age of a block that others name proves nothing, but these are ours.
+    fn time_before_sleep(&self) -> u64 {
+        let headers = self.chain.headers();
+        let tip = headers.dag().selected_tip();
+        let chain = headers.dag().selected_chain(&tip);
+        let times: Vec<_> = chain.filter_map(|id| headers.timestamp(&id)).collect();
+        let before = times.windows(2).find(|pair| pair[0].saturating_sub(pair[1]) >= SLEEP_MS);
+        before.map(|pair| pair[1]).or(times.first().copied()).unwrap_or(0)
+    }
+
+    fn join_if_older(&mut self, time: u64, behind_ms: u64, now_ms: u64) -> bool {
         if self.files.is_none() || self.replaying || now_ms.saturating_sub(time) < behind_ms {
             return false;
         }

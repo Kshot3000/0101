@@ -38,13 +38,15 @@ zero1-node start-network
 
 Your computer is now the first node, and shows the invitation for others. The first block takes a while, because the network expects many computers. One alone needs about three hours until it finds a block every second.
 
-Keep this computer on until others have joined. After that, the network goes on without you, and everyone in it can invite more people.
+Wait a moment before you copy the invitation, until your router has answered. Then it also says where your computer is.
+
+Keep this computer on until others have joined. After that, the network goes on without you, and everyone in it can invite more people. When you come back, your node first looks for the others for a minute.
 
 ## If others cannot call your node
 
-Your node asks the router at home to let others in. If `zero1-node status`, or "More" in the program, says that they cannot call it:
+Your node asks the router at home to let others in. If `zero1-node status`, or "More" in the program, says that they cannot call it, or that nobody has yet although others tried:
 
-- Windows or macOS may ask whether the program can accept connections. Allow it.
+- Windows or macOS may ask whether the program can accept connections. Allow it. Your node can't see that a firewall is in the way: it only says that nobody has called yet.
 - Open TCP port 10102 in the settings of your router, and let it lead to this computer.
 - If your internet provider shares one address among many customers, neither helps.
 
@@ -67,6 +69,10 @@ This needs no settings.
 - The miner has the same limits. It also checks that every block it works on pays you, apart from the 1% for nodes. So someone who got into the node could at most take that 1%, and nothing if you don't share.
 - Give your wallet a password, so that a stolen file is of no use.
 - All code is open, and every change is tested. But nobody outside the project has examined it yet. Don't run it on a computer on which your livelihood depends.
+
+## Move to another network
+
+Your computer is part of one network at a time. To leave it, close the program and delete the folder `test` in the folder `.0101` in your home folder. Then join or start another one. Your wallet lies next to that folder and stays, but the coins of the old network don't exist in the new one.
 
 ## Stop
 

@@ -113,6 +113,7 @@ impl NodeLink for TestNode {
             router: None,
             directory: None,
             is_reachable: None,
+            was_called: false,
             invitation: None,
             invitation_at_home: None,
             peers: if self.is_fetching { vec![peer] } else { vec![] },

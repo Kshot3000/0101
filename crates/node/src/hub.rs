@@ -48,10 +48,7 @@ use zero1_pool::{Pool, PoolError};
 use zero1_storage::{AddError, Chain, StorageError};
 
 use crate::{
-    hub::{
-        join::{FAR_BEHIND_MS, Join, MISSES_BLOCKS_MS},
-        quiet::Quiet,
-    },
+    hub::{join::Join, quiet::Quiet},
     message::{COINS_BYTES, MAX_IDS, Message},
 };
 
@@ -324,7 +321,7 @@ impl<P: KeyedPow> Hub<P> {
             last_heard: now_ms,
         };
         self.peers.insert(id, peer);
-        if self.join.is_some() || self.start_joining(FAR_BEHIND_MS, now_ms) {
+        if self.join.is_some() || self.join_if_far_behind(now_ms) {
             return self.go_on(now_ms);
         }
         self.start_catching_up(id, None, now_ms)
@@ -564,7 +561,7 @@ impl<P: KeyedPow> Hub<P> {
             }
             Message::NoBlock(block) => {
                 let we_called = peer.we_called;
-                if peer.owes.contains(&block) && !self.start_joining(MISSES_BLOCKS_MS, now_ms) {
+                if peer.owes.contains(&block) && !self.join_if_blocks_are_missing(now_ms) {
                     // Everything after it would be missing too. If this node
                     // stayed, we would seem to have caught up with it.
                     self.expel(id, Reason::NoHistory);

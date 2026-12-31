@@ -15,7 +15,7 @@ use std::{
 };
 
 use thiserror::Error;
-use zero1_consensus::genesis::Genesis;
+use zero1_consensus::genesis::{Genesis, GenesisError};
 
 use crate::{book::can_be_called, control::read_small};
 
@@ -47,6 +47,8 @@ pub enum InvitationError {
     Unreadable,
     #[error("this network starts only in the future. Check the clock of this computer")]
     TooEarly,
+    #[error("the clock of this computer is wrong. It shows a time before 2026")]
+    WrongClock,
     #[error("this computer is already part of the network {0}")]
     OtherNetwork(Invitation),
     #[error("cannot use {0}: {1}")]
@@ -96,7 +98,10 @@ impl Membership {
         match read_small(&path) {
             Ok(text) => {
                 let mut lines = text.lines();
-                let invitation = lines.next().unwrap_or_default().parse()?;
+                let invitation = lines.next().unwrap_or_default().parse();
+                let error = |_| io::Error::other("it does not name a network");
+                let invitation = invitation
+                    .map_err(|why| InvitationError::File(path.display().to_string(), error(why)))?;
                 Ok(Some(Self { invitation, is_first: lines.next() == Some(STARTED_HERE) }))
             }
             Err(error) if error.kind() == ErrorKind::NotFound => {
@@ -115,7 +120,12 @@ impl Membership {
         if let Some(known) = Self::read(folder)? {
             return Err(InvitationError::OtherNetwork(known.invitation));
         }
-        Ok(Self { invitation: Invitation { start_ms: now_ms(), node: None }, is_first: true })
+        let start_ms = now_ms();
+        if start_ms < EARLIEST_MS {
+            // Nobody could read the invitation.
+            return Err(InvitationError::WrongClock);
+        }
+        Ok(Self { invitation: Invitation { start_ms, node: None }, is_first: true })
     }
 
     /// The network of someone else. To join it again changes only which of its nodes is
@@ -159,8 +169,9 @@ impl Membership {
         save().map_err(|error| InvitationError::File(path.display().to_string(), error))
     }
 
-    pub fn genesis(&self) -> Genesis {
-        Genesis::started_at(self.invitation.start_ms).expect("the time was checked")
+    /// Fails only if someone has changed the file.
+    pub fn genesis(&self) -> Result<Genesis, GenesisError> {
+        Genesis::started_at(self.invitation.start_ms)
     }
 }
 
@@ -221,6 +232,12 @@ mod tests {
         assert_eq!(joined.genesis(), started.genesis());
         let other = Invitation { start_ms: started.invitation.start_ms - 1, node: None };
         assert!(matches!(Membership::join(&second, other), Err(InvitationError::OtherNetwork(_))));
+        for text in ["", "nonsense"] {
+            fs::write(second.join(FILE), text).unwrap();
+            assert!(matches!(Membership::read(&second), Err(InvitationError::File(..))));
+        }
+        fs::write(second.join(FILE), format!("0101-{}", u64::MAX)).unwrap();
+        assert!(Membership::read(&second).unwrap().unwrap().genesis().is_err());
         // Whoever started it stays the first, also after asking for a certain node.
         let again = Membership::join(&first, invitation).unwrap();
         assert!(again.is_first);
