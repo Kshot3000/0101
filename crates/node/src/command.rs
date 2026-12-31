@@ -206,7 +206,7 @@ fn run(program: &str, mut arguments: impl Iterator<Item = String>) -> Result<(),
                 first_nodes: if is_shared { first_nodes(network) } else { Vec::new() },
                 directory: if is_shared && !is_hidden { entrances() } else { Vec::new() },
                 invitation,
-                is_first: membership.is_some_and(|member| member.is_first),
+                is_first: membership.as_ref().is_some_and(|member| member.is_first),
                 reward,
                 is_direct: true,
                 keep_signatures,
@@ -230,6 +230,11 @@ fn run(program: &str, mut arguments: impl Iterator<Item = String>) -> Result<(),
             let name = network.name();
             println!("0101 node on the {name} network that started at {start_ms}");
             println!("files: {}", folder.display());
+            // On macOS and Windows, this program starts itself again to limit itself. If the
+            // first one saved this, the second one would find a network in the folder.
+            if let Some(member) = membership.filter(|_| is_new) {
+                member.save(&folder)?;
+            }
             let mut node = Node::start(config.clone(), MiningKeys::default());
             if let Err(NodeError::Listen(at, error)) = &node
                 && error.kind() == ErrorKind::AddrInUse

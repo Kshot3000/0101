@@ -70,10 +70,8 @@ impl Front {
             }
             if look::main_button(ui, "Join", true).clicked() {
                 let invitation = self.invitation.parse();
-                chosen = self.note(
-                    invitation
-                        .and_then(|invitation| Membership::join(&self.node_folder, invitation)),
-                );
+                let join = |invitation| Membership::join(&self.node_folder, invitation);
+                chosen = self.note(invitation.and_then(join));
             }
         });
         look::card(ui, |ui| {
@@ -97,6 +95,7 @@ impl Front {
     }
 
     fn note(&mut self, result: Result<Membership, InvitationError>) -> Option<Network> {
+        let result = result.and_then(|membership| membership.save(&self.node_folder));
         self.problem = result.as_ref().err().map(ToString::to_string);
         result.is_ok().then_some(Network::Test)
     }

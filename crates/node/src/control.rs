@@ -316,13 +316,13 @@ fn write_private(path: &Path, text: &str) -> io::Result<()> {
     options.open(path)?.write_all(text.as_bytes())
 }
 
-/// Reads the file of the node. A stranger who got into the node could put something else
+/// Reads a small file in the folder of the node. A stranger who got into the node could put something else
 /// in its place that never ends, or a link to it.
-fn read_small(path: &Path) -> io::Result<String> {
+pub(crate) fn read_small(path: &Path) -> io::Result<String> {
     const MAX_BYTES: u64 = 1_000;
     let is_file = |about: fs::Metadata| match about.is_file() {
         true => Ok(()),
-        false => Err(io::Error::other("control.json is not a file")),
+        false => Err(io::Error::other("it is not a file")),
     };
     is_file(fs::symlink_metadata(path)?)?;
     let mut options = fs::OpenOptions::new();

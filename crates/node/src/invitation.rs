@@ -5,8 +5,9 @@
 //! text. The node's folder remembers it, so it is needed only once.
 
 use std::{
-    fmt, fs,
-    io::{self, ErrorKind},
+    fmt,
+    fs::{self, OpenOptions},
+    io::{self, ErrorKind, Write},
     net::SocketAddr,
     path::Path,
     str::FromStr,
@@ -16,9 +17,10 @@ use std::{
 use thiserror::Error;
 use zero1_consensus::genesis::Genesis;
 
-use crate::book::can_be_called;
+use crate::{book::can_be_called, control::read_small};
 
 const FILE: &str = "network.txt";
+const NEW_FILE: &str = "network.new";
 /// A second line that says this in the folder of whoever started the network.
 const STARTED_HERE: &str = "started here";
 const START: &str = "0101-";
@@ -91,7 +93,7 @@ impl Membership {
     /// That of this folder, or of the test network for everyone, if there is one.
     pub fn read(folder: &Path) -> Result<Option<Self>, InvitationError> {
         let path = folder.join(FILE);
-        match fs::read_to_string(&path) {
+        match read_small(&path) {
             Ok(text) => {
                 let mut lines = text.lines();
                 let invitation = lines.next().unwrap_or_default().parse()?;
@@ -107,19 +109,17 @@ impl Membership {
         }
     }
 
-    /// Starts a new network, right now.
+    /// A new network that starts right now. The folder does not know of it until
+    /// [`save`](Self::save).
     pub fn start(folder: &Path) -> Result<Self, InvitationError> {
         if let Some(known) = Self::read(folder)? {
             return Err(InvitationError::OtherNetwork(known.invitation));
         }
-        let new =
-            Self { invitation: Invitation { start_ms: now_ms(), node: None }, is_first: true };
-        new.write(folder)?;
-        Ok(new)
+        Ok(Self { invitation: Invitation { start_ms: now_ms(), node: None }, is_first: true })
     }
 
-    /// Joins the network of someone else. To do it again changes only which of its nodes
-    /// is asked first.
+    /// The network of someone else. To join it again changes only which of its nodes is
+    /// asked first. Like [`start`](Self::start), this does not save anything.
     pub fn join(folder: &Path, invitation: Invitation) -> Result<Self, InvitationError> {
         if invitation.start_ms > now_ms() + CLOCK_ERROR_MS {
             return Err(InvitationError::TooEarly);
@@ -132,20 +132,31 @@ impl Membership {
             Some(known) => known.is_first,
             None => false,
         };
-        let new = Self { invitation, is_first };
-        new.write(folder)?;
-        Ok(new)
+        Ok(Self { invitation, is_first })
     }
 
-    fn write(&self, folder: &Path) -> Result<(), InvitationError> {
+    /// Remembers it in the folder. If a stranger got into the node and put a link in
+    /// place of the file, this replaces the link and leaves alone where it leads.
+    pub fn save(&self, folder: &Path) -> Result<(), InvitationError> {
         let path = folder.join(FILE);
         let mut text = format!("{}\n", self.invitation);
         if self.is_first {
             text += &format!("{STARTED_HERE}\n");
         }
-        fs::create_dir_all(folder)
-            .and_then(|()| fs::write(&path, text))
-            .map_err(|error| InvitationError::File(path.display().to_string(), error))
+        let save = || {
+            fs::create_dir_all(folder)?;
+            let new = folder.join(NEW_FILE);
+            // One is left if the computer went off in the middle.
+            match fs::remove_file(&new) {
+                Err(error) if error.kind() != ErrorKind::NotFound => return Err(error),
+                _ => {}
+            }
+            let mut file = OpenOptions::new().write(true).create_new(true).open(&new)?;
+            file.write_all(text.as_bytes())?;
+            file.sync_all()?;
+            fs::rename(new, &path)
+        };
+        save().map_err(|error| InvitationError::File(path.display().to_string(), error))
     }
 
     pub fn genesis(&self) -> Genesis {
@@ -193,21 +204,45 @@ mod tests {
         let folders = [(); 2].map(|()| TempDir::new().unwrap());
         let [first, second] = folders.each_ref().map(|folder| folder.path().join("test"));
         assert_eq!(Membership::read(&first).unwrap(), None);
+        // It may be asked twice, because the program starts itself again on some systems.
+        Membership::start(&first).unwrap();
         let started = Membership::start(&first).unwrap();
-        assert!(started.is_first);
+        assert!(started.is_first && !first.exists());
+        started.save(&first).unwrap();
         assert_eq!(Membership::read(&first).unwrap(), Some(started.clone()));
         assert!(Membership::start(&first).is_err());
 
         let node = Some(([203, 0, 113, 5], 10_102).into());
         let invitation = Invitation { node, ..started.invitation };
         let joined = Membership::join(&second, invitation).unwrap();
-        assert!(!joined.is_first);
+        assert!(!joined.is_first && !second.exists());
+        joined.save(&second).unwrap();
         assert_eq!(Membership::read(&second).unwrap(), Some(joined.clone()));
         assert_eq!(joined.genesis(), started.genesis());
         let other = Invitation { start_ms: started.invitation.start_ms - 1, node: None };
         assert!(matches!(Membership::join(&second, other), Err(InvitationError::OtherNetwork(_))));
         // Whoever started it stays the first, also after asking for a certain node.
-        assert!(Membership::join(&first, invitation).unwrap().is_first);
-        assert!(Membership::read(&first).unwrap().unwrap().is_first);
+        let again = Membership::join(&first, invitation).unwrap();
+        assert!(again.is_first);
+        again.save(&first).unwrap();
+        assert_eq!(Membership::read(&first).unwrap(), Some(again));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_in_place_of_the_file_is_not_followed() {
+        let home = TempDir::new().unwrap();
+        let (folder, other) = (home.path().join("test"), home.path().join("other"));
+        fs::create_dir(&folder).unwrap();
+        fs::write(&other, "mine").unwrap();
+        for name in [FILE, NEW_FILE] {
+            std::os::unix::fs::symlink(&other, folder.join(name)).unwrap();
+        }
+        assert!(matches!(Membership::read(&folder), Err(InvitationError::File(..))));
+        let new = Invitation { start_ms: EARLIEST_MS, node: None };
+        let new = Membership { invitation: new, is_first: false };
+        new.save(&folder).unwrap();
+        assert_eq!(Membership::read(&folder).unwrap(), Some(new));
+        assert_eq!(fs::read_to_string(&other).unwrap(), "mine");
     }
 }
