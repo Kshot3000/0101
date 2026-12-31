@@ -13,17 +13,11 @@ allow = [
 ]
 private = { ignore = false }
 
-[advisories]
-ignore = [
-    # zbus 5.19.1 has the correction too, but the list of advisories names only 6.9.0.
-    # Older ones are not allowed, see below.
-    { id = "RUSTSEC-2026-0724", reason = "corrected in 5.19.1" },
-]
-
 [bans]
 multiple-versions = "allow"
 wildcards = "deny"
-deny = [{ crate = "zbus:<5.19.1", reason = "RUSTSEC-2026-0724" }]
+# Kept from coming back with an older lock file.
+deny = [{ crate = "zbus:<5.19.2", reason = "RUSTSEC-2026-0724 and RUSTSEC-2026-0741" }]
 
 [sources]
 unknown-registry = "deny"

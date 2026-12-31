@@ -5,10 +5,10 @@
 //! after it would hand out its first blocks almost for free until it caught up.
 //!
 //! Nobody can mine before the start, because blocks must be later than genesis
-//! and nodes refuse blocks from the future. They could still prepare blocks in
-//! secret. The note prevents that on a public network: it should hold something
-//! nobody could know in advance, such as the id of a Bitcoin block found just
-//! before the start.
+//! and nodes refuse blocks from the future. The start of the test network is the
+//! moment in which someone's node started it, so everyone can see whether it was
+//! kept secret for a while. The main network could prove that with its note, such
+//! as the id of a Bitcoin block found just before.
 
 use primitive_types::U256;
 use thiserror::Error;
@@ -32,9 +32,10 @@ struct Difficulty {
     lowest: u64,
 }
 
-/// The start of the public test network and its note, once they are announced.
-/// Afterwards, changing them would make another network.
-const TEST_NETWORK: Option<(u64, &str)> = None;
+/// The start of the test network that new nodes join by themselves, once there is one
+/// for everyone. It is the number in the invitation of whoever started it. Afterwards,
+/// changing it would make another network.
+const TEST_NETWORK: Option<u64> = None;
 
 /// `None` for the main network, whose settings follow from the test network.
 const fn difficulty(network: Network) -> Option<Difficulty> {
@@ -103,10 +104,14 @@ impl Genesis {
         })
     }
 
-    /// The public test network, once its start is announced.
+    /// The test network that new nodes join by themselves, once there is one.
     pub fn test_network() -> Option<Self> {
-        let (start_ms, note) = TEST_NETWORK?;
-        Some(Self::new(Network::Test, start_ms, note).expect("the note is short enough"))
+        Some(Self::started_at(TEST_NETWORK?).expect("the time makes sense"))
+    }
+
+    /// The test network that someone's node started at this time.
+    pub fn started_at(start_ms: u64) -> Result<Self, GenesisError> {
+        Self::new(Network::Test, start_ms, "")
     }
 
     /// Uses other limits than the real networks, so that tests need fewer

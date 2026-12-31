@@ -1,62 +1,60 @@
 //! What the `zero1-node` program does. The program with a window can do the same,
 //! so that it can start its node as a program of its own.
 
-use std::{fs, io, net::SocketAddr, path::PathBuf, process::ExitCode, thread};
+use std::{
+    fs,
+    io::{self, ErrorKind},
+    net::SocketAddr,
+    path::PathBuf,
+    process::ExitCode,
+    thread,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use crate::{
-    Config, Confined, KEEP_SIGNATURES, MiningKeys, Node, confine, control::Client, default_listen,
-    entrances, first_nodes, network_option, node_folder, start_time, yes_or_no,
+    Config, Confined, DEFAULT_NETWORK, Joining, KEEP_SIGNATURES, Membership, MiningKeys, Node,
+    NodeError, confine,
+    control::{Client, Status},
+    default_listen, entrances, first_nodes, network_option, node_folder, start_time, yes_or_no,
 };
 use zero1_consensus::genesis::Genesis;
 use zero1_core::{address::Address, network::Network};
 
 const HELP: &str = "\
-Runs a 0101 node. There is no public network yet, only local ones for testing.
-A public test network, whose coins will have no value, is being prepared.
+Runs a 0101 node. It keeps the blocks, checks them and shares them with others.
 
 Usage: zero1-node [command] [options]
 
 Commands:
-  run             Run the node until it is stopped. This is the default.
-  status          Show what the running node is doing.
-  connect <node>  Connect the running node to another one.
-  stop            Stop the running node.
+  start-network      Start a new network with this computer as its first node, and
+                     run the node. It prints what others need to join.
+  join <invitation>  Join the network of someone else, and run the node.
+  run                Run the node again. This is the default, and all it takes
+                     from the second time on.
+  status             Show what the running node is doing. With --json, programs
+                     can read it.
+  connect <node>     Connect the running node to another one.
+  stop               Stop the running node. Ctrl+C does the same.
 
-Options:
-  --network <name>    \"local\", which is the default, or \"test\" for the public
-                      test network.
-  --folder <path>     Where the node keeps its files. Default: .0101/local or
-                      .0101/test in your home folder.
-  --start <time>      Join the local network that started at this time. The
-                      first node of a network prints it. Without this option, a
-                      new folder gets a new network. With \"--network test\",
-                      this makes a rehearsal of the test network, which needs a
-                      --folder of its own.
-  --public <yes|no>   On the test network, let strangers call this node, so that
-                      new ones find others. It opens a port of the router at your
-                      home and lists the node in the public address book of
-                      BitTorrent programs. Anyone can then see your internet
-                      address and that you run 0101. Default: \"no\". The node then
-                      only calls others, and takes no calls.
-  --reward <address>  Where a volunteer gets coins. Those who mine share 1% with the
-                      volunteers that keep them up to date, unless they turn
-                      that off. Everyone who calls this node learns the address,
-                      so use a new one of your wallet, only for this. Without
-                      this option, a volunteer earns nothing.
-  --listen <address>  Where other nodes can connect. Default: 127.0.0.1:10101 for
-                      a local network, which only this computer can reach. For
-                      the test network, it is \"none\", or 0.0.0.0:10102 for a
-                      public node.
-  --direct <yes|no>   Whether a node that takes no calls connects directly to up to
-                      four others like it. Another node brings them together.
-                      This spreads the work of passing on blocks, and each of
-                      them sees your internet address. Default: \"yes\".
-  --router <yes|no>   Whether to ask the router at your home to let other nodes
-                      in. It opens only the port of the node, and closes it when
-                      the node stops, or an hour later. Default: \"yes\" for a
-                      public node, or else \"no\".
-  --connect <node>    Stay connected to this node, such as 192.168.1.5:10101.
+Others can call your node, like that of any other coin. So it asks the router at
+your home to let them in, and they see your internet address. If your router
+does not do this, open TCP port 10102 in it yourself. The node also works
+without that, but does less for the network.
+
+Options that few people need:
+  --folder <path>     Where the node keeps its files. Default: .0101/test in your
+                      home folder.
+  --connect <node>    Stay connected to this node, such as 192.168.1.5:10102.
                       Can be given more than once.
+  --reward <address>  Where to get coins for running the node. Those who mine
+                      share 1% with nodes that keep them up to date. Everyone who
+                      calls this node learns the address, so use a new one of
+                      your wallet.
+  --listen <address>  Where others can call this node. Default: 0.0.0.0:10102. With
+                      \"none\", nobody can.
+  --router <yes|no>   Whether to ask the router to let others in. The port is
+                      closed when the node stops, or an hour later. Default:
+                      \"yes\".
   --keep-signatures <days>
                       Discard the signatures of payments that are older than
                       this, because they take up most of the disk space. The
@@ -64,19 +62,28 @@ Options:
                       Default: 2. With \"all\", the node keeps everything. It
                       then also checks all payments since the start, which only
                       works if it finds other nodes that keep everything.
-  --confine <yes|no>  Whether the node gives up everything it doesn't need before it
-                      talks to anyone: your files, other folders than its own,
-                      and starting programs. If someone ever finds a hole in
-                      it, this protects your computer. Default: \"yes\".
-  --until-closed      Stop when the standard input ends, for programs that start
-                      a node and should not leave it behind.
   --control-port <n>  The port for wallets and miners on this computer.
                       By default, the system picks a free one.
 
-Pressing Ctrl+C is safe too. The node continues from its last saved block.";
+Options for developers:
+  --network local     Run a private network, on this computer only. Its files are
+                      in .0101/local, and others join with --start.
+  --start <time>      Join the private network that started at this time. With
+                      \"--network test\", this makes a rehearsal of the test
+                      network, which needs a --folder of its own.
+  --confine no        Don't give up what the node doesn't need: your files, other
+                      folders than its own, and starting programs. If someone
+                      ever finds a hole in the node, this protects your computer.
+  --until-closed      Stop when the standard input ends, for programs that start
+                      a node and should not leave it behind.";
 
-const NOT_STARTED: &str = "the public test network has not started yet. \
-    Watch https://github.com/Kshot3000/0101 for the date, and get the newest version then";
+const NO_NETWORK: &str = "this computer is not part of a network yet.
+
+To join one, ask someone in it for an invitation:
+  zero1-node join <invitation>
+
+To start a new one, with this computer as its first node:
+  zero1-node start-network";
 
 /// The network aims for one block per second.
 const BLOCKS_PER_DAY: u64 = 24 * 60 * 60;
@@ -97,9 +104,9 @@ type Error = Box<dyn std::error::Error>;
 fn run(program: &str, mut arguments: impl Iterator<Item = String>) -> Result<(), Error> {
     let mut words = Vec::new();
     let (mut folder, mut start, mut connect) = (None, None, Vec::new());
-    let (mut network, mut listen, mut router) = (Network::Local, None, None);
-    let (mut is_public, mut is_confined, mut until_closed) = (false, true, false);
-    let (mut is_direct, mut reward) = (true, None);
+    let (mut network, mut listen, mut router) = (DEFAULT_NETWORK, None, None);
+    let (mut is_confined, mut until_closed, mut reward) = (true, false, None);
+    let mut as_json = false;
     let (mut control_port, mut keep_signatures) = (0, Some(KEEP_SIGNATURES));
     while let Some(argument) = arguments.next() {
         let mut value = || arguments.next().ok_or(format!("{argument} needs a value"));
@@ -123,11 +130,10 @@ fn run(program: &str, mut arguments: impl Iterator<Item = String>) -> Result<(),
                 });
             }
             "--router" => router = Some(yes_or_no(&argument, &value()?)?),
-            "--public" => is_public = yes_or_no(&argument, &value()?)?,
             "--reward" => reward = Some(value()?),
-            "--direct" => is_direct = yes_or_no(&argument, &value()?)?,
             "--confine" => is_confined = yes_or_no(&argument, &value()?)?,
             "--until-closed" => until_closed = true,
+            "--json" => as_json = true,
             "--connect" => connect.push(parse(&value()?, "node")?),
             "--keep-signatures" => {
                 let value = value()?;
@@ -154,35 +160,55 @@ fn run(program: &str, mut arguments: impl Iterator<Item = String>) -> Result<(),
     let folder =
         folder.or_else(|| node_folder(network)).ok_or("use --folder to say where to keep files")?;
 
-    match words.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-        [] | ["run"] => {
+    let words: Vec<_> = words.iter().map(String::as_str).collect();
+    let is_new = matches!(words[..], ["start-network"] | ["join", _]);
+    if is_new && (network != Network::Test || start.is_some()) {
+        return Err(format!("{} does not go with --network or --start", words[0]).into());
+    }
+    match words[..] {
+        [] | ["run"] | ["start-network"] | ["join", _] => {
+            // This one started from an invitation, so strangers can be in it.
+            let mut membership = None;
             let genesis = match (network, start) {
-                (Network::Test, None) => Genesis::test_network().ok_or(NOT_STARTED)?,
+                (Network::Test, None) => {
+                    let member = match words[..] {
+                        ["start-network"] => Membership::start(&folder)?,
+                        ["join", text] => Membership::join(&folder, text.parse()?)?,
+                        _ => Membership::read(&folder)?.ok_or(NO_NETWORK)?,
+                    };
+                    membership.insert(member).genesis()
+                }
                 (Network::Test, Some(start)) => Genesis::new(network, start, "rehearsal")?,
                 _ => Genesis::new(network, start_time(&folder, start)?, "")?,
             };
             let start_ms = genesis.block().header.timestamp_ms;
-            let listen = listen.unwrap_or(default_listen(network, is_public));
+            let is_shared = membership.is_some();
+            let usual = listen.is_none();
+            let listen = listen.unwrap_or(Some(default_listen(network)));
             let reward = reward.map(|address| Address::from_text(&address, network));
             let reward =
                 reward.transpose().map_err(|error| format!("--reward cannot be used: {error}"))?;
             if reward.is_some() && listen.is_none() {
-                return Err("--reward is only for a node that others can call, see --public".into());
+                return Err("--reward is only for a node that others can call".into());
             }
-            // A rehearsal has to stay among those who know of it.
-            let is_real = network == Network::Test && start.is_none();
+            let invitation = membership.as_ref().map(|member| member.invitation);
+            connect.extend(invitation.and_then(|invitation| invitation.node));
+            // Nobody else could call one that listens only on this computer.
+            let is_hidden = listen.is_some_and(|at| at.ip().is_loopback());
+            // Private networks and rehearsals have to stay among those who know of them.
             let config = Config {
                 folder,
                 genesis,
                 listen,
-                ask_router: router.unwrap_or(is_public && is_real),
+                ask_router: router.unwrap_or(is_shared),
                 control_port,
                 connect,
-                first_nodes: if is_real { first_nodes(network) } else { Vec::new() },
-                directory: if is_real { entrances() } else { Vec::new() },
-                is_public,
+                first_nodes: if is_shared { first_nodes(network) } else { Vec::new() },
+                directory: if is_shared && !is_hidden { entrances() } else { Vec::new() },
+                invitation,
+                is_first: membership.as_ref().is_some_and(|member| member.is_first),
                 reward,
-                is_direct,
+                is_direct: true,
                 keep_signatures,
                 verbose: true,
             };
@@ -204,7 +230,23 @@ fn run(program: &str, mut arguments: impl Iterator<Item = String>) -> Result<(),
             let name = network.name();
             println!("0101 node on the {name} network that started at {start_ms}");
             println!("files: {}", folder.display());
-            let node = Node::start(config, MiningKeys::default())?;
+            // On macOS and Windows, this program starts itself again to limit itself. If the
+            // first one saved this, the second one would find a network in the folder.
+            if let Some(member) = membership.filter(|_| is_new) {
+                member.save(&folder)?;
+            }
+            let mut node = Node::start(config.clone(), MiningKeys::default());
+            if let Err(NodeError::Listen(at, error)) = &node
+                && error.kind() == ErrorKind::AddrInUse
+                && usual
+                && is_shared
+            {
+                // Another node may run here. The router can lead any port to this one.
+                println!("port {} is taken, so this node uses another one", at.port());
+                let listen = Some(SocketAddr::new(at.ip(), 0));
+                node = Node::start(Config { listen, ..config }, MiningKeys::default());
+            }
+            let node = node?;
             println!("limits for this program: {limits}");
             if until_closed {
                 let folder = folder.clone();
@@ -214,23 +256,26 @@ fn run(program: &str, mut arguments: impl Iterator<Item = String>) -> Result<(),
                     let _ = Client::open(&folder).and_then(|mut client| client.stop());
                 });
             }
-            if let Some(listen) = node.listen() {
-                let options = match (network, start) {
-                    (Network::Local, _) => format!("--start {start_ms} "),
-                    (_, Some(_)) => format!("--network {name} --start {start_ms} "),
-                    (_, None) => format!("--network {name} "),
-                };
+            // The members of a shared network only need an invitation, which the node prints.
+            if let Some(listen) = node.listen().filter(|_| !is_shared) {
                 let at = if listen.ip().is_unspecified() {
                     format!("<address of this computer>:{}", listen.port())
                 } else {
                     listen.to_string()
                 };
-                println!("others can join with: {options}--connect {at}");
+                println!(
+                    "others can join with: --network {name} --start {start_ms} --connect {at}"
+                );
             }
             node.run()?;
         }
         ["status"] => {
-            println!("{}", serde_json::to_string_pretty(&Client::open(&folder)?.status()?)?);
+            let status = Client::open(&folder)?.status()?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&status)?);
+            } else {
+                println!("{}", describe(&status, now_ms()));
+            }
         }
         ["connect", node] => Client::open(&folder)?.connect(parse(node, "node")?)?,
         ["stop"] => Client::open(&folder)?.stop()?,
@@ -241,4 +286,59 @@ fn run(program: &str, mut arguments: impl Iterator<Item = String>) -> Result<(),
 
 fn parse<T: std::str::FromStr>(text: &str, what: &str) -> Result<T, String> {
     text.parse().map_err(|_| format!("{text} is not a valid {what}"))
+}
+
+/// What people want to know about their node.
+fn describe(status: &Status, now_ms: u64) -> String {
+    let progress = match status.joining {
+        _ if status.caught_up && status.joining.is_none() => "up to date".into(),
+        _ if status.peers.is_empty() => "looking for other nodes".into(),
+        Some(Joining::Headers(count)) => format!("first sync, step 1 of 2: {count} headers"),
+        Some(Joining::Coins(percent)) => format!("first sync, step 2 of 2: {percent}%"),
+        None => "fetching the newest blocks".into(),
+    };
+    let outgoing = status.peers.iter().filter(|peer| peer.outgoing).count();
+    let direct = status.peers.iter().filter(|peer| peer.is_direct).count();
+    let incoming = status.peers.len() - outgoing - direct;
+    let mut connections = format!("{} ({outgoing} out, {incoming} in", status.peers.len());
+    if direct > 0 {
+        connections += &format!(", {direct} between homes");
+    }
+    let mut lines = vec![
+        ("Version", status.version.clone()),
+        ("Network", format!("{}, started {} ago", status.network, age(status.start_ms, now_ms))),
+        ("Blocks", format!("{} ({progress})", status.blocks)),
+        ("Connections", connections + ")"),
+        ("Waiting payments", status.waiting_payments.to_string()),
+    ];
+    let reachable = match (status.is_reachable, &status.router) {
+        (Some(true), _) => "yes".into(),
+        (Some(false), Some(router)) => format!("no. The router: {router}"),
+        (Some(false), None) => "no".into(),
+        (None, _) => "not known yet".into(),
+    };
+    lines.push(("Others can call", reachable));
+    if let Some(invitation) = &status.invitation {
+        lines.push(("Others can join", format!("zero1-node join {invitation}")));
+    }
+    if let Some(invitation) = &status.invitation_at_home {
+        lines.push(("In the same home", format!("zero1-node join {invitation}")));
+    }
+    let lines: Vec<_> = lines.iter().map(|(name, text)| format!("{name:<17} {text}")).collect();
+    lines.join("\n")
+}
+
+fn age(start_ms: u64, now_ms: u64) -> String {
+    let minutes = now_ms.saturating_sub(start_ms) / 60_000;
+    let (count, unit) = match minutes {
+        0..120 => (minutes, "minute"),
+        120..2_880 => (minutes / 60, "hour"),
+        _ => (minutes / 1_440, "day"),
+    };
+    format!("{count} {unit}{}", if count == 1 { "" } else { "s" })
+}
+
+fn now_ms() -> u64 {
+    let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
 }

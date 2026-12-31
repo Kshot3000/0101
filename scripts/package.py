@@ -265,7 +265,7 @@ def pack(target, version, programs, app):
 
 def open_window(app, files):
     """Opens the window, where the system has a screen for it."""
-    command = [app, "--folder", files]
+    command = [app, "--folder", files, "--network", "local"]
     if platform.system() == "Linux" and not os.environ.get("DISPLAY"):
         if not shutil.which("xvfb-run"):
             print("There is no screen to open the window on")
@@ -330,14 +330,16 @@ def try_out(archive, version):
         print(run("zero1-miner", "test"))
 
         files, wallet = str(place / "node"), str(place / "wallet")
-        said = run("zero1-wallet", "create", "--wallet", wallet, "--node", files, answers="\n\n")
+        local = ["--network", "local"]
+        create = ["create", *local, "--wallet", wallet, "--node", files]
+        said = run("zero1-wallet", *create, answers="\n\n")
         address = re.search(r"first address: (\S+)", said).group(1)
         log = open(place / "log", "wb")
         running = []
         try:
-            node = [folder / "zero1-node", "--folder", files, "--listen", "none"]
+            node = [folder / "zero1-node", *local, "--folder", files, "--listen", "none"]
             running.append(subprocess.Popen(node, stdout=log, stderr=log))
-            miner = [folder / "zero1-miner", "--light", "--alone", "--node", files]
+            miner = [folder / "zero1-miner", *local, "--light", "--alone", "--node", files]
             miner += ["--address", address, "--until-closed"]
             pipe = subprocess.PIPE
             running.append(subprocess.Popen(miner, stdin=pipe, stdout=log, stderr=log))

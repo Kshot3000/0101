@@ -41,6 +41,7 @@ use crate::{
     directory::{Directory, Findings},
     hub::{Action, ChainFiles, Hub, Joining, PeerId, Reason},
     incoming::{MIN_STAY, Places},
+    invitation::Invitation,
     keys::Pow,
     message::Message,
     partners::{self, Introductions, LONG, MAX_PARTNERS, Search},
@@ -51,10 +52,9 @@ use crate::{
 /// How many connections a node starts itself. It relies on these the most,
 /// because nobody else chose them.
 const MAX_OUTGOING: usize = 8;
-const MAX_INCOMING: usize = 32;
-/// The same for a volunteer. All other nodes depend on them, and each wants
-/// [`MAX_OUTGOING`] places.
-const MAX_INCOMING_OF_VOLUNTEER: usize = 96;
+/// Many homes cannot be called, and each of them wants [`MAX_OUTGOING`] places at
+/// others.
+const MAX_INCOMING: usize = 96;
 /// When all places are taken, this many callers at a time still hear about
 /// other nodes before their connection ends.
 const MAX_TURNED_AWAY: usize = 16;
@@ -66,6 +66,9 @@ const LOOK: Duration = Duration::from_secs(1);
 /// After this long without a node that takes our calls, one of the first nodes is
 /// asked. A node that knows no others does not wait.
 const ALONE: Duration = Duration::from_secs(15);
+/// The first node of a network waits this long for others that it knows before it goes
+/// on alone. What it mines meanwhile would come too late.
+const WAIT_FOR_OTHERS: Duration = Duration::from_secs(60);
 /// How long until the next one is asked.
 const NEXT_FIRST: Duration = Duration::from_secs(30);
 /// A node that knows no others asks this many at once. If it asked only one and
@@ -100,13 +103,13 @@ const MAX_WAITING_BYTES: usize = 4_000_000;
 /// is small, so this takes long.
 const MAX_QUEUE_BYTES: usize = 16_000_000;
 /// The same two for all nodes together. Each gets an equal share, so those that take
-/// nothing can neither fill the memory of a volunteer nor keep the others waiting.
+/// nothing can neither fill the memory nor keep the others waiting.
 const MAX_WAITING_BYTES_OF_ALL: usize = 128_000_000;
 const MAX_QUEUE_BYTES_OF_ALL: usize = 512_000_000;
 /// Honest nodes never have more open questions than this.
 const MAX_QUESTIONS: usize = 2_000;
 
-/// A volunteer earns something only after it has been connected for this long. So it
+/// Another node earns something only after it has been connected for this long. So it
 /// takes more than showing up for a moment.
 const LONG_ENOUGH: Duration = Duration::from_secs(60 * 60);
 /// It must also have been the first to bring a new block in this time. With a block
@@ -186,16 +189,18 @@ pub struct Config {
     pub first_nodes: Vec<String>,
     /// Where to enter the public address book of BitTorrent programs, see
     /// [`entrances`](crate::entrances). The node looks for others there when it
-    /// cannot reach any. It stays away if there are none.
+    /// cannot reach any, and is listed itself once others can call it. It stays away
+    /// if there are no entrances.
     pub directory: Vec<String>,
-    /// Whether to list this node in that book, once others can call it. This shows
-    /// everyone the address of its home, so only the owner can decide it.
-    pub is_public: bool,
-    /// Where to be paid by miners who share something with volunteers. Everyone who
-    /// calls this node learns it, and so whose home these coins belong to.
+    /// What others need to join this network, except where this node is.
+    pub invitation: Option<Invitation>,
+    /// Whether this is the first node of a new network. It is up to date even while
+    /// there are no others, so that mining can begin.
+    pub is_first: bool,
+    /// Where to be paid by miners who share something with the nodes that they call.
+    /// Everyone who calls this node learns it.
     pub reward: Option<Address>,
-    /// Whether to connect directly to other homes that take no calls either. Both then
-    /// learn each other's address. Only for nodes that don't `listen`.
+    /// Whether to connect directly to other homes if nobody can call this node.
     pub is_direct: bool,
     /// Discards signatures of blocks that are more than this many positions, so
     /// about this many seconds, behind the tip. With `None`, the node keeps all.
@@ -289,13 +294,15 @@ struct Shared {
     name: u64,
     /// Where others can connect, or 0. A router may use another port than we do.
     port: AtomicU16,
+    /// Where that is, if the router says so.
+    outside: Mutex<Option<SocketAddr>>,
     /// What the router said, if it was asked.
     router: Mutex<Option<String>>,
     /// Whether the router lets others in, or there is none.
     is_open: AtomicBool,
     /// Whether someone from outside has called, which proves that it is possible.
     was_called: AtomicBool,
-    /// Whether this node looks for partners.
+    /// Whether this node may look for partners.
     is_direct: bool,
     next_id: AtomicU64,
     stopped: Arc<AtomicBool>,
@@ -309,8 +316,9 @@ struct Peer {
     /// Where it can be reached, if it takes connections, or else where it
     /// called from.
     node: SocketAddr,
+    /// Where it called from, or where it was called.
+    from: SocketAddr,
     side: Side,
-    takes_calls: bool,
     since: Instant,
     /// Whether a partner has stayed for [`LONG`].
     has_stayed: bool,
@@ -353,6 +361,12 @@ pub struct Node<P> {
     listed_port: Option<u16>,
     /// How the last visit went.
     visited: Option<String>,
+    /// When the last connection ended, or when this node started.
+    without_others_since: Instant,
+    /// The address of this computer in the home network.
+    at_home: Option<SocketAddr>,
+    /// The invitation that was printed last.
+    printed: Option<String>,
     stop: bool,
 }
 
@@ -400,19 +414,19 @@ impl<P: Pow> Node<P> {
         let mut name = [0; 8];
         getrandom::fill(&mut name).map_err(|_| NodeError::Randomness)?;
         let (sender, events) = mpsc::channel();
-        let places = if config.is_public { MAX_INCOMING_OF_VOLUNTEER } else { MAX_INCOMING };
         let shared = Arc::new(Shared {
             genesis: config.genesis.id(),
             name: u64::from_le_bytes(name),
             port: AtomicU16::new(listen.map_or(0, |at| at.port())),
+            outside: Mutex::default(),
             router: Mutex::default(),
             is_open: AtomicBool::new(!config.ask_router),
             was_called: AtomicBool::new(false),
-            is_direct: config.is_direct && config.listen.is_none(),
+            is_direct: config.is_direct,
             next_id: AtomicU64::new(0),
             stopped: Arc::default(),
             book: Mutex::new(book),
-            incoming: Places::new(places, MIN_STAY),
+            incoming: Places::new(MAX_INCOMING, MIN_STAY),
             turned_away: Places::new(MAX_TURNED_AWAY, MIN_STAY),
             events: sender,
         });
@@ -433,8 +447,11 @@ impl<P: Pow> Node<P> {
             thread::spawn(move || shared.listen(&listener));
         }
 
-        let at_home = listen.filter(|at| config.ask_router && !at.ip().is_loopback());
-        let router = at_home.map(|at| {
+        let faces_others = |at: &SocketAddr| !at.ip().is_loopback();
+        let at_home = listen.filter(|at| faces_others(at) && config.invitation.is_some());
+        let at_home = at_home
+            .and_then(|at| Some(SocketAddr::new(Home::find().ok()?.local().into(), at.port())));
+        let router = listen.filter(|at| config.ask_router && faces_others(at)).map(|at| {
             let (stop, stopped) = mpsc::channel();
             let (closing, closed) = mpsc::channel();
             let (shared, verbose) = (shared.clone(), config.verbose);
@@ -481,6 +498,9 @@ impl<P: Pow> Node<P> {
             next_visit: Instant::now(),
             listed_port: None,
             visited: None,
+            without_others_since: Instant::now(),
+            at_home,
+            printed: None,
             stop: false,
         })
     }
@@ -521,6 +541,7 @@ impl<P: Pow> Node<P> {
                 self.ask_first_node();
                 self.visit_directory();
                 self.prepare_key();
+                self.print_invitation();
             }
             if explore.is_due() {
                 self.explore();
@@ -603,7 +624,6 @@ impl<P: Pow> Node<P> {
                     Ok(Findings { nodes, listed, .. }) => {
                         lock(&self.shared.book).suggest_listed(&nodes);
                         let is_listed = match (self.listed_port, listed) {
-                            (None, _) if !self.config.is_public => "",
                             (None, _) => ", but not this one, because others cannot call it",
                             (_, 0) => ", but this one could not be listed",
                             _ => ", and this one is listed too",
@@ -670,6 +690,7 @@ impl<P: Pow> Node<P> {
     ) -> Result<(), StorageError> {
         let we_called = side == Side::Called;
         let takes_calls = we_called || greeting.port != 0;
+        let from = node;
         let node = if side == Side::Caller && takes_calls {
             SocketAddr::new(node.ip(), greeting.port)
         } else {
@@ -708,8 +729,8 @@ impl<P: Pow> Node<P> {
         let questions = VecDeque::new();
         let peer = Peer {
             node,
+            from,
             side,
-            takes_calls,
             since: Instant::now(),
             has_stayed: false,
             name: greeting.name,
@@ -744,6 +765,7 @@ impl<P: Pow> Node<P> {
         let Some(peer) = self.peers.remove(&id) else { return false };
         peer.flow.close();
         self.introductions.forget(id);
+        self.without_others_since = Instant::now();
         self.say(&format!("disconnected from {}: {reason}", peer.node));
         true
     }
@@ -830,7 +852,12 @@ impl<P: Pow> Node<P> {
             }
         }
         // During a first sync, this node has nothing to pass on.
-        if !self.shared.is_direct || count >= MAX_PARTNERS || self.hub.joining().is_some() {
+        let can_be_called = self.shared.is_reachable(self.listen) != Some(false);
+        if !self.shared.is_direct
+            || can_be_called
+            || count >= MAX_PARTNERS
+            || self.hub.joining().is_some()
+        {
             return;
         }
         let called = self.peers.iter().filter(|(_, peer)| peer.side == Side::Called);
@@ -840,17 +867,18 @@ impl<P: Pow> Node<P> {
         }
     }
 
-    /// Brings a node that wants a partner together with another one.
+    /// Brings a node that wants a partner together with another one. It says that it can
+    /// be called, but knows better if it asks for this.
     fn introduce(&mut self, id: PeerId) {
         let Some(peer) = self.peers.get(&id) else { return };
-        if peer.side != Side::Caller || peer.takes_calls {
+        if peer.side != Side::Caller {
             return;
         }
         let is_local = self.config.genesis.network() == Network::Local;
-        let (node, name, now) = (peer.node, peer.name, Instant::now());
+        let (node, name, now) = (peer.from, peer.name, Instant::now());
         let other = self.introductions.ask(id, node, name, is_local, now);
         let Some(other) = other.and_then(|other| self.peers.get(&other)) else { return };
-        peer.flow.push(Message::Partner { node: other.node, name: other.name }.to_bytes());
+        peer.flow.push(Message::Partner { node: other.from, name: other.name }.to_bytes());
         other.flow.push(Message::Partner { node, name }.to_bytes());
     }
 
@@ -934,8 +962,7 @@ impl<P: Pow> Node<P> {
     }
 
     /// Looks for other nodes in the public address book if none can be reached, and
-    /// keeps this one listed there if its owner wants that. Those who watch the book
-    /// see who visits it, so other nodes stay away.
+    /// keeps this one listed there if others can call it.
     fn visit_directory(&mut self) {
         let now = Instant::now();
         let port = self.port_to_list();
@@ -954,14 +981,59 @@ impl<P: Pow> Node<P> {
         });
     }
 
-    /// Where others can call this node, if they can as far as we know, and if they
-    /// should.
+    /// Where others can call this node, if they can as far as we know. One that never
+    /// asked a router is worth a try. So is the first node of a network, because nobody
+    /// else is listed, and its owner may have opened the port by hand.
     fn port_to_list(&self) -> Option<u16> {
+        self.listen?;
         let shared = &self.shared;
-        self.listen.filter(|_| self.config.is_public)?;
         let is_open = [&shared.is_open, &shared.was_called];
         let is_open = is_open.iter().any(|flag| flag.load(Ordering::Relaxed));
-        is_open.then(|| shared.port.load(Ordering::Relaxed))
+        (is_open || self.config.is_first).then(|| shared.port.load(Ordering::Relaxed))
+    }
+
+    /// What others need to join this network. It names this node if they can call it, or
+    /// else the one that helped it in.
+    fn invitation(&self) -> Option<Invitation> {
+        let invitation = self.config.invitation?;
+        // The address of a computer in the same home would lead others nowhere.
+        let node = invitation.node.filter(|node| group(node.ip()).is_some());
+        let node = lock(&self.shared.outside).or(node);
+        Some(Invitation { node, ..invitation })
+    }
+
+    fn invitation_at_home(&self) -> Option<Invitation> {
+        let node = Some(self.at_home?);
+        Some(Invitation { node, ..self.config.invitation? })
+    }
+
+    /// Tells whoever runs this in a terminal how others get in, once that is known.
+    fn print_invitation(&mut self) {
+        if self.shared.is_reachable(self.listen).is_none() && self.router.is_some() {
+            return;
+        }
+        let Some(text) = self.invitation().map(|invitation| invitation.to_string()) else { return };
+        if self.printed.as_ref() != Some(&text) {
+            self.say(&format!("others can join with: zero1-node join {text}"));
+            if self.shared.is_reachable(self.listen) == Some(false) && self.config.is_first {
+                self.say("but this only works once others can call this node");
+            }
+            if let Some(at_home) = self.invitation_at_home() {
+                self.say(&format!("computers in the same home with: zero1-node join {at_home}"));
+            }
+            self.printed = Some(text);
+        }
+    }
+
+    /// Whether there is nothing left to fetch, so that mining is no waste. The first
+    /// node of a network can be alone.
+    fn is_caught_up(&self) -> bool {
+        let is_alone = || {
+            self.peers.is_empty()
+                && (self.without_others_since.elapsed() >= WAIT_FOR_OTHERS
+                    || lock(&self.shared.book).is_empty())
+        };
+        self.hub.is_caught_up() || self.config.is_first && is_alone()
     }
 
     /// Tries an address that nobody here has reached yet. Only those that work
@@ -1040,7 +1112,7 @@ impl<P: Pow> Node<P> {
                     let required = headers.requirements(&block.header.parents);
                     let key = required.expect("these parents were just chosen").pow_key;
                     let next_key = self.next_key().unwrap_or(key);
-                    Template { block, key, next_key, caught_up: self.hub.is_caught_up() }.to_reply()
+                    Template { block, key, next_key, caught_up: self.is_caught_up() }.to_reply()
                 }
                 Err(error) => Err(error),
             },
@@ -1076,7 +1148,7 @@ impl<P: Pow> Node<P> {
         })
     }
 
-    /// Picks one of the volunteers that keep this node up to date. Only those that this
+    /// Picks one of the nodes that keep this one up to date. Only those that this
     /// node chose to call count, because anyone can call us as often as they like.
     fn volunteer_address(&self) -> Option<Address> {
         // On one computer, nobody wants to wait for an hour.
@@ -1158,6 +1230,9 @@ impl<P: Pow> Node<P> {
         let headers = self.hub.chain().headers();
         let next = headers.requirements(&headers.dag().parents_for_new_block());
         let work = next.expect("these parents fit together").target.work();
+        // Inside the statement below, the lock would last until its end.
+        let router = lock(&self.shared.router).clone();
+        let is_reachable = self.shared.is_reachable(self.listen);
         Ok(Status {
             version: env!("CARGO_PKG_VERSION").into(),
             network: self.config.genesis.network().name().into(),
@@ -1165,15 +1240,17 @@ impl<P: Pow> Node<P> {
             genesis: self.shared.genesis.to_string(),
             tip: headers.dag().selected_tip().to_string(),
             blocks: self.hub.chain().block_count()?,
-            caught_up: self.hub.is_caught_up(),
+            caught_up: self.is_caught_up(),
             joining: self.hub.joining(),
             hashes_per_block: work.expect("the target is valid").to_string(),
             waiting_payments: self.hub.pool().len() as u64,
             min_fee_rate: self.hub.pool().limits().min_rate.0,
             listen: self.listen,
-            router: lock(&self.shared.router).clone(),
+            router,
             directory: self.visited.clone(),
-            is_public: self.config.is_public,
+            is_reachable,
+            invitation: self.invitation().map(|invitation| invitation.to_string()),
+            invitation_at_home: self.invitation_at_home().map(|at_home| at_home.to_string()),
             peers: self
                 .peers
                 .values()
@@ -1221,6 +1298,19 @@ impl Shared {
         Greeting { name: self.name, port: self.port.load(Ordering::Relaxed), is_full, nodes }
     }
 
+    /// Whether others can call this node. `None` as long as nobody knows.
+    fn is_reachable(&self, listen: Option<SocketAddr>) -> Option<bool> {
+        if listen.is_none() {
+            Some(false)
+        } else if self.was_called.load(Ordering::Relaxed) {
+            Some(true)
+        } else {
+            // Without an answer, there is no text, and it stays that way if no router was
+            // asked.
+            lock(&self.router).as_ref().map(|_| self.is_open.load(Ordering::Relaxed))
+        }
+    }
+
     /// Asks the router to let others in, again and again until the other end of
     /// `stopped` is gone.
     fn keep_open(&self, port: u16, stopped: &Receiver<()>, verbose: bool) {
@@ -1246,6 +1336,9 @@ impl Shared {
             self.is_open.store(is_open, Ordering::Relaxed);
             last = result.ok();
             self.port.store(last.as_ref().map_or(port, |last| last.port), Ordering::Relaxed);
+            *lock(&self.outside) = last
+                .as_ref()
+                .and_then(|last| Some(SocketAddr::new(last.address?.into(), last.port)));
             let is_new = lock(&self.router).replace(text.clone()).as_ref() != Some(&text);
             if verbose && is_new {
                 println!("router: {text}");
@@ -1361,9 +1454,9 @@ mod tests {
     fn nodes_share_the_memory() {
         let waiting = |nodes| share(MAX_WAITING_BYTES, MAX_WAITING_BYTES_OF_ALL, nodes);
         let queue = |nodes| share(MAX_QUEUE_BYTES, MAX_QUEUE_BYTES_OF_ALL, nodes);
-        assert_eq!([0, 1, MAX_INCOMING].map(waiting), [MAX_WAITING_BYTES; 3]);
-        assert_eq!([0, 1, MAX_INCOMING].map(queue), [MAX_QUEUE_BYTES; 3]);
-        let full = MAX_INCOMING_OF_VOLUNTEER + MAX_OUTGOING;
+        assert_eq!([0, 1, 32].map(waiting), [MAX_WAITING_BYTES; 3]);
+        assert_eq!([0, 1, 32].map(queue), [MAX_QUEUE_BYTES; 3]);
+        let full = MAX_INCOMING + MAX_OUTGOING;
         // The next answer never has to wait for more than one full block, and one that
         // was allowed must not end the connection.
         assert!(waiting(full) >= MAX_MESSAGE_BYTES);

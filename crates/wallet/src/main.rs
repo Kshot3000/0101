@@ -10,15 +10,15 @@ use std::{
 };
 
 use zero1_core::{address::Address, amount::Amount, network::Network};
-use zero1_node::{control::Client, network_option, node_folder, wallet_file};
+use zero1_node::{DEFAULT_NETWORK, control::Client, network_option, node_folder, wallet_file};
 use zero1_wallet::{
     Cost, Error as WalletError, State, Target, View, Wallet, from_phrase, new_secret, to_phrase,
 };
 use zeroize::Zeroizing;
 
 const HELP: &str = "\
-A wallet for 0101 coins. There is no public network yet, only local ones for
-testing, and their coins have no value.
+A wallet for 0101 coins. So far, there are only networks for testing, and
+their coins have no value.
 
 Usage: zero1-wallet <command> [options]
 
@@ -37,13 +37,12 @@ Commands:
                            the same wallet is used on two computers.
 
 Options:
-  --network <name>  \"local\", which is the default, or \"test\" for the public
-                    test network, which has not started yet. A wallet belongs to
-                    one network.
-  --wallet <file>   Where the wallet is. Default: .0101/local-wallet.json or
-                    .0101/test-wallet.json in your home folder.
-  --node <folder>   The folder of the node to ask. Default: .0101/local or
-                    .0101/test in your home folder.
+  --network local   Use the private network of this computer. It has a wallet of
+                    its own.
+  --wallet <file>   Where the wallet is. Default: .0101/test-wallet.json in your
+                    home folder.
+  --node <folder>   The folder of the node to ask. Default: .0101/test in your
+                    home folder.
   --fee <times>     Pay this many times the lowest fee, so that the payment is
                     more likely to go first when many are waiting. Default: 1.
   --yes             Pay without asking again.
@@ -75,7 +74,7 @@ struct Options {
 fn run(mut arguments: impl Iterator<Item = String>) -> Result<(), Error> {
     let mut words = Vec::new();
     let (mut wallet, mut node, mut fee, mut yes) = (None, None, 1, false);
-    let mut network = Network::Local;
+    let mut network = DEFAULT_NETWORK;
     while let Some(argument) = arguments.next() {
         let mut value = || arguments.next().ok_or(format!("{argument} needs a value"));
         match argument.as_str() {

@@ -71,34 +71,26 @@ pub struct NodeProgram {
 }
 
 impl Options {
-    /// Exists if the owner wants the node to help new people join. The node itself
-    /// cannot write here, so it cannot decide this.
-    fn volunteer_file(&self) -> PathBuf {
-        self.folder.join(format!("{}-volunteer.txt", self.network.name()))
+    /// Holds the address for what miners share with this node. The node itself cannot
+    /// write here, so it cannot change this.
+    fn reward_file(&self) -> PathBuf {
+        self.folder.join(format!("{}-reward.txt", self.network.name()))
     }
 
-    /// Exists if the owner does not want to share anything with volunteers.
+    /// Exists if the owner does not want to share anything with those who run nodes.
     fn keep_all_file(&self) -> PathBuf {
         self.folder.join(format!("{}-keep-all.txt", self.network.name()))
     }
 
-    /// What the owner wants the node to do for others.
-    fn read_volunteer(&self) -> Option<Volunteer> {
-        let text = fs::read_to_string(self.volunteer_file()).ok()?;
+    fn read_reward(&self) -> Option<String> {
+        let text = fs::read_to_string(self.reward_file()).ok()?;
         let is_address = |line: &&str| Address::from_text(line, self.network).is_ok();
-        Some(Volunteer { reward: text.lines().map(str::trim).find(is_address).map(Into::into) })
+        text.lines().map(str::trim).find(is_address).map(Into::into)
     }
 
     fn node_folder(&self) -> PathBuf {
         self.folder.join(self.network.name())
     }
-}
-
-/// A node that helps new people join.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Volunteer {
-    /// The address for what miners share with it, if it wants that.
-    pub reward: Option<String>,
 }
 
 /// What the window shows.
@@ -109,7 +101,7 @@ pub struct State {
     pub mining: Mining,
     /// Blocks found since the window was opened.
     pub found: u64,
-    /// Those of them that pay a volunteer are counted here instead.
+    /// Those of them that pay someone who runs a node are counted here instead.
     pub shared: u64,
     /// What takes a while right now.
     pub working: Option<String>,
@@ -127,10 +119,12 @@ pub enum NodeState {
         router: Option<String>,
         /// How the last visit to the public address book went.
         directory: Option<String>,
-        /// Whether it helps new people join, for all to see.
-        is_public: bool,
-        /// Whether this program has started it.
-        is_ours: bool,
+        /// Whether others can call this node, if that is known.
+        is_reachable: Option<bool>,
+        /// What others need to join this network.
+        invitation: Option<String>,
+        /// The same for a computer in the same home.
+        invitation_at_home: Option<String>,
     },
     Failed(String),
 }
@@ -157,7 +151,8 @@ impl Progress {
         // It is not done as long as this is shown.
         let percent = |count: u64| (count.saturating_mul(100) / expected).min(99) as u8;
         match status.joining {
-            _ if status.peers.is_empty() => Self::NoConnection,
+            // The first node of a network can be up to date on its own.
+            _ if status.peers.is_empty() && !status.caught_up => Self::NoConnection,
             Some(Joining::Headers(count)) => Self::Headers(percent(count)),
             Some(Joining::Coins(done)) => Self::Coins(done.min(99)),
             None if status.caught_up => Self::UpToDate,
@@ -265,11 +260,6 @@ pub enum Command {
         is_old: bool,
     },
     NewAddress,
-    /// Lets the node help new people join, for all to see. The node starts anew for this.
-    Volunteer {
-        /// Whether it gets what miners share. Everyone can see how much that is.
-        earns: bool,
-    },
     /// Prepares a payment. Without an amount, it sends everything.
     Review {
         to: Address,
@@ -294,7 +284,6 @@ impl Command {
         match self {
             Self::Create { .. } => "Making the wallet",
             Self::NewAddress => "Making an address",
-            Self::Volunteer { .. } => "Telling the node",
             Self::Review { .. } | Self::Combine => "Preparing the payment",
             Self::Pay => "Sending",
             Self::ShowPhrase => "Reading the words",
@@ -329,7 +318,8 @@ pub enum Event {
 
 type Shared = Arc<Mutex<State>>;
 type Wake = Arc<dyn Fn() + Send + Sync>;
-type Wanted = Arc<Mutex<Option<Volunteer>>>;
+/// Where the node is to get what miners share with it.
+type Reward = Arc<Mutex<Option<String>>>;
 
 fn lock<T>(state: &Mutex<T>) -> MutexGuard<'_, T> {
     state.lock().unwrap_or_else(PoisonError::into_inner)
@@ -343,8 +333,6 @@ pub struct Backend {
     events: Receiver<Event>,
     wake: Wake,
     stop: Arc<AtomicBool>,
-    /// What the owner wants the node to do for others.
-    volunteer: Wanted,
     stop_mining: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
 }
@@ -356,21 +344,21 @@ impl Backend {
         let state = Shared::default();
         let wake: Wake = Arc::new(wake);
         let stop = Arc::new(AtomicBool::new(false));
-        let volunteer: Wanted = Arc::new(Mutex::new(options.read_volunteer()));
+        let reward: Reward = Arc::new(Mutex::new(options.read_reward()));
         let (commands, receiver) = mpsc::channel();
         let (sender, events) = mpsc::channel();
         let node = {
             let (options, state) = (options.clone(), state.clone());
             let (stop, wake) = (stop.clone(), wake.clone());
-            let volunteer = volunteer.clone();
-            thread::spawn(move || run_node(&options, &state, &stop, &volunteer, &wake))
+            let reward = reward.clone();
+            thread::spawn(move || run_node(&options, &state, &stop, &reward, &wake))
         };
         let keeper = Keeper {
             network: options.network,
             path: options.folder.join(format!("{}-wallet.json", options.network.name())),
             node: options.node_folder(),
-            volunteer_file: options.volunteer_file(),
-            volunteer: volunteer.clone(),
+            reward_file: options.reward_file(),
+            reward: options.is_shared.then_some(reward),
             state: state.clone(),
             events: sender,
             wake: wake.clone(),
@@ -388,7 +376,6 @@ impl Backend {
             events,
             wake,
             stop,
-            volunteer,
             stop_mining: Arc::default(),
             threads: vec![node, wallet],
         }
@@ -408,19 +395,7 @@ impl Backend {
         self.options.is_shared
     }
 
-    /// Stops what [`Command::Volunteer`] has started.
-    pub fn stop_helping(&self) -> Result<(), String> {
-        remove(&self.options.volunteer_file())?;
-        *lock(&self.volunteer) = None;
-        Ok(())
-    }
-
-    /// What the owner wants the node to do for others.
-    pub fn volunteer(&self) -> Option<Volunteer> {
-        lock(&self.volunteer).clone()
-    }
-
-    /// Whether 1% of the mining is for volunteers.
+    /// Whether 1% of the mining is for people who run nodes.
     pub fn shares(&self) -> bool {
         !self.options.keep_all_file().exists()
     }
@@ -431,7 +406,7 @@ impl Backend {
         if shares {
             return remove(&path);
         }
-        let text = "Mining shares nothing with volunteers. Delete this file to change that.\n";
+        let text = "Mining shares nothing with nodes. Delete this file to change that.\n";
         fs::write(path, text).map_err(|error| error.to_string())
     }
 
@@ -517,20 +492,20 @@ impl Drop for Backend {
 
 /// Keeps a node running until `stop` is set. If someone has started one with the
 /// same folder already, that one is used.
-fn run_node(options: &Options, state: &Shared, stop: &AtomicBool, volunteer: &Wanted, wake: &Wake) {
+fn run_node(options: &Options, state: &Shared, stop: &AtomicBool, reward: &Reward, wake: &Wake) {
     let folder = options.node_folder();
     let folder = folder.as_path();
     let is_shared = options.is_shared;
     let is_stopping = || stop.load(Ordering::Relaxed);
     while !is_stopping() {
         if Client::open(folder).is_ok() {
-            watch_node(folder, is_shared, false, state, &is_stopping, wake);
+            watch_node(folder, is_shared, state, &is_stopping, wake);
             continue;
         }
-        let wanted = lock(volunteer).clone();
-        let has_changed = || *lock(volunteer) != wanted;
+        let address = lock(reward).clone();
+        let has_changed = || *lock(reward) != address;
         let is_over = || is_stopping() || has_changed();
-        let result = run_program(options, wanted.as_ref(), state, &is_over, wake);
+        let result = run_program(options, address.as_deref(), state, &is_over, wake);
         if let Err(error) = result {
             lock(state).node = NodeState::Failed(error);
             wake();
@@ -553,7 +528,7 @@ fn pause(stop: &AtomicBool) {
 /// Runs the node as a program of its own until it ends or `is_over`.
 fn run_program(
     options: &Options,
-    volunteer: Option<&Volunteer>,
+    reward: Option<&str>,
     state: &Shared,
     is_over: &dyn Fn() -> bool,
     wake: &Wake,
@@ -561,11 +536,8 @@ fn run_program(
     let folder = options.node_folder();
     let mut command = process::Command::new(&options.node.path);
     command.args(&options.node.arguments).arg("--folder").arg(&folder).arg("--until-closed");
-    if let Some(Volunteer { reward }) = volunteer {
-        command.args(["--public", "yes"]);
-        if let Some(address) = reward {
-            command.args(["--reward", address]);
-        }
+    if let Some(address) = reward {
+        command.args(["--reward", address]);
     }
     command.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
     let mut child = command.spawn().map_err(|error| format!("The node cannot start: {error}"))?;
@@ -586,7 +558,7 @@ fn run_program(
                 let _ = child.kill();
             }
         } else {
-            watch_node(&folder, options.is_shared, true, state, is_over, wake);
+            watch_node(&folder, options.is_shared, state, is_over, wake);
         }
         thread::sleep(Duration::from_millis(20));
     };
@@ -601,7 +573,6 @@ fn run_program(
 fn watch_node(
     folder: &Path,
     is_shared: bool,
-    is_ours: bool,
     state: &Shared,
     is_over: &dyn Fn() -> bool,
     wake: &Wake,
@@ -620,8 +591,9 @@ fn watch_node(
             progress,
             router: status.router,
             directory: status.directory,
-            is_public: status.is_public,
-            is_ours,
+            is_reachable: status.is_reachable,
+            invitation: status.invitation,
+            invitation_at_home: status.invitation_at_home,
         };
         let mut state = lock(state);
         if state.node != new {
@@ -792,8 +764,9 @@ struct Keeper {
     network: Network,
     path: PathBuf,
     node: PathBuf,
-    volunteer_file: PathBuf,
-    volunteer: Wanted,
+    reward_file: PathBuf,
+    /// `None` on a private network, where nobody shares anything.
+    reward: Option<Reward>,
     state: Shared,
     events: Sender<Event>,
     wake: Wake,
@@ -942,10 +915,6 @@ impl Keeper {
                 self.planned = None;
                 Ok(Event::Done)
             }
-            Command::Volunteer { earns } => {
-                self.start_helping(*earns)?;
-                Ok(Event::Done)
-            }
             Command::Review { to, amount } => {
                 let target = amount.map_or(Target::PayAll(*to), |amount| Target::Pay(*to, amount));
                 self.review(target, *to, false)
@@ -963,7 +932,9 @@ impl Keeper {
                 if wallet.is_locked() {
                     return Err(Trouble::NeedsPassword);
                 }
-                self.search()
+                let event = self.search()?;
+                self.choose_reward_address(false)?;
+                Ok(event)
             }
         }
     }
@@ -985,46 +956,44 @@ impl Keeper {
         let found = if is_old { self.search().map(|_| ()) } else { Ok(()) };
         // Otherwise the rewards would go on to the wallet that was here before. This comes
         // after the search, which needs the node, and shows which addresses were used.
-        let earned = lock(&self.volunteer).as_ref().is_some_and(|wanted| wanted.reward.is_some());
-        if earned {
-            self.start_helping(found.is_ok())?;
+        if found.is_ok() {
+            self.choose_reward_address(true)?;
+        } else {
+            self.forget_reward_address()?;
         }
         let Err(Trouble::Other(error)) = found else { return Ok(Event::Created) };
-        let mut text = format!(
+        let text = format!(
             "{error} The wallet is ready, but its coins have not been found yet. Use \
              \"Search for coins\" under \"More\" once the node has caught up."
         );
-        if earned {
-            text += " Until you become a volunteer again after that, your node helps others \
-                     without earning coins.";
-        }
         Err(Trouble::Other(text))
     }
 
-    /// The rewards go to an address that is not used for anything else, because all who
-    /// call the node learn it.
-    fn start_helping(&mut self, earns: bool) -> Result<(), Trouble> {
-        let mut text: String =
-            "This node helps new people join. Delete this file to stop that.\n".into();
-        let mut reward = None;
-        if earns {
-            let Some(wallet) = &mut self.wallet else { return Err(Trouble::NeedsPassword) };
-            if wallet.needs_search() {
-                return Err(Trouble::Other(
-                    "This wallet was restored, and its coins have not been found yet. Use \
-                     \"Search for coins\" first, or help without earning coins."
-                        .into(),
-                ));
-            }
-            let address = wallet.new_address()?;
-            // The window shows the newest one, for people to give to others.
-            wallet.new_address()?;
-            self.planned = None;
-            text += &format!("It gets its rewards at this address:\n{address}\n");
-            reward = Some(address);
+    /// Miners share a little with the nodes that they call. This goes to an address that is
+    /// not used for anything else, because all who call the node learn it. An old one stays,
+    /// unless it belongs to a wallet that is gone.
+    fn choose_reward_address(&mut self, is_new_wallet: bool) -> Result<(), Trouble> {
+        let (Some(reward), Some(wallet)) = (&self.reward, &mut self.wallet) else {
+            return Ok(());
+        };
+        if lock(reward).is_some() && !is_new_wallet {
+            return Ok(());
         }
-        fs::write(&self.volunteer_file, text).map_err(|error| Trouble::Other(error.to_string()))?;
-        *lock(&self.volunteer) = Some(Volunteer { reward });
+        let address = wallet.new_address()?;
+        // The window shows the newest one, for people to give to others.
+        wallet.new_address()?;
+        self.planned = None;
+        let text = format!("What miners share with this node goes to:\n{address}\n");
+        fs::write(&self.reward_file, text).map_err(|error| Trouble::Other(error.to_string()))?;
+        *lock(reward) = Some(address);
+        Ok(())
+    }
+
+    /// It belongs to a wallet that is gone.
+    fn forget_reward_address(&self) -> Result<(), Trouble> {
+        let Some(reward) = &self.reward else { return Ok(()) };
+        remove(&self.reward_file).map_err(Trouble::Other)?;
+        *lock(reward) = None;
         Ok(())
     }
 
@@ -1106,7 +1075,9 @@ mod tests {
                 listen: None,
                 router: None,
                 directory: None,
-                is_public: false,
+                is_reachable: None,
+                invitation: None,
+                invitation_at_home: None,
                 peers: vec![peer; connections],
                 known_nodes: 0,
             }
@@ -1123,8 +1094,10 @@ mod tests {
         assert_eq!(progress(coins(100)), Progress::Coins(99));
         assert_eq!(progress(status(None, 250, false, 1)), Progress::Blocks(25));
         assert_eq!(progress(status(None, 250, true, 1)), Progress::UpToDate);
-        assert_eq!(progress(status(None, 250, true, 0)), Progress::NoConnection);
-        assert_eq!(progress(status(Some(Joining::Coins(1)), 0, true, 0)), Progress::NoConnection);
+        assert_eq!(progress(status(None, 250, false, 0)), Progress::NoConnection);
+        // Only the first node of a network says this without connections.
+        assert_eq!(progress(status(None, 250, true, 0)), Progress::UpToDate);
+        assert_eq!(progress(status(Some(Joining::Coins(1)), 0, false, 0)), Progress::NoConnection);
         // The clock of this computer may be wrong.
         assert_eq!(Progress::new(&status(None, 0, false, 1), 0), Progress::Blocks(0));
     }

@@ -13,13 +13,14 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use eframe::egui::Ui;
 use egui_kittest::{
     Harness,
     kittest::{NodeT, Queryable},
 };
 use tempfile::TempDir;
 use zero1_app::{
-    App,
+    App, Front,
     backend::{Backend, NodeProgram, Options, WalletState},
     look,
 };
@@ -29,10 +30,11 @@ use zero1_core::{
 };
 use zero1_miner::{Event, Miner, Mode, Settings};
 use zero1_node::{
-    Config, Joining, MiningKeys, Node, Pow,
+    Config, Joining, Membership, MiningKeys, Node, Pow,
     control::{Client, FILE_NAME, PeerStatus, Status},
     start_time,
 };
+use zero1_wallet::{new_secret, to_phrase};
 
 /// A mining hash that costs nothing.
 struct FreePow;
@@ -63,8 +65,8 @@ fn mine(client: &mut Client, address: &str, count: u64) {
     }
 }
 
-struct Window {
-    harness: Harness<'static, App>,
+struct Window<S: 'static = App> {
+    harness: Harness<'static, S>,
 }
 
 impl Window {
@@ -90,6 +92,15 @@ impl Window {
         Self { harness }
     }
 
+    fn address(&self) -> String {
+        match self.harness.state().backend().state().wallet {
+            WalletState::Open(purse) => purse.address,
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+impl<S> Window<S> {
     fn sees(&self, text: &str) -> bool {
         self.harness.query_all_by_label_contains(text).next().is_some()
     }
@@ -139,13 +150,6 @@ impl Window {
         field.focus();
         field.type_text(text);
         self.harness.run_steps(3);
-    }
-
-    fn address(&self) -> String {
-        match self.harness.state().backend().state().wallet {
-            WalletState::Open(purse) => purse.address,
-            other => panic!("{other:?}"),
-        }
     }
 
     /// Makes a wallet and returns its words.
@@ -202,7 +206,8 @@ fn people_can_do_everything() {
         connect: Vec::new(),
         first_nodes: Vec::new(),
         directory: Vec::new(),
-        is_public: false,
+        invitation: None,
+        is_first: false,
         reward: None,
         is_direct: false,
         keep_signatures: None,
@@ -333,9 +338,6 @@ fn people_can_do_everything() {
     mine(&mut client, &home, 1);
     mine(&mut client, &friend, 1);
     fs::remove_file(folder.path().join("local-wallet.json")).unwrap();
-    // As a volunteer who was paid at an address of the wallet that is gone.
-    let volunteer = folder.path().join("local-volunteer.txt");
-    fs::write(&volunteer, &friend).unwrap();
     let mut window = Window::open(folder.path());
     window.press("I already have 24 words");
     window.enter("Type in your 24 words, with spaces between them:", "horse horse");
@@ -347,12 +349,6 @@ fn people_can_do_everything() {
     window.press("Continue");
     window.press("Bring back the wallet");
     window.wait_to_see("84 more were mined");
-    // From now on, this one is paid, at an address that had no coins before.
-    window.wait_for("the new address", |_| {
-        fs::read_to_string(&volunteer).is_ok_and(|text| text.lines().count() == 3)
-    });
-    let text = fs::read_to_string(&volunteer).unwrap();
-    assert!(![&home, &friend].iter().any(|address| text.contains(*address)));
     drop(window);
     client.stop().unwrap();
     node.join().unwrap().unwrap();
@@ -429,7 +425,8 @@ fn the_window_joins_others() {
         connect: Vec::new(),
         first_nodes: Vec::new(),
         directory: Vec::new(),
-        is_public: false,
+        invitation: None,
+        is_first: false,
         reward: None,
         is_direct: false,
         keep_signatures: None,
@@ -467,42 +464,45 @@ fn the_window_joins_others() {
     window.press("More");
     assert!(window.sees("Connected to 1 other computer."));
 
-    // Nobody is a volunteer without having said so, and it lasts.
-    assert!(!window.sees("You are a volunteer"));
-    let address = window.address();
-    window.press("Become a volunteer");
-    window.wait_to_see("You are a volunteer. Thank you!");
-    assert!(window.sees("What miners share with you arrives in your wallet."));
-    // Whoever calls the node learns that address, so it is for nothing else.
-    let file = folders[1].path().join("local-volunteer.txt");
-    let reward = fs::read_to_string(&file).unwrap().lines().last().unwrap().to_owned();
+    window.wait_to_see("Your node");
+
+    // Whoever calls the node learns where it gets its share, so that is for nothing else.
+    let file = folders[1].path().join("local-reward.txt");
+    let old = fs::read_to_string(&file).unwrap();
+    let reward = old.lines().last().unwrap().to_owned();
     assert!(Address::from_text(&reward, Network::Local).is_ok());
-    assert!(![address, window.address()].contains(&reward));
+    assert_ne!(window.address(), reward);
     drop(window);
     let mut window = Window::open_in(folders[1].path(), Network::Local, true, &arguments);
     window.wait_to_see("1 connection");
+    assert!(fs::read_to_string(&file).unwrap().contains(&reward));
+
+    // Another wallet must not leave it to the one that is gone.
+    drop(window);
+    fs::remove_file(folders[1].path().join("local-wallet.json")).unwrap();
+    let mut window = Window::open_in(folders[1].path(), Network::Local, true, &arguments);
+    window.press("I already have 24 words");
+    window.wait_to_see("1 connection");
+    let words = to_phrase(&new_secret().unwrap());
+    window.enter("Type in your 24 words, with spaces between them:", &words);
+    window.press("Continue");
+    window.press("Bring back the wallet");
+    window.wait_to_see("You have");
+    let has_changed = |_: &Window| {
+        fs::read_to_string(&file).is_ok_and(|text| text.lines().count() == 2 && text != old)
+    };
+    window.wait_for("another address", has_changed);
+    window.wait_to_see("1 connection");
     window.press("More");
-    window.wait_to_see("You are a volunteer. Thank you!");
-    window.press("Stop helping");
-    window.wait_to_see("Become a volunteer");
-    assert!(!window.sees("You are a volunteer"));
-    window.wait_to_see("1 connection");
-    // It works without a reward too.
-    window.press("Earn coins for it");
-    window.press("Become a volunteer");
-    window.wait_to_see("You are a volunteer. Thank you!");
-    assert!(!window.sees("arrives in your wallet"));
-    assert!(!fs::read_to_string(&file).unwrap().contains("address"));
-    window.wait_to_see("1 connection");
-    window.press("Home");
 
     // Sharing can be turned off, and that lasts.
     let keep_all = folders[1].path().join("local-keep-all.txt");
-    let share = "Share 1% with the volunteers who keep the network open";
+    let share = "Share 1% of my mining with people who run nodes";
     window.press(share);
     assert!(keep_all.exists());
     window.press(share);
     assert!(!keep_all.exists());
+    window.press("Home");
 
     // What is mined here arrives there.
     window.press("Start mining");
@@ -515,6 +515,72 @@ fn the_window_joins_others() {
     window.wait_to_see("Looking for other computers");
     window.wait_to_see("Waiting for a connection to others");
     assert!(window.sees("0 connections"));
+}
+
+#[test]
+fn people_start_and_join_a_network() {
+    let folders = [(); 2].map(|()| TempDir::new().unwrap());
+    // The node starts anew once there is a wallet, and keeps its port.
+    let ports = [(); 2].map(|()| TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap());
+    let open = |place: usize| {
+        let (folder, listen) = (folders[place].path().to_owned(), ports[place].to_string());
+        let build = move |ui: &mut Ui, front: &mut Option<Front>| {
+            let front = front.get_or_insert_with(|| {
+                let test = folder.join("test");
+                let network = Membership::read(&test).unwrap().map(|_| Network::Test);
+                let (folder, listen) = (folder.clone(), listen.clone());
+                Front::new(&test, network, ui.ctx(), move |network, _| {
+                    let arguments = ["node", "--network", network.name(), "--listen", &listen];
+                    let node = NodeProgram {
+                        path: env!("CARGO_BIN_EXE_zero1").into(),
+                        arguments: arguments.map(String::from).to_vec(),
+                    };
+                    let (folder, mode) = (folder.clone(), Some(Mode::Light));
+                    let is_shared = network == Network::Test;
+                    let options = Options { folder, mode, threads: 1, network, is_shared, node };
+                    Backend::start(options, || {})
+                })
+            });
+            front.show(ui);
+        };
+        let harness = Harness::builder().with_size([520.0, 1_400.0]);
+        Window { harness: harness.with_context_setup(look::set_up).build_ui_state(build, None) }
+    };
+
+    let mut first = open(0);
+    first.press("Join");
+    first.wait_to_see("this is not an invitation");
+    first.press("Start a network");
+    first.create_wallet("");
+    // It goes on alone.
+    first.wait_to_see("Invite others");
+    first.wait_to_see("0 connections");
+    assert!(!first.sees("Joining the network"));
+    let client = Client::open(&folders[0].path().join("test"));
+    let status = client.unwrap().status().unwrap();
+    let invitation = status.invitation.unwrap();
+    assert!(first.sees(&invitation));
+    first.press("Copy invitation");
+    assert!(first.sees("Copied"));
+    first.press("Start mining");
+    first.wait_for("mining", |window| window.sees("Mining. Measuring") || window.sees("tries per"));
+    first.press("Stop mining");
+
+    let mut second = open(1);
+    let text = format!(" {invitation}@{} ", ports[0]);
+    second.enter("Paste the invitation that you got from someone in it:", &text);
+    second.press("Join");
+    second.create_wallet("");
+    second.wait_to_see("1 connection");
+    first.wait_to_see("1 connection");
+    first.wait_for("the invitation to leave", |window| !window.sees("Invite others"));
+    second.press("More");
+    assert!(second.sees("Invite others") && second.sees(&invitation));
+
+    // Nobody has to choose twice.
+    drop(second);
+    let mut second = open(1);
+    second.wait_to_see("1 connection");
 }
 
 /// Stands for a node without any coins that says whatever a test wants.
@@ -564,7 +630,9 @@ fn a_first_sync_shows_how_far_it_is() {
         listen: None,
         router: Some("no router answered".into()),
         directory: Some("it names 3 addresses".into()),
-        is_public: false,
+        is_reachable: None,
+        invitation: None,
+        invitation_at_home: None,
         peers: vec![
             PeerStatus { node: ([1, 2, 3, 4], 5).into(), outgoing: true, is_direct: false };
             2
@@ -612,8 +680,6 @@ fn a_first_sync_shows_how_far_it_is() {
     assert!(window.sees("Connected to 2 other computers."));
     assert!(window.sees("Your router: no router answered."));
     assert!(window.sees("Public address book: it names 3 addresses."));
-    // It is not for this program to change.
-    assert!(window.sees("This node was started in a terminal."));
     window.press("Home");
     {
         let mut status = status.lock().unwrap();

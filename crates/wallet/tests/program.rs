@@ -30,6 +30,7 @@ impl Pow for FreePow {}
 fn run(folder: &Path, wallet: &str, words: &[&str], answers: &[&str]) -> (bool, String) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_zero1-wallet"))
         .args(words)
+        .args(["--network", "local"])
         .arg("--wallet")
         .arg(folder.join(wallet))
         .arg("--node")
@@ -75,11 +76,12 @@ fn every_network_has_its_own_wallet() {
         assert!(output.status.success(), "{words:?}");
         String::from_utf8(output.stdout).unwrap()
     };
-    assert!(word_after(&run(&["create"]), "first address: ").starts_with("lzo1"));
-    let test = run(&["create", "--network", "test"]);
+    let local = run(&["create", "--network", "local"]);
+    assert!(word_after(&local, "first address: ").starts_with("lzo1"));
+    let test = run(&["create"]);
     assert!(word_after(&test, "first address: ").starts_with("tzo1"));
-    assert!(run(&["receive", "--network", "test"]).starts_with("tzo1"));
-    assert!(run(&["receive"]).starts_with("lzo1"));
+    assert!(run(&["receive"]).starts_with("tzo1"));
+    assert!(run(&["receive", "--network", "local"]).starts_with("lzo1"));
     let folder = home.path().join(".0101");
     for name in ["local-wallet.json", "test-wallet.json"] {
         assert!(folder.join(name).exists(), "{name}");
@@ -133,7 +135,8 @@ fn people_can_pay_each_other() {
         connect: vec![],
         first_nodes: Vec::new(),
         directory: Vec::new(),
-        is_public: false,
+        invitation: None,
+        is_first: false,
         reward: None,
         is_direct: false,
         keep_signatures: None,

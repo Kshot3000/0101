@@ -3,6 +3,8 @@
 
 mod app;
 pub mod backend;
+mod front;
 pub mod look;
 
 pub use app::App;
+pub use front::Front;
