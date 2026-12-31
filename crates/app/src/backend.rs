@@ -121,6 +121,8 @@ pub enum NodeState {
         directory: Option<String>,
         /// Whether others can call this node, if that is known.
         is_reachable: Option<bool>,
+        /// Whether anyone has.
+        was_called: bool,
         /// What others need to join this network.
         invitation: Option<String>,
         /// The same for a computer in the same home.
@@ -592,6 +594,7 @@ fn watch_node(
             router: status.router,
             directory: status.directory,
             is_reachable: status.is_reachable,
+            was_called: status.was_called,
             invitation: status.invitation,
             invitation_at_home: status.invitation_at_home,
         };
@@ -1076,6 +1079,7 @@ mod tests {
                 router: None,
                 directory: None,
                 is_reachable: None,
+                was_called: false,
                 invitation: None,
                 invitation_at_home: None,
                 peers: vec![peer; connections],

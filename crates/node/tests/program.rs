@@ -876,8 +876,7 @@ fn people_start_a_network_and_others_join() {
     stop(second);
     wait_for(&mut first_client, "the end", |s| s.peers.is_empty());
     // It has just heard from others, so it waits for them a while before it goes on alone.
-    let is_known = first_client.status().unwrap().known_nodes > 0;
-    assert_eq!(first_client.status().unwrap().caught_up, !is_known);
+    assert!(!first_client.status().unwrap().caught_up);
 
     // From now on, both only have to be started.
     let (second, mut second_client, again) = run(1, &[]);
@@ -891,6 +890,29 @@ fn people_start_a_network_and_others_join() {
     let (first, _, again) = run(0, &["run"]);
     assert_eq!(again, invitation);
     stop(first);
+
+    // Whoever starts it twice hears what to do instead.
+    let mut command = Command::new(env!("CARGO_BIN_EXE_zero1-node"));
+    command.env("HOME", homes[0].path()).env("USERPROFILE", homes[0].path());
+    let output = command.arg("start-network").output().unwrap();
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(!output.status.success() && error.contains("already part of the network"));
+    assert!(error.contains("To go on with it") && error.contains("delete this folder"), "{error}");
+}
+
+#[test]
+fn the_first_node_waits_for_others_after_a_new_start() {
+    let folder = TempDir::new().unwrap();
+    let start_ms = old_start();
+    let start = |is_first| Running::start_as(folder.path(), start_ms, |c| c.is_first = is_first);
+    let mut node = start(true);
+    assert!(node.client.status().unwrap().caught_up);
+    mine(&mut node.client, &keys().address().to_text(Network::Local), 0, &FreePow);
+    node.stop();
+    // Others may have gone on without it, and need a moment to call.
+    let mut node = start(true);
+    assert!(!node.client.status().unwrap().caught_up);
+    node.stop();
 }
 
 #[test]

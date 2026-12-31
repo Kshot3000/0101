@@ -109,8 +109,8 @@ pub enum Message {
         node: SocketAddr,
         name: u64,
     },
-    /// Tells a caller where whoever runs this node would like to be paid. Those who mine can share
-    /// a little of what they earn.
+    /// Tells a caller where whoever runs this node would like to be paid. Those who mine
+    /// can share a little of what they earn.
     RewardAt(CoinAddress),
 }
 

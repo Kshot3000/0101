@@ -69,6 +69,10 @@ const ALONE: Duration = Duration::from_secs(15);
 /// The first node of a network waits this long for others that it knows before it goes
 /// on alone. What it mines meanwhile would come too late.
 const WAIT_FOR_OTHERS: Duration = Duration::from_secs(60);
+/// It goes on alone for no longer than this if it may be this home that has no internet
+/// connection. The others would then go on without it, and after twelve hours, both sides
+/// could stay with their own blocks for good.
+const LONGEST_ALONE: Duration = Duration::from_secs(6 * 60 * 60);
 /// How long until the next one is asked.
 const NEXT_FIRST: Duration = Duration::from_secs(30);
 /// A node that knows no others asks this many at once. If it asked only one and
@@ -361,8 +365,12 @@ pub struct Node<P> {
     listed_port: Option<u16>,
     /// How the last visit went.
     visited: Option<String>,
+    /// Whether someone there answered, so that this home is connected to the internet.
+    is_online: bool,
     /// When the last connection ended, or when this node started.
     without_others_since: Instant,
+    /// Whether this node was connected to any others.
+    had_others: bool,
     /// The address of this computer in the home network.
     at_home: Option<SocketAddr>,
     /// The invitation that was printed last.
@@ -498,7 +506,9 @@ impl<P: Pow> Node<P> {
             next_visit: Instant::now(),
             listed_port: None,
             visited: None,
+            is_online: false,
             without_others_since: Instant::now(),
+            had_others: false,
             at_home,
             printed: None,
             stop: false,
@@ -614,6 +624,7 @@ impl<P: Pow> Node<P> {
             }
             Event::Visited(directory, result) => {
                 self.directory = Some(directory);
+                self.is_online = result.as_ref().is_ok_and(|findings| findings.answered);
                 let is_listed = result.as_ref().is_ok_and(|findings| findings.listed > 0);
                 if self.listed_port.is_some() && !is_listed {
                     // The book would forget this node before the next visit.
@@ -747,6 +758,7 @@ impl<P: Pow> Node<P> {
             peer.flow.push(Message::RewardAt(address).to_bytes());
         }
         self.peers.insert(id, peer);
+        self.had_others = true;
         self.hub.connect(id, we_called, now_ms())?;
         self.carry_out();
         Ok(())
@@ -993,9 +1005,13 @@ impl<P: Pow> Node<P> {
     }
 
     /// What others need to join this network. It names this node if they can call it, or
-    /// else the one that helped it in.
+    /// else the one that helped it in. There is none until the router has answered,
+    /// because one without an address helps less.
     fn invitation(&self) -> Option<Invitation> {
         let invitation = self.config.invitation?;
+        if self.router.is_some() && self.shared.is_reachable(self.listen).is_none() {
+            return None;
+        }
         // The address of a computer in the same home would lead others nowhere.
         let node = invitation.node.filter(|node| group(node.ip()).is_some());
         let node = lock(&self.shared.outside).or(node);
@@ -1009,9 +1025,6 @@ impl<P: Pow> Node<P> {
 
     /// Tells whoever runs this in a terminal how others get in, once that is known.
     fn print_invitation(&mut self) {
-        if self.shared.is_reachable(self.listen).is_none() && self.router.is_some() {
-            return;
-        }
         let Some(text) = self.invitation().map(|invitation| invitation.to_string()) else { return };
         if self.printed.as_ref() != Some(&text) {
             self.say(&format!("others can join with: zero1-node join {text}"));
@@ -1025,15 +1038,21 @@ impl<P: Pow> Node<P> {
         }
     }
 
-    /// Whether there is nothing left to fetch, so that mining is no waste. The first
-    /// node of a network can be alone.
+    /// Whether there is nothing left to fetch, so that mining is no waste.
     fn is_caught_up(&self) -> bool {
-        let is_alone = || {
-            self.peers.is_empty()
-                && (self.without_others_since.elapsed() >= WAIT_FOR_OTHERS
-                    || lock(&self.shared.book).is_empty())
-        };
-        self.hub.is_caught_up() || self.config.is_first && is_alone()
+        self.hub.is_caught_up() || self.goes_on_alone()
+    }
+
+    /// The first node of a network can be the only one. But if there are others, what it
+    /// mines without them is lost.
+    fn goes_on_alone(&self) -> bool {
+        if !self.config.is_first || !self.peers.is_empty() || self.hub.joining().is_some() {
+            return false;
+        }
+        let knows_others = self.had_others || !lock(&self.shared.book).is_empty();
+        let is_new = self.hub.chain().headers().dag().selected_tip() == self.shared.genesis;
+        let is_online = self.is_online || self.config.directory.is_empty();
+        may_go_on(self.without_others_since.elapsed(), is_new, knows_others, is_online)
     }
 
     /// Tries an address that nobody here has reached yet. Only those that work
@@ -1249,6 +1268,7 @@ impl<P: Pow> Node<P> {
             router,
             directory: self.visited.clone(),
             is_reachable,
+            was_called: self.shared.was_called.load(Ordering::Relaxed),
             invitation: self.invitation().map(|invitation| invitation.to_string()),
             invitation_at_home: self.invitation_at_home().map(|at_home| at_home.to_string()),
             peers: self
@@ -1438,6 +1458,14 @@ fn now_ms() -> u64 {
     u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
 }
 
+/// Whether the first node of a network mines after so much `time` without others.
+fn may_go_on(time: Duration, is_new: bool, knows_others: bool, is_online: bool) -> bool {
+    // Homes that nobody can call are not in the book, so after a new start, this one does
+    // not know whether there are any. Only a chain without blocks shows that there are none.
+    is_new && !knows_others
+        || time >= WAIT_FOR_OTHERS && (!knows_others || is_online || time < LONGEST_ALONE)
+}
+
 /// How much may wait for each of this many `nodes`: at most `one`, and `all` for all
 /// of them together.
 fn share(one: usize, all: usize, nodes: usize) -> usize {
@@ -1449,6 +1477,21 @@ mod tests {
     use zero1_net::MAX_MESSAGE_BYTES;
 
     use super::*;
+
+    #[test]
+    fn the_first_node_does_not_leave_the_others_behind() {
+        let (soon, late) = (WAIT_FOR_OTHERS, LONGEST_ALONE);
+        // Whoever starts a network can mine at once, and for as long as nobody comes.
+        assert!(may_go_on(Duration::ZERO, true, false, false));
+        assert!(may_go_on(late, false, false, false));
+        // After a new start, there may be others that only have to call.
+        assert!(!may_go_on(Duration::ZERO, false, false, true));
+        assert!(!may_go_on(Duration::ZERO, true, true, true));
+        assert!(may_go_on(soon, false, true, false));
+        // They are gone, or it is this home that has lost its connection.
+        assert!(may_go_on(late, false, true, true));
+        assert!(!may_go_on(late, false, true, false));
+    }
 
     #[test]
     fn nodes_share_the_memory() {

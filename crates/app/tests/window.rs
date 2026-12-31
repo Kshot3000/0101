@@ -631,6 +631,7 @@ fn a_first_sync_shows_how_far_it_is() {
         router: Some("no router answered".into()),
         directory: Some("it names 3 addresses".into()),
         is_reachable: None,
+        was_called: false,
         invitation: None,
         invitation_at_home: None,
         peers: vec![

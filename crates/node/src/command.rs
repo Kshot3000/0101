@@ -12,8 +12,8 @@ use std::{
 };
 
 use crate::{
-    Config, Confined, DEFAULT_NETWORK, Joining, KEEP_SIGNATURES, Membership, MiningKeys, Node,
-    NodeError, confine,
+    Config, Confined, DEFAULT_NETWORK, InvitationError, Joining, KEEP_SIGNATURES, Membership,
+    MiningKeys, Node, NodeError, confine,
     control::{Client, Status},
     default_listen, entrances, first_nodes, network_option, node_folder, start_time, yes_or_no,
 };
@@ -172,11 +172,19 @@ fn run(program: &str, mut arguments: impl Iterator<Item = String>) -> Result<(),
             let genesis = match (network, start) {
                 (Network::Test, None) => {
                     let member = match words[..] {
-                        ["start-network"] => Membership::start(&folder)?,
-                        ["join", text] => Membership::join(&folder, text.parse()?)?,
-                        _ => Membership::read(&folder)?.ok_or(NO_NETWORK)?,
+                        ["start-network"] => Membership::start(&folder),
+                        ["join", text] => Membership::join(&folder, text.parse()?),
+                        _ => Ok(Membership::read(&folder)?.ok_or(NO_NETWORK)?),
                     };
-                    membership.insert(member).genesis()
+                    let member = member.map_err(|error| match error {
+                        InvitationError::OtherNetwork(_) => format!(
+                            "{error}.\n\nTo go on with it:\n  zero1-node\n\nTo leave it for good, \
+                             delete this folder. Your wallet is not in there:\n  {}",
+                            folder.display()
+                        ),
+                        error => error.to_string(),
+                    })?;
+                    membership.insert(member).genesis()?
                 }
                 (Network::Test, Some(start)) => Genesis::new(network, start, "rehearsal")?,
                 _ => Genesis::new(network, start_time(&folder, start)?, "")?,
@@ -279,6 +287,7 @@ fn run(program: &str, mut arguments: impl Iterator<Item = String>) -> Result<(),
         }
         ["connect", node] => Client::open(&folder)?.connect(parse(node, "node")?)?,
         ["stop"] => Client::open(&folder)?.stop()?,
+        ["join"] => return Err("\"join\" needs an invitation from someone in the network".into()),
         _ => return Err("unknown command. Try --help".into()),
     }
     Ok(())
@@ -312,6 +321,9 @@ fn describe(status: &Status, now_ms: u64) -> String {
         ("Waiting payments", status.waiting_payments.to_string()),
     ];
     let reachable = match (status.is_reachable, &status.router) {
+        (Some(true), Some(router)) if !status.was_called => {
+            format!("probably, but nobody has yet. The router: {router}")
+        }
         (Some(true), _) => "yes".into(),
         (Some(false), Some(router)) => format!("no. The router: {router}"),
         (Some(false), None) => "no".into(),
