@@ -15,6 +15,10 @@ A payment coin that anyone can mine on an ordinary computer, built to withstand 
 - [Design](docs/DESIGN.md): what is being built and why
 - [Roadmap](docs/ROADMAP.md): what is done and what comes next
 
+## Download
+
+[The test version](https://github.com/Kshot3000/0101/releases) runs on Windows, macOS and Linux. [This guide](docs/JOIN.md) explains how to start a network or join one. The coins have no value.
+
 ## Build
 
 You need [Rust](https://rustup.rs), CMake and a C++ compiler.
@@ -31,7 +35,7 @@ To make a package like those that people will download, with all programs for yo
 python3 scripts/package.py
 ```
 
-It also unpacks the package, creates a wallet and mines a few blocks with it. CI does the same on Windows, macOS and Linux. No packages are published yet.
+It also unpacks the package, creates a wallet and mines a few blocks with it. CI does the same on Windows, macOS and Linux.
 
 ## Run a node
 

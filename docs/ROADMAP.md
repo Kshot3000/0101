@@ -28,7 +28,7 @@ Items are built in order. Each one is finished when its tests pass in CI and it 
 
 - [x] Wallet: backup phrase, sending, receiving, balance
 - [x] Miner program
-- [x] Windows, macOS and Linux builds, tried out on every change. None are published yet
+- [x] Windows, macOS and Linux builds, tried out on every change
 - [x] One program with a window that runs the node, the wallet and the miner, for people who do not use a terminal
 - [x] Discarding old signatures to save disk space
 - [x] Groundwork for a faster first sync: every node can offer the unspent coins as they were at a recent block, and a new one can check them and all headers without replaying payments
@@ -59,6 +59,7 @@ None of this starts one. Its coins will have no value.
 
 ## 5. Needs Kshot
 
-- [ ] Public testnet: start it with your own node, publish the downloads, and invite a few people who mine from the start
+- [x] Downloads of the test version for Windows, macOS and Linux
+- [ ] Public testnet: start it with your own node, and invite a few people who mine from the start
 - [ ] Independent security audit
 - [ ] Legal advice, then launch

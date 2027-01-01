@@ -11,6 +11,20 @@ So far there are only networks for testing. Their coins have no value, and a net
 - An internet connection without a limit on traffic. If all blocks were full all the time, a node would receive about 2.6 TB a month. While few people pay, it is a small part of that.
 - Up to 170 GB of free disk space if all blocks are full, and far less at first.
 
+## Get the program
+
+Download the file for your computer from [the newest version](https://github.com/Kshot3000/0101/releases) and unpack it:
+
+| Computer | The file's name ends in |
+| --- | --- |
+| Windows | `windows-x64.zip` |
+| Mac with an Apple chip (M1 or later) | `macos-apple-silicon.tar.gz` |
+| Mac with an Intel processor | `macos-intel.tar.gz` |
+| Linux on an ordinary PC | `linux-x64.tar.gz` |
+| Linux on ARM | `linux-arm64.tar.gz` |
+
+Windows and macOS warn that they don't know the maker, because the programs are not signed yet. On Windows, choose "More info", then "Run anyway". On macOS, try to open it once, then allow it in System Settings under "Privacy & Security". Do this only for files from the address above.
+
 ## Join a network
 
 You need an invitation from someone who is in it. It looks like `0101-1798750000000@203.0.113.5:10102`.
